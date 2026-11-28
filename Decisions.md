@@ -1,6 +1,6 @@
 # TrustFlow — Architecture Decisions
 
-_Last updated: 2026-11-25_
+_Last updated: 2026-11-28_
 
 > This file records significant design decisions and the reasoning behind them.
 > AI agents must read this before proposing changes to established patterns.
@@ -14,6 +14,14 @@ _Last updated: 2026-11-25_
 ---
 
 ## Current scope
+
+### [2026-11-28] — Phase 1 browser v5 owner exports accept `INDETERMINATE_INCOMPLETE_EVIDENCE` (Option A)
+
+**Decision, by the owner** (Kenji, 2026-11-28 11:50 ET; Row 9 P2 prep, `.ada/row9-next-decision-plate.md` §2). **Status:** implemented (existing shipped behavior in `src/lib/auditExport.js:203-236`); documented here.
+
+- **Option A accepted for Phase 1:** Browser-downloaded v5 owner exports (`Download the signed record`) keep reporting `INDETERMINATE_INCOMPLETE_EVIDENCE` when all per-row `hash`, `payload`, `link`, and `agreement` checks pass with `0` failure findings.
+- **Reason:** `fetchContractEvents` (`src/lib/eventLog.js:242-271`) paginates `public.events` via PostgREST `.range(...)` without a single-transaction snapshot or server-asserted boundary, so `App.jsx` passes no `evidence` boundary to `buildAuditExport()`. Claiming `VERIFIED` without proven start/tail completeness would overclaim. Full 5-dimension `VERIFIED` completeness is provided by `delegated-owner-read` and the offline CLI (`make-receipt.mjs` / `verify-receipt.mjs` / `verify-chain.mjs`).
+- **Consequences:** No new owner-session read RPC or migration is added to Row 9; Phase 1 ships honest browser verdicts without delaying M2.
 
 ### [2026-11-26] — Delegated trial: comparison deal and grant issuance for the closed run
 
