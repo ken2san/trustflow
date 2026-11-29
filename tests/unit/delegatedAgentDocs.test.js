@@ -26,12 +26,26 @@ const section = (text, heading) => {
   return next === -1 ? rest : rest.slice(0, next)
 }
 
+// log-event serves owner, guest and delegated writes. Only its delegated path
+// counts: delegatedAppend and the pre-dispatch body checks every request
+// passes, up to the legacy contract lookup that a grant request never reaches.
+function delegatedSource(routeFile) {
+  const src = read(routeFile)
+  if (!routeFile.includes('log-event')) return src
+  const start = src.indexOf('async function delegatedAppend(')
+  const end = src.indexOf('// The contract must exist.')
+  expect(start, 'delegatedAppend').toBeGreaterThan(-1)
+  expect(end, 'legacy path marker').toBeGreaterThan(start)
+  // The guest RPC helper sits in that span but is only called on the guest path.
+  return src.slice(start, end).replace(/const guestRpcUnavailable = [\s\S]*?\n {2}\}\n/, '')
+}
+
 // The (error, status) pairs a route's own source can answer: literal
 // `json({ error: ... }, NNN)` calls (every quoted word in the error
 // expression), the shared refusal constants the route references, and the
 // accepted-version words log-event answers as `json({ error: accepted.error }, 409)`.
 function answerPairs(routeFile) {
-  const src = read(routeFile)
+  const src = delegatedSource(routeFile)
   const pairs = new Set()
   for (const m of src.matchAll(/json\(\{\s*error:([^}]*)\},\s*(\d{3})\)/g)) {
     for (const w of m[1].matchAll(/'([a-z_]+)'/g)) pairs.add(`${m[2]} ${w[1]}`)
@@ -64,7 +78,7 @@ describe('the delegated agent guide is published and states its production statu
 
   it('states production availability and the recorded verification limit, not the pre-release status', () => {
     expect(DOC).toMatch(/\*\*Status: enabled in production since 2026-11-28\.\*\*/)
-    expect(DOC).toMatch(/In production only refusals\s+(?:>\s*)?have been checked so far/)
+    expect(DOC).toMatch(/In production, the delegated\s+(?:>\s*)?routes have been checked only with requests they refuse/)
     expect(DOC).not.toMatch(/E2E only|Not available in production|draft|unpublished/i)
   })
 
@@ -145,6 +159,21 @@ describe('the guide matches the server', () => {
     expect(readPairs).not.toContain('503 delegated_append_unavailable')
     expect(appendPairs).not.toContain('503 delegated_read_unavailable')
     expect(readPairs).toContain('405 method_not_allowed')
+    // Answers only the owner or guest path gives are outside the delegated scan.
+    for (const legacy of ['404 contract_not_found', '403 not_a_party', '503 guest_append_unavailable']) {
+      expect(read(ROUTES.record.file)).toContain(legacy.split(' ')[1])
+      expect(appendPairs, legacy).not.toContain(legacy)
+    }
+  })
+
+  it('allows a resend only for an append that carried a key, and never a new key or grant', () => {
+    const retries = DOC.split('**Retries.**')[1].split('\n## ')[0]
+    expect(retries).toMatch(/\*\*If the original request carried a nonempty key:\*\*/)
+    expect(retries).toMatch(/\*\*If it carried no key:\*\* do not resend it/)
+    expect(retries).toMatch(/Never add a key, change it, or switch to another grant/)
+    // Grounded in the server: with a null key the replay lookup answers 'none'.
+    expect(read('supabase/migrations/20261124130000_delegated_owner_append.sql'))
+      .toMatch(/if p_idempotency_key is null then\s+return jsonb_build_object\('status', 'none'\)/)
   })
 
   it('the agent protocol states the v5 preimage the server builds', () => {
@@ -154,5 +183,21 @@ describe('the guide matches the server', () => {
     expect(v5).toContain(`\`"${V5_DOMAIN}"\``)
     expect(v5).toMatch(/exactly these 13 keys/)
     expect(V5_KEYS.length).toBe(13)
+    expect(v5).toMatch(/The other twelve are the stored row's inputs, `hash_version` included as\s+the stored integer `5`/)
+    expect(v5).toMatch(/carries a non-null\s+`credential_id` or `issuer_kind` is invalid evidence/)
+    expect(v5).toMatch(/an absent\s+`agreement_hash` is missing, not null/)
+    expect(v5).toMatch(/offset hours 00–23 and minutes 00–59 \(not `-00:00`\)/)
+    expect(v5).toMatch(/converted to UTC, which must also fall in years 0001–9999/)
+  })
+
+  it('the agent protocol checks v5 links and agreement by position', () => {
+    const v5 = section(PROTOCOL, '### v5 delegated events')
+    expect(v5).toMatch(/the first hashed row of the deal links to `GENESIS`/)
+    expect(v5).toMatch(/A v1 row binds no predecessor of its own, but its hash still\s+sets the expectation/)
+    expect(v5).toMatch(/Before acceptance, a v5 row must carry `agreement_hash: null`/)
+    expect(v5).toMatch(/An explicit null there is invalid/)
+    expect(v5).toMatch(/the agreement check is indeterminate, never passed/)
+    expect(v5).not.toMatch(/Check `dod_hash` and `agreement_hash` as for v4/)
+    expect(v5).toMatch(/receipt`[^.]*can be absent \(`null`\), and its verdict can be indeterminate/)
   })
 })

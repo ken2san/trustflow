@@ -100,9 +100,9 @@ bundle). For owner-session and guest requests, send it as
    `idempotency_key`. The performer uses `performance.asserted`; the receiver
    uses `performance.accepted` or `performance.rejected`. These are statements,
    not proof of delivery. The server checks the actor's role and agreement state.
-   An owner-session or guest write is recorded in hash formats v1–v4; a write
-   with an owner-issued grant is recorded as v5, under that grant's own replay
-   and error rules.
+   An owner-session or guest write is recorded in hash format v4 today
+   (historical rows may be v1–v4); a write with an owner-issued grant is
+   recorded as v5, under that grant's own replay and error rules.
 4. **Record payment statements:** the receiver may use `payment.reported`;
    the performer may use `payment.acknowledged` or `payment.disputed` on the
    same `log-event` endpoint. TrustFlow does not process or verify payment.

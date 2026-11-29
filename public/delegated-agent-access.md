@@ -7,9 +7,9 @@ capabilities are described in [llms.txt](/llms.txt).
 
 > **Status: enabled in production since 2026-11-28.** The full grant
 > lifecycle (issue, read, record, same-key replay, expiry, revoke) has been
-> exercised end to end on the test environment. In production only refusals
-> have been checked so far: no production grant has yet been issued, used or
-> revoked as a verification step.
+> exercised end to end on the test environment. In production, the delegated
+> routes have been checked only with requests they refuse: no production grant
+> has yet been issued, used or revoked as a verification step.
 
 ## What a grant is
 
@@ -114,21 +114,31 @@ Body:
   with `_` are dropped; the server adds its own. Don't send `credential_id` or `issuer_kind`: the server
   derives authority from the grant.
 - **`idempotency_key`** is optional, but send a nonempty string, one per
-  intended event.
+  intended event. Without one, a lost response cannot be retried safely
+  (see below).
 
 **Replays.** A request with a key already used on this deal returns the
 original event (`200`, `"deduplicated": true`) only when the type is the
 same, the same grant is still admitted, and the owner's role still permits
-the type. The payload is not compared: a different payload under the same
-key gets the original event back, not a new one. The same key under a
-different type, grant or writer is `409 idempotency_key_in_use`.
+the type. The request must still pass the body checks above first, but the
+payload is not compared with the stored one: a different valid payload under
+the same key gets the original event back, not a new one. The same key under
+a different type, grant or writer is `409 idempotency_key_in_use`; it never
+records a second event.
 
-**Retries.** After a network error or a `503`, retry the original request
-with the same key and the same grant, a bounded number of times. Never
-change the key or switch to another grant to settle an ambiguous write:
-that can record the event twice. `409 chain_contention` can be transient;
-on `409 clock_skew` or `409 context_changed`, check the deal before trying
-again.
+**Retries.** A lost response does not mean nothing was recorded: the event
+may have been committed before the connection failed.
+
+- **If the original request carried a nonempty key:** after a network error
+  or a `503`, resend the original request with that same key and the same
+  grant, a bounded number of times. A committed event comes back as a replay.
+- **If it carried no key:** do not resend it. The server has nothing to match
+  a retry against and would record a second event. Read the deal first and
+  look for the event; send again only once you know it is not there.
+- Never add a key, change it, or switch to another grant to settle an
+  ambiguous write.
+- `409 chain_contention` can be transient. On `409 clock_skew` or
+  `409 context_changed`, check the deal before trying again.
 
 ## Answers
 

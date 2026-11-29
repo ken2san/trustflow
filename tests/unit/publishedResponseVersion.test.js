@@ -43,6 +43,14 @@ describe('published guest response versions, after the version 2 function releas
   })
 
   it('documents the version 2 recorded credential beside unchanged provenance', () => {
-    expect(section).toMatch(/`events\[\]\.recorded_credential` is new: `"entry_agent_grant"`/)
+    expect(section).toMatch(/copies the stored\s+`payload\._authentication\.credential` when that is a nonblank string/)
+    expect(section).toMatch(/does not validate the label, and it does not prove that a grant\s+was used/)
+  })
+
+  it('labels the 500-row cap rule as version 1 and keeps v5 blocks exact', () => {
+    expect(protocol).toMatch(/In response version 1,\s+`chain\.truncated` means the 500-row cap was reached/)
+    expect(protocol).not.toMatch(/`chain\.truncated` means the 500-row cap was\s+reached, including exactly 500; no guest/)
+    expect(section).toMatch(/An input that is not\s+recorded is absent, never synthesized as null; an input recorded as null\s+stays null/)
+    expect(section).toMatch(/a malformed row carrying a non-null\s+credential id or issuer kind/)
   })
 })
