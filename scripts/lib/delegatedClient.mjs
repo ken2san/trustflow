@@ -1,5 +1,5 @@
 // What a grant-holding agent needs to call TrustFlow on hosted E2E, and
-// nothing else (Row 7; docs/api/delegated-agent-access.md).
+// nothing else (Row 7; public/delegated-agent-access.md).
 //
 // A delegated request carries exactly two credentials:
 //   apikey             the project's publishable key (`sb_publishable_…`), a
