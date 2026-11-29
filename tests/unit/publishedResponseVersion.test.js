@@ -52,5 +52,9 @@ describe('published guest response versions, after the version 2 function releas
     expect(protocol).not.toMatch(/`chain\.truncated` means the 500-row cap was\s+reached, including exactly 500; no guest/)
     expect(section).toMatch(/An input that is not\s+recorded is absent, never synthesized as null; an input recorded as null\s+stays null/)
     expect(section).toMatch(/a malformed row carrying a non-null\s+credential id or issuer kind/)
+    // The contract_id fallback qualifies "exact copy" in the same sentence (Codex T217).
+    expect(section).toMatch(/is an exact copy of the\s+recorded values of the twelve format 5 inputs[^.]*, except that `contract_id` comes from the\s+deal the guest token resolves to when the row lacks it\./)
+    // Legacy dispatch: only a non-null authority value leaves the v1–v4 rules.
+    expect(protocol).toMatch(/or carrying a non-null `credential_id` or `issuer_kind`, follows/)
   })
 })

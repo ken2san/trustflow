@@ -352,7 +352,7 @@ completeness. Owner raw rows have no `verified` or `truncated` verdict.
 
 For each row use `hash_version`; when null/absent infer 2 if `prev_event_hash`
 is present, otherwise 1. Versions 1–4 are described here; a row recorded as
-version 5, or carrying `credential_id` or `issuer_kind`, follows
+version 5, or carrying a non-null `credential_id` or `issuer_kind`, follows
 [v5 delegated events](#v5-delegated-events) and never these rules. Construct the compact
 ECMAScript `JSON.stringify` object with keys in this exact order: `id`, `type`,
 `contract_id`, `actor_id`, `dod_hash`, `created_at`. Use null for missing
@@ -476,12 +476,16 @@ v4).
 - Known to be at or after acceptance: a v5 row must carry a digest equal to
   the accepted digest. An explicit null there is invalid; a different digest
   is a mismatch. Without the accepted digest the check is indeterminate.
-- Position unknown (for example the read does not include the acceptance, or
-  holds more than one): a cited digest is still compared when the accepted
-  digest is available. A different digest is a mismatch, which fails; an
-  equal one is indeterminate, never passed, because equality does not show
-  the digest belongs where the row sits. A null, or a digest with no accepted
-  digest to compare, is indeterminate.
+- More than one acceptance event in the read (or an acceptance position that
+  contradicts the rows) rejects the anchor: agreement is indeterminate for
+  every row, never passed, and no digest is compared, so not even a different
+  digest is reported as a mismatch.
+- Position unknown (for example the read does not include the acceptance):
+  a cited digest is still compared when the accepted digest is available.
+  A different digest is a mismatch, which fails; an equal one is
+  indeterminate, never passed, because equality does not show the digest
+  belongs where the row sits. A null, or a digest with no accepted digest to
+  compare, is indeterminate.
 
 `actor_id`, `credential_id` and `issuer_kind` are authority the server
 recorded from the grant, not values a client sent. Check `payload_hash` with
@@ -571,13 +575,13 @@ Version 2 changes, against version 1:
   `substance_valid`, and the `canonical` block, are unchanged.
 - Every other event gets a `canonical` block that is an exact copy of the
   recorded values of the twelve format 5 inputs (the format 4 inputs plus
-  `credential_id` and `issuer_kind`). That covers a row recorded as format 5,
+  `credential_id` and `issuer_kind`), except that `contract_id` comes from the
+  deal the guest token resolves to when the row lacks it. That covers a row recorded as format 5,
   a row in an unsupported format, and a malformed row carrying a non-null
   credential id or issuer kind under another version. An input that is not
   recorded is absent, never synthesized as null; an input recorded as null
   stays null (a valid v5 row before acceptance has `agreement_hash: null`).
-  `contract_id` comes from the deal the guest token resolves to when the row
-  lacks it. A malformed authority-bearing row is reported unchecked, with
+  A malformed authority-bearing row is reported unchecked, with
   `hash_valid`, `chain_linked` and `substance_valid` all `null`, and keeps its
   recorded authority values.
 - Every event carries `integrity.strict`: the server's strict check of that

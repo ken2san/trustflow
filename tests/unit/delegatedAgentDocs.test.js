@@ -211,8 +211,11 @@ describe('the guide matches the server', () => {
     // a snapshot; an unknown position never turns a mismatch into indeterminate.
     expect(v5).toMatch(/`agreement_hash: null`,\s+which passes even when no accepted snapshot exists yet/)
     expect(v5).toMatch(/An explicit null there is invalid/)
-    expect(v5).toMatch(/Position unknown[\s\S]*?a cited digest is still compared when the accepted\s+digest is available\. A different digest is a mismatch, which fails; an\s+equal one is indeterminate, never passed/)
+    expect(v5).toMatch(/Position unknown[\s\S]*?a cited digest is still compared when the accepted\s+digest is available\.\s+A different digest is a mismatch, which fails; an\s+equal one is\s+indeterminate, never passed/)
     expect(v5).not.toMatch(/indeterminate, never passed, even when\s+a digest happens to match/)
+    // A rejected anchor (resolveAcceptance) skips the comparison (Codex T217).
+    expect(v5).toMatch(/More than one acceptance event in the read[^)]*\) rejects the anchor: agreement is indeterminate for\s+every row, never passed, and no digest is compared/)
+    expect(v5).not.toMatch(/or\s+holds more than one\)/)
     expect(v5).not.toMatch(/Check `dod_hash` and `agreement_hash` as for v4/)
     expect(v5).toMatch(/receipt`[^.]*can be absent \(`null`\), and its verdict can be indeterminate/)
   })
