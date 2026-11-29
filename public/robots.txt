@@ -24,6 +24,6 @@ Disallow: /*?*token=
 Disallow: /*?*guest=
 
 # Everything else is public: the landing page, and whatever an agent should be
-# able to read about what this service is. /llms.txt does not exist yet.
+# able to read about what this service is, starting at /llms.txt.
 Allow: /llms.txt
 Allow: /$
