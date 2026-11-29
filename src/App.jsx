@@ -67,6 +67,7 @@ import { loadRuntimeSnapshot, restorableView, saveRuntimeSnapshot } from './lib/
 import { currentActorIdentity, ensureActorIdentity } from './lib/identity.js';
 import { createContract, listContracts, inviteUrlFor, fetchInvite, acceptInvite, fetchGuestEvidence, deleteDraftContract, reissueGuestAccess, guestAccessUrlFor, shownTermsDigest } from './lib/contracts.js';
 import { canShowOwnerCredentials, subscribeAppAuthBoundary } from './lib/entryCredentials.js';
+import { canShowCounterpartEntry, counterpartAccountFromUser } from './lib/counterpartEntry.js';
 import { supabase } from './lib/supabase.js';
 import { storeGuestAccessToken, listGuestAgreementIds, getGuestAgreementLabel } from './lib/guestSession.js';
 import {
@@ -76,7 +77,7 @@ import {
 import {
   requestEarnerVerification, verifyEarnerOtp, isEarnerVerified,
   requestSignInCode, verifySignInCode, getAuthState, signOutEarner,
-  recallEarnerEmail, describeAuthError,
+  recallEarnerEmail, describeAuthError, requestCounterpartCode, getCurrentUser,
 } from './lib/earnerAuth.js';
 
 
@@ -145,6 +146,7 @@ import { shapeOwnerEvents, shapeGuestEvent } from './lib/agreementEvents.js';
 
 // InviteView for counterparty invite link flow
 import InviteView from './views/InviteView';
+import CounterpartEntrySection from './components/CounterpartEntrySection.jsx';
 
 // Today as an <input type="date"> writes it: a calendar date in the viewer's
 // own timezone. toISOString() would be a day early for anyone ahead of UTC —
@@ -462,6 +464,49 @@ const App = () => {
     setView('home');
     addToast('Signed out', 'This browser no longer holds your session.', 'info');
   }, [addToast]);
+
+  // Row 10 counterpart entry (default-off VITE_COUNTERPART_CREDENTIALS_UI).
+  // The account shown there comes from the live session only. Its handlers
+  // never call setView or touch the URL, so the invite (`?token=`, view
+  // 'invite', inviteData) survives OTP, sign-out and account switch.
+  const showCounterpartEntry = view === 'invite'
+    && canShowCounterpartEntry({ inviteData, tokenError: inviteTokenError });
+  const [counterpartAccount, setCounterpartAccount] = useState(() => counterpartAccountFromUser(null));
+  const refreshCounterpartAccount = useCallback(async () => {
+    setCounterpartAccount(counterpartAccountFromUser(await getCurrentUser()));
+  }, []);
+  useEffect(() => {
+    if (!showCounterpartEntry) return undefined;
+    let alive = true;
+    const reread = async () => {
+      const user = await getCurrentUser();
+      if (alive) setCounterpartAccount(counterpartAccountFromUser(user));
+    };
+    reread();
+    // Cross-tab sign-in, sign-out or account change re-reads the live user.
+    const { data } = supabase?.auth?.onAuthStateChange?.(() => { reread(); }) ?? {};
+    return () => { alive = false; data?.subscription?.unsubscribe?.(); };
+  }, [showCounterpartEntry]);
+
+  const handleCounterpartVerify = useCallback(async (email, code) => {
+    const result = await verifySignInCode(email, code);
+    if (result.user) {
+      // The App auth boundary is a no-op for a browser that was not signed in,
+      // so auth is updated explicitly here — without leaving the invite.
+      setAuth(await getAuthState());
+      await refreshCounterpartAccount();
+      await refreshContracts();
+    }
+    return result;
+  }, [refreshCounterpartAccount, refreshContracts]);
+
+  const handleCounterpartSwitchAccount = useCallback(async () => {
+    await signOutEarner();
+    setAuth({ status: 'anonymous', email: null, userId: null });
+    setMyContracts([]);
+    setAgreement(prev => (prev?.source === 'owner' ? null : prev));
+    await refreshCounterpartAccount();
+  }, [refreshCounterpartAccount]);
 
   const authRef = useRef(auth);
   useEffect(() => { authRef.current = auth; }, [auth]);
@@ -1439,6 +1484,16 @@ const App = () => {
               // because the acceptance and its evidence committed together.
               addToast('Agreement accepted', 'Your acceptance has been recorded.', 'success');
             }}
+            counterpartSlot={showCounterpartEntry ? (
+              <CounterpartEntrySection
+                account={counterpartAccount}
+                invitedEmail={inviteData?.invited_hirer_email ?? null}
+                onRequestCode={(email) => requestCounterpartCode(email, captchaToken)}
+                onVerifyCode={handleCounterpartVerify}
+                onSwitchAccount={handleCounterpartSwitchAccount}
+                captchaSlot={<CaptchaChallenge onToken={setCaptchaToken} />}
+              />
+            ) : null}
             onDecline={() => {
               // Declining used to clear the URL and drop straight onto the
               // app's home screen. A blind counterparty did exactly that and

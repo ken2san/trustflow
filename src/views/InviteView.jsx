@@ -43,7 +43,10 @@ const GAINS = [
 ];
 
 // Stage 1: read-only review. Stage 2: identity + explicit consent. onAccept fires after consent.
-const InviteView = ({ inviteData, tokenError, onAccept, onDecline }) => {
+// `counterpartSlot` (Row 10) is the separate, opt-in authenticated entry. The
+// caller passes it only when its default-off flag is on and the preview is
+// unaccepted; absent, this screen renders exactly as before.
+const InviteView = ({ inviteData, tokenError, onAccept, onDecline, counterpartSlot = null }) => {
   // Hooks must be declared before any conditional return
   const [stage, setStage] = useState('review'); // 'review' | 'identify'
   const [displayName, setDisplayName] = useState('');
@@ -437,6 +440,8 @@ const InviteView = ({ inviteData, tokenError, onAccept, onDecline }) => {
           </div>
         ))}
       </details>
+
+      {counterpartSlot}
 
       {/* CTAs */}
       <div className="flex flex-col gap-3 max-w-md mx-auto w-full pb-8">
