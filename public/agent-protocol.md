@@ -449,32 +449,39 @@ exactly these 13 keys, in this order:
 - SHA-256 the UTF-8 bytes and compare lowercase hex to `event_hash`.
 
 **Links, by position.** Walk the rows in `created_at,id` order, holding the
-expected predecessor:
+expected predecessor. Rows of v2 and later carry a link (`prev_event_hash`);
+a v1 row carries none.
 
-- Reading from the deal's first event, the expectation starts as `GENESIS`.
-  Rows with no stored `event_hash` (an unhashed legacy prefix) leave it
-  unchanged, so the first hashed row of the deal links to `GENESIS`, whatever
-  its version.
-- Each row with a stored `event_hash` sets the expectation for the next row to
-  that hash. A v1 row binds no predecessor of its own, but its hash still
-  sets the expectation for the row after it.
-- A v5 row's `prev_event_hash` must equal the expectation. If the read does
-  not start at the deal's first event, the first row's link is
-  indeterminate, never passed.
+- The expectation starts as `GENESIS` only when the read starts at the deal's
+  first event. Then the first link-bearing row links to `GENESIS` only if no
+  earlier row stored an `event_hash`; after a hashed v1 row it links to that
+  row's hash.
+- After each row, a valid stored `event_hash` (64 lowercase hex) becomes the
+  expectation, whatever the row's version, v1 included. A row with no stored
+  `event_hash` (null or absent) leaves the expectation unchanged. A present but
+  malformed `event_hash` makes the next link indeterminate.
+- A v5 row's `prev_event_hash` must equal the expectation; a different value
+  is broken. If the read does not start at the deal's first event, links are
+  indeterminate, never passed, until a row's valid stored `event_hash` sets
+  the expectation.
 
 **Agreement, by position.** Locate the deal's acceptance
-(`dod.consent_recorded`):
+(`dod.consent_recorded`), and take the accepted digest as the stable JSON
+SHA-256 of the accepted snapshot from the acceptance's `_agreement` (as for
+v4).
 
-- Before acceptance, a v5 row must carry `agreement_hash: null`. A digest
-  there is invalid.
-- At or after acceptance, a v5 row must carry a digest, and it must equal the
-  stable JSON SHA-256 of the accepted snapshot from the acceptance's
-  `_agreement` (as for v4). An explicit null there is invalid; a different
-  digest is a mismatch.
-- If the acceptance position is unknown (for example the read does not
-  include it, or holds more than one acceptance), or the accepted snapshot is
-  unavailable, the agreement check is indeterminate, never passed, even when
-  a digest happens to match.
+- Known to be before acceptance: a v5 row must carry `agreement_hash: null`,
+  which passes even when no accepted snapshot exists yet. A digest there is
+  invalid.
+- Known to be at or after acceptance: a v5 row must carry a digest equal to
+  the accepted digest. An explicit null there is invalid; a different digest
+  is a mismatch. Without the accepted digest the check is indeterminate.
+- Position unknown (for example the read does not include the acceptance, or
+  holds more than one): a cited digest is still compared when the accepted
+  digest is available. A different digest is a mismatch, which fails; an
+  equal one is indeterminate, never passed, because equality does not show
+  the digest belongs where the row sits. A null, or a digest with no accepted
+  digest to compare, is indeterminate.
 
 `actor_id`, `credential_id` and `issuer_kind` are authority the server
 recorded from the grant, not values a client sent. Check `payload_hash` with

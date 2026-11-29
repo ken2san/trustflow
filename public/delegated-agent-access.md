@@ -133,8 +133,12 @@ may have been committed before the connection failed.
   or a `503`, resend the original request with that same key and the same
   grant, a bounded number of times. A committed event comes back as a replay.
 - **If it carried no key:** do not resend it. The server has nothing to match
-  a retry against and would record a second event. Read the deal first and
-  look for the event; send again only once you know it is not there.
+  a retry against, so a resend can record a second event. Absence alone never
+  clears an ambiguous write: a read may be capped, and the original request
+  may still be between its authorization and its insert, so even a complete
+  read without the event cannot show that it will not commit. Resend only
+  once you have established, independently of a read, that the first request
+  ended without a commit. Otherwise stop and ask the owner to reconcile.
 - Never add a key, change it, or switch to another grant to settle an
   ambiguous write.
 - `409 chain_contention` can be transient. On `409 clock_skew` or

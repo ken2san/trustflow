@@ -171,6 +171,12 @@ describe('the guide matches the server', () => {
     expect(retries).toMatch(/\*\*If the original request carried a nonempty key:\*\*/)
     expect(retries).toMatch(/\*\*If it carried no key:\*\* do not resend it/)
     expect(retries).toMatch(/Never add a key, change it, or switch to another grant/)
+    // A negative read never clears an unkeyed write (Codex T216): the read can
+    // be capped, and the original can still be between its two RPCs.
+    expect(retries).toMatch(/Absence alone never\s+clears an ambiguous write/)
+    expect(retries).toMatch(/established, independently of a read, that the first request\s+ended without a commit\. Otherwise stop and ask the owner to reconcile/)
+    expect(retries).toMatch(/a resend can record a second event/)
+    expect(retries).not.toMatch(/would record a second event|once you know it is not there/)
     // Grounded in the server: with a null key the replay lookup answers 'none'.
     expect(read('supabase/migrations/20261124130000_delegated_owner_append.sql'))
       .toMatch(/if p_idempotency_key is null then\s+return jsonb_build_object\('status', 'none'\)/)
@@ -192,12 +198,23 @@ describe('the guide matches the server', () => {
 
   it('the agent protocol checks v5 links and agreement by position', () => {
     const v5 = section(PROTOCOL, '### v5 delegated events')
-    expect(v5).toMatch(/the first hashed row of the deal links to `GENESIS`/)
-    expect(v5).toMatch(/A v1 row binds no predecessor of its own, but its hash still\s+sets the expectation/)
-    expect(v5).toMatch(/Before acceptance, a v5 row must carry `agreement_hash: null`/)
+    // Links (eventVerifyV5.ts verifyEventsV5): GENESIS only from a known start
+    // and before any stored digest; valid digests advance, absent ones leave
+    // the expectation, malformed ones make the next link unknown.
+    expect(v5).not.toMatch(/whatever\s+its version/)
+    expect(v5).toMatch(/starts as `GENESIS` only when the read starts at the deal's\s+first event/)
+    expect(v5).toMatch(/links to `GENESIS` only if no\s+earlier row stored an `event_hash`; after a hashed v1 row it links to that\s+row's hash/)
+    expect(v5).toMatch(/A row with no stored\s+`event_hash` \(null or absent\) leaves the expectation unchanged/)
+    expect(v5).toMatch(/A present but\s+malformed `event_hash` makes the next link indeterminate/)
+    expect(v5).toMatch(/links are\s+indeterminate, never passed, until a row's valid stored `event_hash` sets\s+the expectation/)
+    // Agreement (checkV5Agreement): a known pre-acceptance null passes without
+    // a snapshot; an unknown position never turns a mismatch into indeterminate.
+    expect(v5).toMatch(/`agreement_hash: null`,\s+which passes even when no accepted snapshot exists yet/)
     expect(v5).toMatch(/An explicit null there is invalid/)
-    expect(v5).toMatch(/the agreement check is indeterminate, never passed/)
+    expect(v5).toMatch(/Position unknown[\s\S]*?a cited digest is still compared when the accepted\s+digest is available\. A different digest is a mismatch, which fails; an\s+equal one is indeterminate, never passed/)
+    expect(v5).not.toMatch(/indeterminate, never passed, even when\s+a digest happens to match/)
     expect(v5).not.toMatch(/Check `dod_hash` and `agreement_hash` as for v4/)
     expect(v5).toMatch(/receipt`[^.]*can be absent \(`null`\), and its verdict can be indeterminate/)
   })
+
 })
