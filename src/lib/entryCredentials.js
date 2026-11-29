@@ -1,16 +1,22 @@
 // src/lib/entryCredentials.js
 //
-// Client boundary for Row 6 (minimal owner credential UI) against the
+// Client boundary for Row 6 (minimal owner credential UI) and Row 10
+// (counterpart credential helpers) against the
 // `manage-entry-agent-credential` Edge Function.
 //
 // SECURITY INVARIANTS
 // - Default-off UI exposure: `isOwnerCredentialsUiEnabled()` is false unless
 //   `VITE_OWNER_CREDENTIALS_UI === 'on'`, keeping the panel unmounted and
 //   preventing calls until backend rollout is separately approved.
-// - Owner-account grants only (`issuer_kind: 'owner_account'`). Counterpart
-//   issuance belongs to Row 10 and is never sent from this module.
-// - Never sends `accept` (forbidden for owner_account by table CHECK and RPC),
-//   `issuer_id`, `secret_hash`, or `invite`.
+// - Owner helpers send only `issuer_kind: 'owner_account'` and never send
+//   `accept` (forbidden for owner_account by table CHECK and RPC) or `invite`.
+// - Counterpart helpers (Row 10, behind the separate default-off
+//   `VITE_COUNTERPART_CREDENTIALS_UI`) send only
+//   `issuer_kind: 'counterpart_account'`, always with the deal's invite token,
+//   so they cover pre-acceptance issuance only. C3, invite, distinct-owner and
+//   confirmed-email checks are the server's; it refuses all of them with one
+//   `403 not_authorized`, and this module never claims which one failed.
+// - Never sends `issuer_id` or `secret_hash`.
 // - Technical expiry cap: strictly inside (now, now + 30 days], matching
 //   `supabase/functions/manage-entry-agent-credential/index.ts` and
 //   `20261118214020_entry_agent_credentials.sql`.
@@ -48,6 +54,14 @@ export function isOwnerCredentialsUiEnabled(env = import.meta.env) {
 }
 
 /**
+ * Default-off gate for Row 10 counterpart credential UI, independent of the
+ * owner flag. Only exact `'on'` enables it.
+ */
+export function isCounterpartCredentialsUiEnabled(env = import.meta.env) {
+  return env?.VITE_COUNTERPART_CREDENTIALS_UI === 'on'
+}
+
+/**
  * Single fail-closed predicate deciding whether the owner credential UI may
  * mount for the current view and session.
  */
@@ -82,6 +96,36 @@ export const OWNER_SCOPES = Object.freeze([
 
 export const OWNER_SCOPE_SET = new Set(OWNER_SCOPES.map(s => s.id))
 
+/**
+ * The 8 scopes a `counterpart_account` grant may carry: the owner scopes plus
+ * `accept`. Delegated acceptance itself ships in Row 11, so `accept` carries a
+ * note for the UI.
+ */
+export const COUNTERPART_SCOPES = Object.freeze([
+  OWNER_SCOPES[0],
+  {
+    id: 'accept',
+    label: 'Accept the deal',
+    roleHint: 'either',
+    note: 'An agent cannot accept a deal yet; this permission takes effect once delegated acceptance is available.',
+  },
+  ...OWNER_SCOPES.slice(1),
+])
+
+export const COUNTERPART_SCOPE_SET = new Set(COUNTERPART_SCOPES.map(s => s.id))
+
+/**
+ * Non-authoritative hint that a verified account email matches the invited
+ * email, mirroring the RPC's `lower(btrim(...))` (Postgres `btrim` strips
+ * spaces only). The server's C3 check decides; never treat a typed guest email
+ * as an account email.
+ */
+export function emailsMatchC3(a, b) {
+  const norm = v => (typeof v === 'string' ? v.replace(/^ +| +$/g, '').toLowerCase() : '')
+  const left = norm(a)
+  return left.length > 0 && left === norm(b)
+}
+
 export const EXPIRY_PRESETS = Object.freeze([
   { id: '1h', label: '1 hour', ms: 60 * 60 * 1000 },
   { id: '24h', label: '24 hours', ms: 24 * 60 * 60 * 1000 },
@@ -96,13 +140,22 @@ export const EXPIRY_PRESETS = Object.freeze([
  * @returns {{ ok: true, scopes: string[] } | { ok: false, reason: string }}
  */
 export function validateOwnerScopes(scopes) {
+  return validateScopes(scopes, OWNER_SCOPE_SET)
+}
+
+/** Validate and deduplicate counterpart scopes (the owner rules, plus `accept`). */
+export function validateCounterpartScopes(scopes) {
+  return validateScopes(scopes, COUNTERPART_SCOPE_SET)
+}
+
+function validateScopes(scopes, allowed) {
   if (!Array.isArray(scopes) || scopes.length === 0) {
     return { ok: false, reason: 'scopes_required' }
   }
   const seen = new Set()
   const cleaned = []
   for (const s of scopes) {
-    if (typeof s !== 'string' || !OWNER_SCOPE_SET.has(s)) {
+    if (typeof s !== 'string' || !allowed.has(s)) {
       return { ok: false, reason: 'invalid_scope' }
     }
     if (seen.has(s)) {
@@ -175,14 +228,15 @@ export function grantStatus(grant, nowMs = Date.now()) {
 }
 
 /**
- * Verify a returned grant metadata object belongs to the requested deal, is an
- * `owner_account` grant, and carries the expected non-secret shape.
+ * Verify a returned grant metadata object belongs to the requested deal, is of
+ * the expected issuer kind (`owner_account` unless the caller says otherwise),
+ * and carries the expected non-secret shape.
  */
-export function isGrantForContract(grant, contractId) {
+export function isGrantForContract(grant, contractId, expectedIssuerKind = 'owner_account') {
   if (!grant || typeof grant !== 'object') return false
   if (typeof grant.id !== 'string' || !UUID_RE.test(grant.id)) return false
   if (grant.contract_id !== contractId) return false
-  if (grant.issuer_kind !== 'owner_account') return false
+  if (grant.issuer_kind !== expectedIssuerKind) return false
   if (!Array.isArray(grant.scopes) || !grant.scopes.every(s => typeof s === 'string')) return false
   if (typeof grant.expires_at !== 'string') return false
   if (grant.revoked_at !== null && grant.revoked_at !== undefined && typeof grant.revoked_at !== 'string') {
@@ -191,8 +245,29 @@ export function isGrantForContract(grant, contractId) {
   return true
 }
 
-/** Human-readable, fixed-text error wording (never echoes raw secrets or server internals). */
-export function credentialErrorMessage(reason) {
+/**
+ * Human-readable, fixed-text error wording (never echoes raw secrets or server
+ * internals). Pass `{ issuerKind: 'counterpart_account' }` for counterpart
+ * wording; the default is the owner wording.
+ */
+export function credentialErrorMessage(reason, { issuerKind = 'owner_account' } = {}) {
+  if (issuerKind === 'counterpart_account') {
+    switch (reason) {
+      case 'not_authorized':
+        // One server refusal covers C3, the invite, the distinct owner and an
+        // unconfirmed email; do not claim which.
+        return 'The server did not allow this. Sign in with the verified email this invite was sent to, '
+          + 'use a current invite link, and note that a deal\'s owner cannot act as its counterpart.'
+      case 'invalid_scope':
+      case 'duplicate_scope':
+        return 'One or more selected scopes are not allowed for this grant.'
+      case 'invite_required':
+      case 'invalid_invite':
+        return 'This needs the invite link you were sent. Open it again and retry.'
+      default:
+        break
+    }
+  }
   switch (reason) {
     case 'issuance_disabled':
       return 'Agent credential issuance is currently disabled on this server.'
@@ -232,6 +307,18 @@ export function credentialErrorMessage(reason) {
  * @returns {Promise<{ grants: Array|null, reason: string|null }>}
  */
 export async function listOwnerCredentials(contractId) {
+  return listCredentials(contractId, 'owner_account')
+}
+
+/**
+ * List the signed-in issuer's `counterpart_account` credentials for one deal.
+ * Fail-closed on any row of another deal or another issuer kind.
+ */
+export async function listCounterpartCredentials(contractId) {
+  return listCredentials(contractId, 'counterpart_account')
+}
+
+async function listCredentials(contractId, issuerKind) {
   if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) {
     return { grants: null, reason: 'invalid_contract' }
   }
@@ -250,7 +337,7 @@ export async function listOwnerCredentials(contractId) {
 
   const raw = result?.data?.grants
   if (!Array.isArray(raw)) return { grants: null, reason: 'invalid_response' }
-  if (raw.some(g => !isGrantForContract(g, contractId))) {
+  if (raw.some(g => !isGrantForContract(g, contractId, issuerKind))) {
     return { grants: null, reason: 'invalid_response' }
   }
   return { grants: raw, reason: null }
@@ -269,23 +356,52 @@ export async function issueOwnerCredential({ contractId, scopes, expiresAt, nowM
   }
   const checkedScopes = validateOwnerScopes(scopes)
   if (!checkedScopes.ok) return { grant: null, token: null, reason: checkedScopes.reason }
+  return issueCredential({ contractId, issuerKind: 'owner_account', scopes: checkedScopes.scopes, expiresAt, nowMs })
+}
 
+/**
+ * Issue a `counterpart_account` credential before acceptance. The invite token
+ * from the deal's link is required (a lowercase UUID, as the server compares
+ * it with `invite_token::text`); the server binds the grant to its SHA-256.
+ * Same one-time, memory-only token as the owner path.
+ *
+ * @returns {Promise<{ grant: object|null, token: string|null, reason: string|null }>}
+ */
+export async function issueCounterpartCredential({ contractId, invite, scopes, expiresAt, nowMs = Date.now() }) {
+  if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) {
+    return { grant: null, token: null, reason: 'invalid_contract' }
+  }
+  if (invite === undefined || invite === null || invite === '') {
+    return { grant: null, token: null, reason: 'invite_required' }
+  }
+  if (typeof invite !== 'string' || !UUID_RE.test(invite)) {
+    return { grant: null, token: null, reason: 'invalid_invite' }
+  }
+  const checkedScopes = validateCounterpartScopes(scopes)
+  if (!checkedScopes.ok) return { grant: null, token: null, reason: checkedScopes.reason }
+  return issueCredential({
+    contractId, issuerKind: 'counterpart_account', scopes: checkedScopes.scopes, expiresAt, nowMs, invite,
+  })
+}
+
+async function issueCredential({ contractId, issuerKind, scopes, expiresAt, nowMs, invite }) {
   const checkedExpiry = validateExpiryIso(expiresAt, nowMs)
   if (!checkedExpiry.ok) return { grant: null, token: null, reason: checkedExpiry.reason }
 
   if (!supabase) return { grant: null, token: null, reason: 'unavailable' }
 
+  const body = {
+    action: 'issue',
+    contract_id: contractId,
+    issuer_kind: issuerKind,
+    scopes,
+    expires_at: checkedExpiry.expiresAt,
+  }
+  if (invite !== undefined) body.invite = invite
+
   let result
   try {
-    result = await supabase.functions.invoke(FUNCTION_NAME, {
-      body: {
-        action: 'issue',
-        contract_id: contractId,
-        issuer_kind: 'owner_account',
-        scopes: checkedScopes.scopes,
-        expires_at: checkedExpiry.expiresAt,
-      },
-    })
+    result = await supabase.functions.invoke(FUNCTION_NAME, { body })
   } catch {
     return { grant: null, token: null, reason: 'error' }
   }
@@ -294,7 +410,7 @@ export async function issueOwnerCredential({ contractId, scopes, expiresAt, nowM
 
   const grant = result?.data?.grant
   const secret = result?.data?.secret
-  if (!grant || grant.status !== 'issued' || !isGrantForContract(grant, contractId)) {
+  if (!grant || grant.status !== 'issued' || !isGrantForContract(grant, contractId, issuerKind)) {
     return { grant: null, token: null, reason: 'invalid_response' }
   }
   const token = formatGrantToken(grant.id, secret)
@@ -335,6 +451,14 @@ export async function revokeOwnerCredential({ contractId, grantId }) {
     return { revoked: false, reason: 'invalid_response' }
   }
   return { revoked: true, reason: null }
+}
+
+/**
+ * Revoke one of the signed-in counterpart's credentials on one deal. The
+ * request is the owner's: the server scopes revoke by the caller's account.
+ */
+export async function revokeCounterpartCredential({ contractId, grantId }) {
+  return revokeOwnerCredential({ contractId, grantId })
 }
 
 /**

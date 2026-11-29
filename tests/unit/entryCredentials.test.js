@@ -45,6 +45,14 @@ const {
   resolveAppAuthChange,
   subscribeAppAuthBoundary,
   mountCredentialPanelSession,
+  isCounterpartCredentialsUiEnabled,
+  COUNTERPART_SCOPES,
+  validateCounterpartScopes,
+  emailsMatchC3,
+  isGrantForContract,
+  listCounterpartCredentials,
+  issueCounterpartCredential,
+  revokeCounterpartCredential,
 } = await import('../../src/lib/entryCredentials.js')
 
 const { default: AgreementView } = await import('../../src/views/AgreementView.jsx')
@@ -785,5 +793,176 @@ describe('Row 6 actual subscription & component wiring regressions', () => {
     expect(agreementSrc).toContain('<AgentCredentialsPanel key={`${contract.id}:${ownerUserId}`} contract={contract} ownerUserId={ownerUserId} />')
     expect(panelSrc).toContain('mountCredentialPanelSession({')
     expect(panelSrc).toContain('Clear your clipboard after pasting.')
+  })
+})
+
+// ── Row 10 Slice 1: counterpart helpers ─────────────────────────────────────
+// The server refuses C3, invite, distinct-owner and unconfirmed-email cases
+// with one 403 `not_authorized`
+// (manage-entry-agent-credential/index.ts, 20261118214020_entry_agent_credentials.sql).
+describe('Row 10 counterpart credential helpers', () => {
+  const INVITE = 'abcdef66-6666-4666-8666-66666666abcd'
+  const validExpiry = new Date(NOW + 86_400_000).toISOString()
+  const cpGrant = {
+    status: 'issued',
+    id: GRANT_ID,
+    contract_id: DEAL,
+    issuer_kind: 'counterpart_account',
+    scopes: ['read', 'accept'],
+    expires_at: validExpiry,
+  }
+
+  it('has its own default-off flag, independent of the owner flag', () => {
+    expect(isCounterpartCredentialsUiEnabled({})).toBe(false)
+    expect(isCounterpartCredentialsUiEnabled(undefined)).toBe(false)
+    expect(isCounterpartCredentialsUiEnabled({ VITE_COUNTERPART_CREDENTIALS_UI: 'true' })).toBe(false)
+    expect(isCounterpartCredentialsUiEnabled({ VITE_OWNER_CREDENTIALS_UI: 'on' })).toBe(false)
+    expect(isCounterpartCredentialsUiEnabled({ VITE_COUNTERPART_CREDENTIALS_UI: 'on' })).toBe(true)
+    expect(isOwnerCredentialsUiEnabled({ VITE_COUNTERPART_CREDENTIALS_UI: 'on' })).toBe(false)
+  })
+
+  it('offers the owner scopes plus accept, and validates them strictly', () => {
+    expect(COUNTERPART_SCOPES.map(s => s.id).sort())
+      .toEqual([...OWNER_SCOPES.map(s => s.id), 'accept'].sort())
+    expect(COUNTERPART_SCOPES.find(s => s.id === 'accept').note).toMatch(/cannot accept a deal yet/)
+    expect(validateCounterpartScopes(['read', 'accept'])).toEqual({ ok: true, scopes: ['read', 'accept'] })
+    expect(validateCounterpartScopes([])).toEqual({ ok: false, reason: 'scopes_required' })
+    expect(validateCounterpartScopes(['accept', 'accept'])).toEqual({ ok: false, reason: 'duplicate_scope' })
+    expect(validateCounterpartScopes(['admin'])).toEqual({ ok: false, reason: 'invalid_scope' })
+    // The owner path still refuses accept.
+    expect(validateOwnerScopes(['accept'])).toEqual({ ok: false, reason: 'invalid_scope' })
+  })
+
+  it('emailsMatchC3 mirrors lower(btrim()) and is false on empty', () => {
+    expect(emailsMatchC3('  Alice@Example.COM ', 'alice@example.com')).toBe(true)
+    expect(emailsMatchC3('alice@example.com', 'bob@example.com')).toBe(false)
+    expect(emailsMatchC3('', '')).toBe(false)
+    expect(emailsMatchC3('   ', '   ')).toBe(false)
+    expect(emailsMatchC3(null, null)).toBe(false)
+    expect(emailsMatchC3(undefined, 'a@b.c')).toBe(false)
+    // Postgres btrim strips spaces only, so a tab is not trimmed.
+    expect(emailsMatchC3('\ta@b.c', 'a@b.c')).toBe(false)
+  })
+
+  it('isGrantForContract defaults to owner_account and checks a named kind', () => {
+    const row = { ...cpGrant, revoked_at: null }
+    expect(isGrantForContract(row, DEAL)).toBe(false)
+    expect(isGrantForContract(row, DEAL, 'counterpart_account')).toBe(true)
+    expect(isGrantForContract({ ...row, issuer_kind: 'owner_account' }, DEAL)).toBe(true)
+    expect(isGrantForContract({ ...row, issuer_kind: 'owner_account' }, DEAL, 'counterpart_account')).toBe(false)
+    expect(isGrantForContract(row, OTHER_DEAL, 'counterpart_account')).toBe(false)
+  })
+
+  it('issues with issuer_kind counterpart_account and the invite, and validates locally first', async () => {
+    invoke.mockResolvedValue({ data: { grant: cpGrant, secret: SECRET }, error: null })
+    const res = await issueCounterpartCredential({
+      contractId: DEAL, invite: INVITE, scopes: ['read', 'accept'], expiresAt: validExpiry, nowMs: NOW,
+    })
+    expect(res).toEqual({ grant: cpGrant, token: `${GRANT_ID}.${SECRET}`, reason: null })
+    expect(invoke.mock.calls[0][1].body).toEqual({
+      action: 'issue',
+      contract_id: DEAL,
+      issuer_kind: 'counterpart_account',
+      scopes: ['read', 'accept'],
+      expires_at: validExpiry,
+      invite: INVITE,
+    })
+
+    invoke.mockClear()
+    const base = { contractId: DEAL, invite: INVITE, scopes: ['read'], expiresAt: validExpiry, nowMs: NOW }
+    expect((await issueCounterpartCredential({ ...base, contractId: 'bad' })).reason).toBe('invalid_contract')
+    expect((await issueCounterpartCredential({ ...base, invite: undefined })).reason).toBe('invite_required')
+    expect((await issueCounterpartCredential({ ...base, invite: '' })).reason).toBe('invite_required')
+    expect((await issueCounterpartCredential({ ...base, invite: INVITE.toUpperCase() })).reason).toBe('invalid_invite')
+    expect((await issueCounterpartCredential({ ...base, invite: 42 })).reason).toBe('invalid_invite')
+    expect((await issueCounterpartCredential({ ...base, scopes: ['admin'] })).reason).toBe('invalid_scope')
+    expect((await issueCounterpartCredential({
+      ...base, expiresAt: new Date(NOW + MAX_GRANT_MS + 1000).toISOString(),
+    })).reason).toBe('expiry_exceeds_cap')
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('fails closed on an owner-kind or foreign-deal response, 403 not_authorized and 503', async () => {
+    const args = { contractId: DEAL, invite: INVITE, scopes: ['read'], expiresAt: validExpiry, nowMs: NOW }
+    invoke.mockResolvedValue({ data: { grant: { ...cpGrant, issuer_kind: 'owner_account' }, secret: SECRET }, error: null })
+    expect(await issueCounterpartCredential(args)).toEqual({ grant: null, token: null, reason: 'invalid_response' })
+    invoke.mockResolvedValue({ data: { grant: { ...cpGrant, contract_id: OTHER_DEAL }, secret: SECRET }, error: null })
+    expect(await issueCounterpartCredential(args)).toEqual({ grant: null, token: null, reason: 'invalid_response' })
+    invoke.mockResolvedValue({ data: { grant: cpGrant, secret: 'A'.repeat(64) }, error: null })
+    expect(await issueCounterpartCredential(args)).toEqual({ grant: null, token: null, reason: 'invalid_response' })
+
+    invoke.mockResolvedValue({ data: null, error: { name: 'FunctionsHttpError' } })
+    invokeErrorReason.mockResolvedValue('not_authorized')
+    expect(await issueCounterpartCredential(args)).toEqual({ grant: null, token: null, reason: 'not_authorized' })
+    invokeErrorReason.mockResolvedValue('issuance_disabled')
+    expect(await issueCounterpartCredential(args)).toEqual({ grant: null, token: null, reason: 'issuance_disabled' })
+  })
+
+  it('lists counterpart rows only, and revokes with the same body as the owner', async () => {
+    const row = { ...cpGrant, created_at: new Date(NOW).toISOString(), revoked_at: null }
+    delete row.status
+    invoke.mockResolvedValue({ data: { grants: [row] }, error: null })
+    expect(await listCounterpartCredentials(DEAL)).toEqual({ grants: [row], reason: null })
+    expect(invoke.mock.calls[0][1].body).toEqual({ action: 'list', contract_id: DEAL })
+    invoke.mockResolvedValue({ data: { grants: [{ ...row, issuer_kind: 'owner_account' }] }, error: null })
+    expect(await listCounterpartCredentials(DEAL)).toEqual({ grants: null, reason: 'invalid_response' })
+    expect(await listCounterpartCredentials('bad')).toEqual({ grants: null, reason: 'invalid_contract' })
+
+    invoke.mockReset()
+    invoke.mockResolvedValue({ data: { status: 'revoked' }, error: null })
+    expect(await revokeCounterpartCredential({ contractId: DEAL, grantId: GRANT_ID })).toEqual({ revoked: true, reason: null })
+    expect(invoke.mock.calls[0][1].body).toEqual({ action: 'revoke', contract_id: DEAL, id: GRANT_ID })
+  })
+
+  it('uses only wire codes and local codes, with counterpart wording opt-in', () => {
+    const cp = { issuerKind: 'counterpart_account' }
+    const refused = credentialErrorMessage('not_authorized', cp)
+    expect(refused).toMatch(/verified email this invite was sent to/)
+    expect(refused).toMatch(/owner cannot act as its counterpart/)
+    expect(credentialErrorMessage('invite_required', cp)).toMatch(/invite link/)
+    expect(credentialErrorMessage('invalid_invite', cp)).toMatch(/invite link/)
+    expect(credentialErrorMessage('invalid_scope', cp)).not.toMatch(/owner/)
+    expect(credentialErrorMessage('issuance_disabled', cp)).toBe(credentialErrorMessage('issuance_disabled'))
+    expect(credentialErrorMessage(`secret_${SECRET}`, cp)).not.toContain(SECRET)
+    // The module never names the server refusal codes the stale plan invented.
+    const src = readFileSync('src/lib/entryCredentials.js', 'utf8')
+    for (const code of ['email_not_confirmed', 'invite_invalid', 'invite_expired', 'email_mismatch']) {
+      expect(src, code).not.toContain(`'${code}'`)
+    }
+    expect(src).not.toContain('tf_grant_')
+  })
+})
+
+describe('Row 6 owner helpers are unchanged by Row 10', () => {
+  it('keeps the owner wording, scopes and gate exactly', () => {
+    expect(credentialErrorMessage('not_authorized'))
+      .toBe('You are not authorized to manage credentials for this agreement.')
+    expect(credentialErrorMessage('invalid_scope'))
+      .toBe('One or more selected scopes are not allowed for an owner grant.')
+    // An owner caller passing nothing never gets invite wording.
+    expect(credentialErrorMessage('invite_required'))
+      .toBe('That credential request could not be completed. Try again in a moment.')
+    expect(OWNER_SCOPES.map(s => s.id)).not.toContain('accept')
+    expect(OWNER_SCOPES).toHaveLength(7)
+    expect(isOwnerCredentialsUiEnabled({ VITE_OWNER_CREDENTIALS_UI: 'on' })).toBe(true)
+  })
+
+  it('never sends invite or counterpart_account from the owner issue path, and rejects counterpart rows', async () => {
+    const validExpiry = new Date(NOW + 86_400_000).toISOString()
+    const grant = { status: 'issued', id: GRANT_ID, contract_id: DEAL, issuer_kind: 'owner_account', scopes: ['read'], expires_at: validExpiry }
+    invoke.mockResolvedValue({ data: { grant, secret: SECRET }, error: null })
+    await issueOwnerCredential({ contractId: DEAL, scopes: ['read'], expiresAt: validExpiry, nowMs: NOW, invite: 'x' })
+    const body = invoke.mock.calls[0][1].body
+    expect(body).not.toHaveProperty('invite')
+    expect(body.issuer_kind).toBe('owner_account')
+
+    invoke.mockResolvedValue({ data: { grant: { ...grant, issuer_kind: 'counterpart_account' }, secret: SECRET }, error: null })
+    expect((await issueOwnerCredential({ contractId: DEAL, scopes: ['read'], expiresAt: validExpiry, nowMs: NOW })).reason)
+      .toBe('invalid_response')
+  })
+
+  it('keeps owner helpers async: a missing argument rejects rather than throwing', async () => {
+    await expect(issueOwnerCredential()).rejects.toThrow()
+    expect(listOwnerCredentials()).toBeInstanceOf(Promise)
   })
 })
