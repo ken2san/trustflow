@@ -15,7 +15,9 @@ What a TrustFlow record holds, since it decides how to read everything below:
 rows of recorded fields — a type, a recorded actor, a recorded time, a
 statement — each with a hash over the fields its hash format covers, linked in
 an order. Formats v1–v3 cover the recorded `dod_hash` digest; supported v4 also
-covers the recorded `agreement_hash`. A hash that recomputes shows the recorded
+covers the recorded `agreement_hash`; v5, used only for events recorded with an
+owner-issued grant, also covers the recorded `credential_id` and `issuer_kind`
+([delegated agent access](/delegated-agent-access.md)). A hash that recomputes shows the recorded
 fields agree with it. It does not establish who submitted a row, when it was
 actually written, that it was never rewritten by an operator, that what it says
 is true, that work was delivered, that money moved, or who anyone really is.
@@ -266,7 +268,11 @@ What follows from that, and is worth stating because it is easy to get wrong:
 
 ## 3. Verifying evidence
 
-The HTTP entry point and credentials are in [llms.txt](/llms.txt). Ask the
+The HTTP entry point and credentials are in [llms.txt](/llms.txt). The
+authentication, write and replay rules in this section are for owner sessions
+and guest capabilities. A request made with an owner-issued grant follows
+[delegated agent access](/delegated-agent-access.md) instead: its headers,
+replay rule and answers differ. Ask the
 operator for the project's public anon key and use `<ANON_KEY>`; it is not an
 agreement credential. Never publish an owner session or invitation token. For
 an owner session use the returned `expires_in` or expiry, not a fixed lifetime;
@@ -290,7 +296,7 @@ A successful invitation read returns a JSON object with `contract_id`,
 `earner_display_name`, `invited_hirer_email`, and `performed_by`. It does not
 issue a guest token. `POST /functions/v1/guest-contract-events` requires the
 guest header described in llms.txt; no contract ID or body is read, so `{}` is
-sufficient. `POST /functions/v1/log-event` returns 201 with
+sufficient. For an owner session or a guest, `POST /functions/v1/log-event` returns 201 with
 `{"event":{...},"deduplicated":false}` on a new write, 200 with
 `{"event":{...},"deduplicated":true}` for a matching replay, and 409
 `idempotency_key_in_use` for a key used by a different actor or type on that
@@ -345,7 +351,9 @@ pagination: reconcile by rereading; pages alone are not a snapshot or proof of
 completeness. Owner raw rows have no `verified` or `truncated` verdict.
 
 For each row use `hash_version`; when null/absent infer 2 if `prev_event_hash`
-is present, otherwise 1. Versions 1–4 are supported. Construct the compact
+is present, otherwise 1. Versions 1–4 are described here; a row recorded as
+version 5, or carrying a non-null `credential_id` or `issuer_kind`, follows
+[v5 delegated events](#v5-delegated-events) and never these rules. Construct the compact
 ECMAScript `JSON.stringify` object with keys in this exact order: `id`, `type`,
 `contract_id`, `actor_id`, `dod_hash`, `created_at`. Use null for missing
 `dod_hash`; normalize a valid timestamp with `new Date(value).toISOString()`.
@@ -386,24 +394,129 @@ canonical block calls the input `prev_event_hash`, just like the raw row; the
 v2–v4 serialized hash preimage calls that value `prev_hash`.
 The guest
 receives only an allowlisted payload projection, so cannot generally recompute
-`payload_hash` from the shown text. `chain.truncated` means the 500-row cap was
-reached, including exactly 500; no guest pagination exists. A checked prefix is
+`payload_hash` from the shown text. In response version 1,
+`chain.truncated` means the 500-row cap was reached, including exactly 500. In
+version 2 it means the end of the read is not proven by an exact count (see
+"Guest response versions"). No guest pagination exists. A checked prefix is
 not a complete history. Unknown versions or absent inputs are unverified, not
 failed or passed. The `verification.canonical_definition` value is an internal
 source path, not a public URL; this section is the public specification.
 Neither view proves identity, delivery, payment, an independent timestamp, or
 that the server showed both parties the same history.
 
+### v5 delegated events
+
+A row with `hash_version` 5 was recorded with an owner-issued grant
+([delegated agent access](/delegated-agent-access.md)). One history can mix v5
+rows with v1–v4 rows. The v1–v4 algorithm and reference vector above are
+unchanged.
+
+**Which rule a row takes.** A row whose stored `hash_version` is the integer
+`5` takes the v5 rule. A row with any other version that carries a non-null
+`credential_id` or `issuer_kind` is invalid evidence: it is never checked
+under a v1–v4 rule. A legacy row whose `credential_id` and `issuer_kind` are
+null or absent is an ordinary v1–v4 row. Version 5 is never inferred.
+
+**The preimage.** The compact ECMAScript `JSON.stringify` of an object with
+exactly these 13 keys, in this order:
+
+`domain`, `hash_version`, `id`, `type`, `contract_id`, `actor_id`, `dod_hash`,
+`created_at`, `prev_hash`, `payload_hash`, `agreement_hash`, `credential_id`,
+`issuer_kind`
+
+- `domain` is the constant string `"trustflow.event"`, which is not stored.
+  The other twelve are the stored row's inputs, `hash_version` included as
+  the stored integer `5`. Each must be present as recorded; nothing is
+  defaulted. A missing or malformed input makes the row invalid evidence,
+  never a mismatch and never filled in.
+- `id`, `contract_id`, `actor_id` and `credential_id` are lowercase UUIDs.
+  `type` is a dotted lowercase identifier. `dod_hash` and `payload_hash` are
+  64 lowercase hex characters. `agreement_hash` is 64 lowercase hex
+  characters or an explicit `null`, the only nullable input; an absent
+  `agreement_hash` is missing, not null. `issuer_kind` is `owner_account` (the
+  format also reserves `counterpart_account`; no route records it).
+- `prev_hash` is the stored `prev_event_hash`, which must be `GENESIS` or 64
+  lowercase hex characters. A null or missing predecessor is invalid, not
+  `GENESIS`.
+- `created_at` must be `YYYY-MM-DDTHH:MM:SS` with an uppercase `T`, a real
+  calendar day in years 0001–9999, hours 00–23 and minutes and seconds 00–59,
+  then 0–6 fractional digits of which any after the third are zero, then `Z`
+  or `±HH:MM` with offset hours 00–23 and minutes 00–59 (not `-00:00`). It is
+  converted to UTC, which must also fall in years 0001–9999, and written with
+  exactly three fractional digits and `Z`. Any other form is invalid: unlike
+  v1–v4, nothing is truncated and an unparseable value is never hashed as
+  given.
+- SHA-256 the UTF-8 bytes and compare lowercase hex to `event_hash`.
+
+**Links, by position.** Walk the rows in `created_at,id` order, holding the
+expected predecessor. Rows of v2 and later carry a link (`prev_event_hash`);
+a v1 row carries none.
+
+- The expectation starts as `GENESIS` only when the read starts at the deal's
+  first event. Then the first link-bearing row links to `GENESIS` only if no
+  earlier row stored an `event_hash`; after a hashed v1 row it links to that
+  row's hash.
+- After each row, a valid stored `event_hash` (64 lowercase hex) becomes the
+  expectation, whatever the row's version, v1 included. A row with no stored
+  `event_hash` (null or absent) leaves the expectation unchanged. A present but
+  malformed `event_hash` makes the next link indeterminate.
+- A v5 row's `prev_event_hash` must equal the expectation; a different value
+  is broken. If the read does not start at the deal's first event, links are
+  indeterminate, never passed, until a row's valid stored `event_hash` sets
+  the expectation.
+
+**Agreement, by position.** Locate the deal's acceptance
+(`dod.consent_recorded`), and take the accepted digest as the stable JSON
+SHA-256 of the accepted snapshot from the acceptance's `_agreement` (as for
+v4).
+
+- Known to be before acceptance: a v5 row must carry `agreement_hash: null`,
+  which passes even when no accepted snapshot exists yet. A digest there is
+  invalid.
+- Known to be at or after acceptance: a v5 row must carry a digest equal to
+  the accepted digest. An explicit null there is invalid; a different digest
+  is a mismatch. Without the accepted digest the check is indeterminate.
+- More than one acceptance event in the read (or an acceptance position that
+  contradicts the rows) rejects the anchor: agreement is indeterminate for
+  every row, never passed, and no digest is compared, so not even a different
+  digest is reported as a mismatch.
+- Position unknown (for example the read does not include the acceptance):
+  a cited digest is still compared when the accepted digest is available.
+  A different digest is a mismatch, which fails; an equal one is
+  indeterminate, never passed, because equality does not show the digest
+  belongs where the row sits. A null, or a digest with no accepted digest to
+  compare, is indeterminate.
+
+`actor_id`, `credential_id` and `issuer_kind` are authority the server
+recorded from the grant, not values a client sent. Check `payload_hash` with
+the same stable JSON rule as v3/v4 over the **full stored payload**, which
+includes the server's `_actor_role`, `_role_in_agreement`, `_auth_method` and
+`_authentication`. Check a non-null `dod_hash` as for v4.
+
+What each view lets you check:
+
+- **Owner raw rows** (`GET /rest/v1/events` with the owner's session): the
+  full stored rows, so every check above, the payload digest included. Raw
+  rows carry no completeness verdict; paginate as described above.
+- **Delegated read** (`delegated-owner-read`): projected rows. The canonical
+  inputs are given, but a payload is an allowlisted projection, so its digest
+  can be recomputed only when nothing was withheld from it, and a legacy
+  guest actor id is withheld. The `receipt` is what the offline verifier
+  checks; it can be absent (`null`), and its verdict can be indeterminate. A
+  `read_boundary` that says the read is complete is the issuing server's
+  claim about its own read, not independent proof.
+- **Guest version 2**: a `canonical` block per event (see "Guest response
+  versions"). A guest can recompute the event hash and links, not the payload
+  digest; `strict_verification` is the server's own check with full payloads.
+
 ### Guest response versions
 
-**Status: version 2 is planned and not yet deployed.** The deployed
-`guest-contract-events` returns version 1 only. It ignores
-`?response_version=2` and answers that request with the same unversioned
-version 1 body, with no `response_version` field. Nothing below about version 2,
-its error codes or the later flip describes the current API; this section will
-say when the function release ships.
+**Status: versions 1 and 2 are both served.** A request without the
+`response_version` query parameter gets version 1, the default. Exactly one
+`?response_version=2` gets version 2. The later refusal of requests without
+the parameter has not shipped; see the end of this section.
 
-**Until then, read version 1 with care.** Its `events[].integrity.trust_model`
+**Read version 1 with care.** Its `events[].integrity.trust_model`
 says `"server_attested"` for every event with `canonical_version` ≥ 2 and
 `"client_asserted"` below, and `chain.server_attested` / `chain.client_asserted`
 count the same thing. Those values name the hash format only. They do not
@@ -412,15 +525,15 @@ format, actor and time included. Version 1's `actor.role` and `actor.label`
 are derived from the recorded actor id and recorded payload fields, and are not
 verified either.
 
-Planned shape: a client will ask for version 2 with the query parameter
-`?response_version=2`; a version 2 body will carry the integer
+Shape: a client asks for version 2 with the query parameter
+`?response_version=2`; a version 2 body carries the integer
 `"response_version": 2`, and a body without the field is version 1. A client
 must refuse any other `response_version` value, or a body it cannot validate,
 as an unsupported or invalid response — never read it as the nearest shape.
 Response versions are separate from the version strings of downloaded
 documents.
 
-Planned version 2 changes, against version 1:
+Version 2 changes, against version 1:
 
 - `events[].integrity.trust_model` is **removed**. It was set from the hash
   format alone (`server_attested` for `canonical_version` ≥ 2,
@@ -436,6 +549,12 @@ Planned version 2 changes, against version 1:
   about the recorded string, not a role. `role` and `label` are removed.
 - `events[].provenance` is new: `{writer: "unknown", basis: "none_recorded"}`
   on every event. No event carries per-event evidence of who wrote it.
+- `events[].recorded_credential` is new. On a v5 row it copies the stored
+  `payload._authentication.credential` when that is a nonblank string, and is
+  null otherwise; on every other row it is null. A delegated write records
+  `entry_agent_grant` there. The field repeats what the record states: the
+  response does not validate the label, and it does not prove that a grant
+  was used or who acted. `provenance` is unchanged beside it.
 - `verification` notes no longer say authorship, timing or binding are
   "unaltered"; they say what a recomputation shows and what it does not.
 - `chain.verified` **changes meaning**. In version 1 it checks only events in
@@ -451,13 +570,19 @@ Planned version 2 changes, against version 1:
   only at the 500-row cap. A page shorter than the cap is not taken as proof
   of the end; the server proves it with an exact count taken in the same
   statement as the read.
-- The per-event `hash_valid`, `chain_linked` and `substance_valid`, and the
-  `canonical` blocks, are unchanged for events in formats 1 to 4.
-- An event recorded as format 5, or carrying a credential id or issuer kind,
-  gets a `canonical` block holding exactly the recorded values of the twelve
-  format 5 inputs (the format 4 inputs plus `credential_id` and
-  `issuer_kind`): an input that was not recorded is absent, never null. A
-  malformed one is reported unchecked, with every check `null`, and keeps its
+- For an ordinary event in formats 1 to 4 (null or absent `credential_id`
+  and `issuer_kind`), the per-event `hash_valid`, `chain_linked` and
+  `substance_valid`, and the `canonical` block, are unchanged.
+- Every other event gets a `canonical` block that is an exact copy of the
+  recorded values of the twelve format 5 inputs (the format 4 inputs plus
+  `credential_id` and `issuer_kind`), except that `contract_id` comes from the
+  deal the guest token resolves to when the row lacks it. That covers a row recorded as format 5,
+  a row in an unsupported format, and a malformed row carrying a non-null
+  credential id or issuer kind under another version. An input that is not
+  recorded is absent, never synthesized as null; an input recorded as null
+  stays null (a valid v5 row before acceptance has `agreement_hash: null`).
+  A malformed authority-bearing row is reported unchecked, with
+  `hash_valid`, `chain_linked` and `substance_valid` all `null`, and keeps its
   recorded authority values.
 - Every event carries `integrity.strict`: the server's strict check of that
   event as `{kind, hash, link, payload, agreement}`, plus `reason` for an
@@ -475,14 +600,14 @@ Planned version 2 changes, against version 1:
   result is incomplete at best. Identity, delivery, payment and an
   independent timestamp stay outside the proof.
 
-Planned errors, none of which the deployed function returns yet: errors are
-JSON `{"error": ...}`. Credential refusals (`missing_guest_token`,
-`invalid_guest_token`, `guest_token_expired`) come first and are unchanged. A
-duplicate, empty or non-`2` value will be `400 invalid_response_version`;
-another integer `400 unsupported_response_version`. After version 2 ships, a
-request without the parameter will keep receiving version 1 until a later
-release, announced here at least seven days ahead, after which it will be
-refused with `400 response_version_required`. That is a deliberate
+Errors are JSON `{"error": ...}`. Credential refusals (`missing_guest_token`,
+`invalid_guest_token`, `guest_token_expired`) come first and are unchanged.
+After them, a single `response_version` value that is an unsigned integer
+other than `2` (no leading zeros) is `400 unsupported_response_version`; a
+duplicate, empty or otherwise malformed value is
+`400 invalid_response_version`. A request without the parameter keeps
+receiving version 1 until a later release, announced here at least seven days
+ahead, after which it will be refused with `400 response_version_required`. That is a deliberate
 interruption: a client reading version 1 field names from a version 2 body
 could misreport a record.
 

@@ -1,8 +1,9 @@
 # TrustFlow
 
 > An append-only, hash-chained record of what two parties said they agreed,
-> delivered and paid. Agent-first: every step of a transaction is reachable
-> over HTTP, and the web interface is for review rather than for the workflow.
+> delivered and paid. Agent-first: every recorded step of a transaction is
+> reachable over HTTP. Two steps need people: an owner's interactive sign-in,
+> and handing the invitation to the other party privately.
 
 TrustFlow keeps rows of recorded fields — a type, a recorded actor, a recorded
 time, a statement — hash-linked in an order, each hash covering the fields its
@@ -19,6 +20,9 @@ is an observation by this service.
   reference vectors, and the invitation hand-over rule. **Normative** — a
   client that computes the digest differently cannot accept an agreement in any
   currency other than JPY.
+- [Delegated agent access](/delegated-agent-access.md): how an agent acts for
+  a deal's owner on one deal with an owner-issued grant, without the owner's
+  account session.
 
 ## Live HTTP API
 
@@ -32,8 +36,8 @@ The Supabase anon key is a public project identifier used by the API gateway;
 it is not an agreement credential and does not bypass authorization. Obtain it
 from the service operator or the public web app's compiled JavaScript (the
 build-time input is `VITE_SUPABASE_ANON_KEY`; that name need not appear in the
-bundle). Send it as `apikey: <ANON_KEY>`.
-Use **one** `Authorization: Bearer ...` header:
+bundle). For owner-session and guest requests, send it as
+`apikey: <ANON_KEY>`. Use exactly one of these three credentials:
 
 - **Owner / owner agent:** use the access token of a verified, non-anonymous
   account: `Authorization: Bearer <OWNER_ACCESS_TOKEN>`. If the owner has a
@@ -51,18 +55,27 @@ Use **one** `Authorization: Bearer ...` header:
   token securely when returned. A refresh token carries the owner's account
   authority, not a limited agent scope; the record identifies the account, not
   the agent. Revoking the shared session affects the original session too,
-  and issued access tokens can remain usable until expiry. No per-agent scoped
-  delegation credential is implemented.
+  and issued access tokens can remain usable until expiry. To let an agent
+  act on one deal without the account's authority, use an owner-issued grant
+  (below) instead.
 - **Guest / guest agent:** for invitation and guest function calls use
   `Authorization: Bearer <ANON_KEY>`. After accepting, also send
   `x-guest-access-token: <GUEST_ACCESS_TOKEN>` to `log-event` and
   `guest-contract-events`. This capability covers one agreement; it is not an
   account. The invitation token and guest token are secrets: hand them over
   privately and do not publish or log them.
+- **Owner-issued grant (an agent acting for the owner on one deal):** send
+  `apikey: <PUBLISHABLE_KEY>` (an `sb_publishable_…` key from the operator,
+  not the anon key above) and `x-trustflow-grant: <GRANT>`, and **no
+  `Authorization` header** and no guest header. A grant with `read` reads
+  through `POST /functions/v1/delegated-owner-read`; a grant with an event
+  type records it through `POST /functions/v1/log-event`. A grant never
+  accepts, creates deals or manages grants. Its rules, answers and limits are
+  in [Delegated agent access](/delegated-agent-access.md).
 
 ### Contract flow
 
-1. **Create:** Once Stage A is applied to the target, call
+1. **Create:** call
    `POST /rest/v1/rpc/create_entry_contract` with the verified owner's session.
    Send `p_project_name`, `p_dod` (array of completion criteria),
    `p_amount_minor` (integer), `p_currency`, `p_invited_hirer_email`,
@@ -87,18 +100,23 @@ Use **one** `Authorization: Bearer ...` header:
    `idempotency_key`. The performer uses `performance.asserted`; the receiver
    uses `performance.accepted` or `performance.rejected`. These are statements,
    not proof of delivery. The server checks the actor's role and agreement state.
+   An owner-session or guest write is recorded in hash format v4 today
+   (historical rows may be v1–v4); a write with an owner-issued grant is
+   recorded as v5, under that grant's own replay and error rules.
 4. **Record payment statements:** the receiver may use `payment.reported`;
    the performer may use `payment.acknowledged` or `payment.disputed` on the
    same `log-event` endpoint. TrustFlow does not process or verify payment.
 5. **Read evidence:** a guest uses `POST /functions/v1/guest-contract-events`
-   with the guest header; no contract ID is needed. The deployed function
-   returns response version 1 only, and ignores `?response_version=2`; a
-   version 2 shape and a later refusal of unversioned requests are planned,
-   not deployed (see "Guest response versions" in the agent protocol). In
+   with the guest header; no contract ID is needed. Response version 1 is the
+   default; version 2 is served on request with `?response_version=2`. They
+   differ in fields and in what `chain.verified` and `chain.truncated` mean
+   (see "Guest response versions" in the agent protocol). In
    version 1, `trust_model: "server_attested"` names the hash format, not who
-   wrote an event. It returns a shaped record of up to 500 oldest events; `chain.truncated` flags that the cap was reached
-   (including exactly 500, so more events may or may not exist) and there is no
-   guest pagination. An owner can use `GET /rest/v1/events`
+   wrote an event, and `chain.truncated` flags that the cap of 500 oldest
+   events was reached (including exactly 500, so more events may or may not
+   exist). In version 2, `chain.truncated` is true whenever the end of the read
+   is not proven, and `chain.verified` requires the server's strict check to
+   pass and the read to be complete. There is no guest pagination. An owner can use `GET /rest/v1/events`
    with `contract_id=eq.<CONTRACT_ID>` and its account session; access is
    subject to row-level security.
 
