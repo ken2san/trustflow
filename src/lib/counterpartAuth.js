@@ -107,9 +107,7 @@ export function createCounterpartAuth({
     try {
       const { error } = (await s.client.auth.signOut({ scope: 'local' })) ?? {}
       revoked = !error
-    } catch {
-      revoked = false
-    }
+    } catch { /* not revoked */ }
     try { await s.client.auth.stopAutoRefresh?.() } catch { /* listener cleanup only */ }
     return { revoked }
   }

@@ -518,41 +518,6 @@ export async function requestSignInCode(email, captchaToken = null) {
 }
 
 /**
- * Row 10 counterpart entry only: send a code that may CREATE an account
- * (`shouldCreateUser: true`, decision D1(b)), so someone invited to a deal
- * who has never used TrustFlow can prove their mailbox. `requestSignInCode`
- * above stays sign-in only; this is never wired to SignInView.
- *
- * Not measured against hosted GoTrue yet: whether a brand-new address gets an
- * OTP code (not only a link) and whether `verifyOtp({ type: 'email' })` then
- * sets `email_confirmed_at` must be checked on E2E before the flag is turned on.
- *
- * @returns {Promise<{ ok: boolean, reason: string|null }>}
- *          reason is 'not_configured' | 'rate_limited' | 'captcha_failed'
- *                  | 'invalid_email' | 'error'
- */
-export async function requestCounterpartCode(email, captchaToken = null) {
-  if (!supabase) return { ok: false, reason: 'not_configured' }
-
-  const address = String(email ?? '').trim()
-  if (!address) return { ok: false, reason: 'invalid_email' }
-
-  const { error } = await supabase.auth.signInWithOtp({
-    email: address,
-    options: { shouldCreateUser: true, ...captchaOptions(captchaToken) },
-  })
-  if (!error) return { ok: true, reason: null }
-
-  const code = error.code ?? ''
-  if (code === 'captcha_failed') return { ok: false, reason: 'captcha_failed' }
-  if (code === 'over_email_send_rate_limit') return { ok: false, reason: 'rate_limited' }
-  if (code === 'email_address_invalid') return { ok: false, reason: 'invalid_email' }
-  // No 'unknown_email' here: this request may create the account, and the
-  // remembered-address cleanup in requestSignInCode does not apply.
-  return { ok: false, reason: 'error' }
-}
-
-/**
  * The live authenticated user. Unlike getAuthState it never falls back to a
  * remembered address, so a caller deciding who the account is reads only what
  * the session holds now (including `email_confirmed_at`).

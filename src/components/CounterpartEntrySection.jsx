@@ -16,11 +16,18 @@
 // The OTP transaction lives in createCounterpartOtpFlow: the code is verified
 // only against the address it was sent to, and the address and stage cannot
 // change while a send or verify is in flight.
+//
+// The section owns its auth (createCounterpartAuth): a private, in-memory
+// client created when this form mounts and disposed when it unmounts. App
+// keys the section by invite, so a different invite is a new form and a new
+// client. Nothing here reads or writes the shared session, App's account or
+// Home (docs/row10-auth-design-v2.md §2.1).
 
 import React from 'react';
 import { Bot, Mail, Loader2, AlertTriangle, CheckCircle2, LogOut } from 'lucide-react';
 import { RATE_LIMIT_MESSAGE } from '../lib/earnerAuth.js';
-import { c3Advisory, createCounterpartOtpFlow } from '../lib/counterpartEntry.js';
+import { c3Advisory, counterpartAccountFromUser, createCounterpartOtpFlow } from '../lib/counterpartEntry.js';
+import { createCounterpartAuth } from '../lib/counterpartAuth.js';
 
 const REQUEST_ERRORS = {
   rate_limited: RATE_LIMIT_MESSAGE,
@@ -30,18 +37,48 @@ const REQUEST_ERRORS = {
   error: 'The code could not be sent. Try again in a moment.',
 };
 
-const SWITCH_FAILED = 'Signing out did not complete. This browser may still hold that account; try again.';
-
 const VERIFY_ERRORS = {
   invalid_code: 'That code was not correct. Check the most recent email and try again.',
   expired_code: 'That code has expired. Request a new one.',
   not_configured: 'Signing in is unavailable — this build has no Supabase connection.',
   error: 'The code could not be checked. Try again in a moment.',
-  busy: 'Another sign-in step is still finishing. Try again in a moment.',
-  superseded: "This browser's account changed while the code was being checked. Check the account shown here.",
+  unconfirmed: 'That code was accepted, but the account behind it has no confirmed email at this address. Request a new code.',
 };
 
-export default function CounterpartEntrySection({
+const UNAVAILABLE = Object.freeze({ ok: false, reason: 'error' });
+const UNAVAILABLE_VERIFY = Object.freeze({ user: null, reason: 'error' });
+
+/**
+ * The section as App mounts it: one private auth controller per mount. It is
+ * created in an effect, not at render, so StrictMode's mount, unmount, mount
+ * leaves a live one; the discarded one never made a client.
+ */
+export default function CounterpartEntrySection({ invitedEmail = null, captchaToken = null, captchaSlot = null }) {
+  const [account, setAccount] = React.useState(() => counterpartAccountFromUser(null));
+  const authRef = React.useRef(null);
+  React.useEffect(() => {
+    const auth = createCounterpartAuth({ onAccount: setAccount });
+    authRef.current = auth;
+    return () => {
+      if (authRef.current === auth) authRef.current = null;
+      auth.dispose();
+    };
+  }, []);
+
+  return (
+    <CounterpartEntryForm
+      account={account}
+      invitedEmail={invitedEmail}
+      captchaSlot={captchaSlot}
+      onRequestCode={(email) => authRef.current?.requestCode(email, captchaToken) ?? Promise.resolve(UNAVAILABLE)}
+      onVerifyCode={(email, code) => authRef.current?.verify(email, code) ?? Promise.resolve(UNAVAILABLE_VERIFY)}
+      onSwitchAccount={() => { authRef.current?.switchAccount(); }}
+    />
+  );
+}
+
+/** The form itself, from the account its controller verified. */
+export function CounterpartEntryForm({
   account,
   // Pre-fill only. The invitation's address is a hint about which mailbox to
   // use, never proof of who holds this browser.
@@ -50,31 +87,23 @@ export default function CounterpartEntrySection({
   onVerifyCode,
   onSwitchAccount,
   captchaSlot = null,
-  // True while any counterpart verify or sign-out is in flight, including one
-  // started by an earlier copy of this form. Every control is then disabled,
-  // so no competing auth operation can start.
-  authBusy = false,
 }) {
   const [email, setEmail] = React.useState(invitedEmail ?? '');
   const [code, setCode] = React.useState('');
   const [otp, setOtp] = React.useState({ stage: 'email', sentTo: null, error: null });
-  const [switching, setSwitching] = React.useState(false);
-  const [switchFailed, setSwitchFailed] = React.useState(false);
 
   const [flow] = React.useState(() => createCounterpartOtpFlow({ onChange: setOtp }));
   // An unmount abandons any in-flight send or verify.
   React.useEffect(() => () => flow.reset(), [flow]);
 
   const { stage, sentTo } = otp;
-  const busy = stage === 'busy' || stage === 'verifying' || authBusy;
+  const busy = stage === 'busy' || stage === 'verifying';
   const verified = account?.status === 'verified';
   const advisory = c3Advisory(account, invitedEmail);
   const errorTable = otp.error?.kind === 'request' ? REQUEST_ERRORS : VERIFY_ERRORS;
-  const error = otp.error
-    ? (errorTable[otp.error.reason] ?? errorTable.error)
-    : (switchFailed ? SWITCH_FAILED : null);
+  const error = otp.error ? (errorTable[otp.error.reason] ?? errorTable.error) : null;
 
-  const sendCode = () => { setSwitchFailed(false); flow.send(email, onRequestCode); };
+  const sendCode = () => { flow.send(email, onRequestCode); };
 
   const submitCode = async () => {
     const result = await flow.verify(code, onVerifyCode);
@@ -83,19 +112,12 @@ export default function CounterpartEntrySection({
 
   const changeAddress = () => { if (flow.changeAddress()) setCode(''); };
 
-  const switchAccount = async () => {
-    setSwitching(true);
-    setSwitchFailed(false);
+  // Forgets this form's account at once; its session is revoked in the
+  // background on its own client, which nothing else reads.
+  const switchAccount = () => {
     flow.reset();
     setCode('');
-    try {
-      const result = await onSwitchAccount();
-      if (result?.ok === false) setSwitchFailed(true);
-    } catch {
-      setSwitchFailed(true);
-    } finally {
-      setSwitching(false);
-    }
+    onSwitchAccount();
   };
 
   return (
@@ -140,20 +162,14 @@ export default function CounterpartEntrySection({
           </p>
           <button
             onClick={switchAccount}
-            disabled={switching || authBusy}
-            className="flex items-center gap-2 text-xs text-slate-400 hover:text-white transition-colors disabled:opacity-40"
+            className="flex items-center gap-2 text-xs text-slate-400 hover:text-white transition-colors"
           >
-            {switching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <LogOut className="w-3.5 h-3.5" />}
+            <LogOut className="w-3.5 h-3.5" />
             Use a different account
           </button>
         </div>
       ) : stage === 'email' || stage === 'busy' ? (
         <div className="space-y-3">
-          {account?.status === 'unconfirmed' && (
-            <p className="text-xs text-amber-400">
-              This browser's account has no confirmed email. Confirm one with a code below.
-            </p>
-          )}
           <input
             type="email"
             value={email}
@@ -208,13 +224,6 @@ export default function CounterpartEntrySection({
             Use a different address
           </button>
         </div>
-      )}
-
-      {authBusy && (
-        <p role="status" className="flex items-center gap-2 text-xs text-slate-400">
-          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          Finishing a sign-in step for this browser…
-        </p>
       )}
 
       {error && (

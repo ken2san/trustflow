@@ -68,8 +68,7 @@ import { currentActorIdentity } from './lib/identity.js';
 import { createContract, listContracts, inviteUrlFor, fetchInvite, acceptInvite, fetchGuestEvidence, deleteDraftContract, reissueGuestAccess, guestAccessUrlFor, shownTermsDigest } from './lib/contracts.js';
 import { canShowOwnerCredentials, subscribeAppAuthBoundary } from './lib/entryCredentials.js';
 import {
-  canShowCounterpartEntry, counterpartAccountFromUser, createCounterpartSession,
-  createIdentityEpochTracker, commitGuardedSession, gateAppAuthPublish,
+  canShowCounterpartEntry, createIdentityEpochTracker, commitGuardedSession, gateAppAuthPublish,
 } from './lib/counterpartEntry.js';
 import { supabase } from './lib/supabase.js';
 import { storeGuestAccessToken, listGuestAgreementIds, getGuestAgreementLabel } from './lib/guestSession.js';
@@ -80,8 +79,7 @@ import {
 import {
   requestEarnerVerification, verifyEarnerOtp, isEarnerVerified,
   requestSignInCode, verifySignInCode, getAuthState, signOutEarner,
-  recallEarnerEmail, describeAuthError, requestCounterpartCode, readLiveUser,
-  isAuthOperationPending, subscribeAuthOperations, whenAuthSettled, ensureClaimSession,
+  recallEarnerEmail, describeAuthError, readLiveUser, whenAuthSettled, ensureClaimSession,
 } from './lib/earnerAuth.js';
 
 
@@ -215,7 +213,7 @@ const App = () => {
   const [contractsLoading, setContractsLoading] = useState(true);
   const [contractsError, setContractsError] = useState(null);
   // Advances whenever owner rows are cleared for a sign-out or account change
-  // (the App auth boundary and the counterpart session both clear them). A
+  // (the App auth boundary clears them). A
   // session snapshot that began under an older epoch must not publish, or it
   // could restore the previous account's rows, invite tokens included.
   const ownerEpochRef = useRef(0);
@@ -495,66 +493,16 @@ const App = () => {
   }, [addToast]);
 
   // Row 10 counterpart entry (default-off VITE_COUNTERPART_CREDENTIALS_UI).
-  // The account shown there comes from the live session only. Its handlers
-  // never call setView or touch the URL, so the invite (`?token=`, view
-  // 'invite', inviteData) survives OTP, sign-out and account switch.
+  // The section proves the counterpart's mailbox on its own private,
+  // in-memory auth client (counterpartAuth.js). It never reads or writes this
+  // App's session, account, Home rows or agreement, and it never calls setView
+  // or touches the URL, so the invite (`?token=`, view 'invite', inviteData)
+  // survives OTP and account switch.
   const showCounterpartEntry = view === 'invite'
     && canShowCounterpartEntry({ inviteData, tokenError: inviteTokenError });
-  // The counterpart session's lifetime is keyed to the invite it serves, not
-  // only to visibility: a different invite gets a fresh session and form.
+  // The section, and so its auth client, is keyed to the invite it serves: a
+  // different invite gets a fresh form and client.
   const counterpartInviteKey = showCounterpartEntry ? inviteData.contract_id : null;
-  const [counterpartAccount, setCounterpartAccount] = useState(() => counterpartAccountFromUser(null));
-  // True while any session write (verify, sign-out — owner or counterpart) is
-  // queued or running in this browser tab (earnerAuth's boundary, which is
-  // module state and outlives this view). While true, the section is disabled.
-  const [counterpartAuthBusy, setCounterpartAuthBusy] = useState(() => isAuthOperationPending());
-  useEffect(() => subscribeAuthOperations(setCounterpartAuthBusy), []);
-  // One session boundary per invite (createCounterpartSession): account reads,
-  // OTP completion and sign-out reconcile publish only identity-checked,
-  // non-superseded snapshots.
-  const counterpartSessionRef = useRef(null);
-  useEffect(() => {
-    if (!counterpartInviteKey) return undefined;
-    const session = createCounterpartSession({
-      authClient: supabase?.auth,
-      readLiveUser,
-      verifyCode: verifySignInCode,
-      signOut: signOutEarner,
-      getAuthState,
-      listContracts,
-      authOps: { isPending: isAuthOperationPending, subscribe: subscribeAuthOperations },
-      onAccount: setCounterpartAccount,
-      onAuth: setAuth,
-      onContracts: ({ contracts, error }) => {
-        setMyContracts(contracts);
-        setContractsError(error ? (error.message ?? String(error)) : null);
-        setContractsLoading(false);
-      },
-      onOwnerCleared: () => {
-        ownerEpochRef.current += 1;
-        setMyContracts([]);
-        setAgreement(prev => (prev?.source === 'owner' ? null : prev));
-      },
-    });
-    counterpartSessionRef.current = session;
-    return () => {
-      session.dispose();
-      if (counterpartSessionRef.current === session) counterpartSessionRef.current = null;
-      setCounterpartAccount(counterpartAccountFromUser(null));
-    };
-  }, [counterpartInviteKey]);
-
-  const handleCounterpartVerify = useCallback(async (email, code) => (
-    counterpartSessionRef.current
-      ? counterpartSessionRef.current.verify(email, code)
-      : { user: null, reason: 'error' }
-  ), []);
-
-  const handleCounterpartSwitchAccount = useCallback(async () => (
-    counterpartSessionRef.current
-      ? counterpartSessionRef.current.switchAccount()
-      : { ok: false }
-  ), []);
 
   const authRef = useRef(auth);
   useEffect(() => { authRef.current = auth; }, [auth]);
@@ -1553,12 +1501,8 @@ const App = () => {
             counterpartSlot={showCounterpartEntry ? (
               <CounterpartEntrySection
                 key={counterpartInviteKey}
-                account={counterpartAccount}
-                authBusy={counterpartAuthBusy}
                 invitedEmail={inviteData?.invited_hirer_email ?? null}
-                onRequestCode={(email) => requestCounterpartCode(email, captchaToken)}
-                onVerifyCode={handleCounterpartVerify}
-                onSwitchAccount={handleCounterpartSwitchAccount}
+                captchaToken={captchaToken}
                 captchaSlot={<CaptchaChallenge onToken={setCaptchaToken} />}
               />
             ) : null}
