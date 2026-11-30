@@ -272,7 +272,7 @@ describe('App wiring (source checks)', () => {
   it('owner auth is back to its pre-Row-10 code: no lock, marker or gate', () => {
     const boundary = block('useEffect(() => subscribeAppAuthBoundary({', '}), []);')
     expect(boundary).toMatch(/getRememberedEmail: recallEarnerEmail,\s+setAuth,\s+clearOwnerState: \(\) => \{/)
-    expect(app).toMatch(/const identity = await ensureActorIdentity\(sentToken\);\s+if \(identity\.source !== 'supabase-auth'\)/)
+    expect(app).toMatch(/const identity = await ensureActorIdentity\(sentToken\);\s+if \(stale\(\)\) return;\s+if \(identity\.source !== 'supabase-auth'\)/)
     expect(app).toMatch(/await requestEarnerVerification\(/)
     expect(app).toMatch(/await verifyEarnerOtp\(/)
     expect(app).not.toMatch(/ensureClaimSession|gateAppAuthPublish|whenAuthSettled|isAuthOperationPending/)

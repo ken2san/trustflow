@@ -916,12 +916,32 @@ const App = () => {
     return true;
   }, [byocForm, addToast]);
 
+  // The modal's send/verify state lives here, in App, so closing the modal
+  // used to leave it as it was: a send stuck in 'busy' (the shared client's
+  // fetch has no timeout) came back on reopen until a reload (T306). Closing
+  // now resets it and bumps this run id, and a send or verify from a closed
+  // modal drops its results instead of writing them into the next one.
+  const byocRunRef = useRef(0);
+  const closeByocForm = useCallback(() => {
+    byocRunRef.current += 1;
+    setShowBYOCForm(false);
+    setInviteLink(null);
+    setInviteLinkCopied(false);
+    setOtpStage('idle');
+    setOtpCode('');
+    setOtpError(null);
+  }, []);
+
   const handleSendInvite = useCallback(async () => {
+    const run = byocRunRef.current;
+    const stale = () => run !== byocRunRef.current;
     setOtpError(null);
     setOtpStage('busy');
     try {
       if (await isEarnerVerified()) {
+        if (stale()) return;
         await persistContractAndLink();
+        if (stale()) return;
         setOtpStage('idle');
         return;
       }
@@ -931,6 +951,7 @@ const App = () => {
       // the person is in front of a form they chose to fill in.
       const sentToken = takeCaptchaToken();
       const identity = await ensureActorIdentity(sentToken);
+      if (stale()) return;
       if (identity.source !== 'supabase-auth') {
         // Three different causes, and they must not share a sentence: no
         // challenge was shown because this build has none, a challenge was
@@ -950,6 +971,7 @@ const App = () => {
       setActorId(identity.actorId);
 
       const { error } = await requestEarnerVerification((byocForm.earnerEmail || '').trim());
+      if (stale()) return;
       if (error) {
         setOtpError(describeAuthError(error) ?? error.message ?? 'Could not send the code.');
         setOtpStage('idle');
@@ -963,21 +985,26 @@ const App = () => {
       setOtpCode('');
       setOtpStage('code');
     } catch (err) {
+      if (stale()) return;
       setOtpError(describeAuthError(err) ?? String(err?.message ?? err));
       setOtpStage('idle');
     }
   }, [byocForm, persistContractAndLink, takeCaptchaToken]);
 
   const handleVerifyEarnerCode = useCallback(async () => {
+    const run = byocRunRef.current;
+    const stale = () => run !== byocRunRef.current;
     setOtpError(null);
     setOtpStage('busy');
     const { error } = await verifyEarnerOtp((byocForm.earnerEmail || '').trim(), otpCode);
+    if (stale()) return;
     if (error) {
       setOtpError(error.message ?? 'That code did not work.');
       setOtpStage('code');
       return;
     }
     const ok = await persistContractAndLink();
+    if (stale()) return;
     setOtpStage(ok ? 'idle' : 'code');
   }, [byocForm, otpCode, persistContractAndLink]);
 
@@ -1077,7 +1104,7 @@ const App = () => {
 
       {/* BYOC Form Modal */}
       {showBYOCForm && (
-        <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/60 backdrop-blur-sm px-4" onClick={e => { if (e.target === e.currentTarget) { setShowBYOCForm(false); setInviteLink(null); setInviteLinkCopied(false); } }}>
+        <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/60 backdrop-blur-sm px-4" onClick={e => { if (e.target === e.currentTarget) closeByocForm(); }}>
           <div className="bg-[#0f172a] border border-white/10 rounded-[36px] w-full max-w-md shadow-2xl animate-fade-in-up flex flex-col max-h-[92vh]">
             {/* Header */}
             <div className="flex items-start justify-between px-10 pt-10 pb-2">
@@ -1085,7 +1112,7 @@ const App = () => {
                 <h3 className="text-2xl font-black text-white mb-1">Work with someone you know</h3>
                 <p className="text-slate-400 text-sm">They can review the terms before creating an account.</p>
               </div>
-              <button onClick={() => { setShowBYOCForm(false); setInviteLink(null); setInviteLinkCopied(false); }} className="ml-4 mt-1 text-slate-500 hover:text-white transition-colors shrink-0" aria-label="Close">
+              <button onClick={closeByocForm} className="ml-4 mt-1 text-slate-500 hover:text-white transition-colors shrink-0" aria-label="Close">
                 <X className="w-5 h-5" />
               </button>
             </div>
