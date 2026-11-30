@@ -57,23 +57,86 @@ export function c3Advisory(account, invitedEmail) {
 const NO_ACCOUNT = Object.freeze({ status: 'none', userId: null, email: null })
 
 /**
- * The counterpart section's session boundary (T220 must-fix 1).
+ * One identity-checked snapshot of who this browser is and which rows that
+ * account may read. Returns null when `isCurrent()` turned false during any
+ * await, or when the auth state or rows cannot be tied to the live user.
  *
- * Every async result (account read, OTP completion, sign-out reconcile,
- * contract list) is bound to a generation. The generation advances on
- * dispose, on sign-out, and whenever the live identity changes (an auth event
- * or a read naming a different user than the one last known). A completion
- * from an older generation writes nothing. On an identity change the shown
- * account and the owner's contract list are cleared at once, before any
- * re-read resolves, so the previous account's rows (which include invite
- * tokens and private terms, and which Home renders) never linger or return.
+ * `isCurrent` must be captured by the caller before calling, so a snapshot
+ * that began before a sign-out or account change can never be published.
+ * A signed-in state, or any rows, must match a successful live read of the
+ * same user id; a read that failed is never taken as "nobody".
  *
- * Only account reads are additionally sequenced: the latest read wins even
- * within one generation.
+ * @returns {Promise<null|{ state, contracts, error, user, liveOk }>}
+ */
+export async function loadSessionSnapshot({ getAuthState, listContracts, readLiveUser, isCurrent }) {
+  const state = await getAuthState()
+  if (!isCurrent()) return null
+  const { contracts = [], error = null } = (await listContracts()) ?? {}
+  if (!isCurrent()) return null
+  const live = await readLiveUser()
+  if (!isCurrent()) return null
+  const liveId = live?.ok ? (live.user?.id ?? null) : undefined
+  const needsIdentity = state?.status === 'signed_in' || contracts.length > 0
+  if (needsIdentity && (liveId === undefined || liveId !== (state?.userId ?? null))) return null
+  if (live?.ok && liveId !== (state?.userId ?? null)) return null
+  return { state, contracts, error, user: live?.ok ? (live.user ?? null) : null, liveOk: live?.ok === true }
+}
+
+/**
+ * Serializes auth-changing counterpart operations (OTP verify, sign-out).
+ *
+ * Created once by App and shared by every counterpart session, so it outlives
+ * a form remount (guest identify and back) and a session disposal. While it is
+ * held no other verify or switch can start, and the form is disabled. A
+ * release from a disposed session asks the next one to reconcile the SDK
+ * session it may have installed, before anything else is admitted.
+ */
+export function createAuthOperationLock(onChange = () => {}) {
+  let held = false
+  const listeners = new Set()
+  return {
+    get held() { return held },
+    /** @returns {null|((opts?: { reconcile?: boolean }) => void)} */
+    acquire() {
+      if (held) return null
+      held = true
+      onChange(true)
+      let done = false
+      return ({ reconcile = false } = {}) => {
+        if (done) return
+        done = true
+        held = false
+        onChange(false)
+        for (const fn of [...listeners]) fn({ reconcile })
+      }
+    },
+    onRelease(fn) {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+  }
+}
+
+/**
+ * The counterpart section's session boundary (T220/T221 must-fix 1 and 2).
+ *
+ * - Identity: `idSeq` advances whenever the live user changes (an auth event,
+ *   or a live read naming someone else). Each change clears the shown account
+ *   and the owner's rows at once (onAccount none, onOwnerCleared).
+ * - Reads: a plain account read publishes only if no identity change happened
+ *   since it began, it is the latest read, and no operation holds the lock.
+ * - Operations (verify, switch account) take the shared lock before their
+ *   first await and end with `reconcile`, the only path that publishes auth
+ *   and rows. Reconcile captures `idSeq` before each snapshot and publishes
+ *   only a snapshot whose auth, rows and live user agree and that no identity
+ *   change overtook. The SDK's own SIGNED_IN/SIGNED_OUT for the operation is
+ *   just the identity change the reconcile then confirms; an unrelated
+ *   transition is also only ever published as the live truth, never as the
+ *   operation's success.
  */
 export function createCounterpartSession({
   authClient,
-  getUser,
+  readLiveUser,
   verifyCode,
   signOut,
   getAuthState,
@@ -82,91 +145,139 @@ export function createCounterpartSession({
   onAuth,
   onContracts,
   onOwnerCleared,
+  lock = createAuthOperationLock(),
 }) {
-  let gen = 0
+  let idSeq = 0
   let readSeq = 0
   let disposed = false
   // undefined = not yet known; null = known to have no session.
   let knownUserId
 
-  const live = g => !disposed && g === gen
-
   const identityChanged = (userId) => {
-    gen += 1
+    idSeq += 1
     knownUserId = userId
     readSeq += 1
     onAccount(NO_ACCOUNT)
     onOwnerCleared()
   }
 
-  // Record who the live session is. Returns false if that is a change.
   const observe = (userId) => {
-    if (knownUserId === undefined) { knownUserId = userId; return true }
-    if (userId !== knownUserId) { identityChanged(userId); return false }
-    return true
+    if (knownUserId === undefined) knownUserId = userId
+    else if (userId !== knownUserId) identityChanged(userId)
   }
 
   const read = async () => {
-    const g = gen
-    const seq = ++readSeq
-    const user = await getUser()
-    if (!live(g) || seq !== readSeq) return
-    observe(user?.id ?? null)
+    const seq = idSeq
+    const mine = ++readSeq
+    const live = await readLiveUser()
+    if (disposed || seq !== idSeq || mine !== readSeq || lock.held || !live?.ok) return
+    observe(live.user?.id ?? null)
+    if (seq !== idSeq) return
     readSeq += 1
-    onAccount(counterpartAccountFromUser(user))
+    onAccount(counterpartAccountFromUser(live.user))
+  }
+
+  /** Publish one confirmed snapshot. @returns {{ settled: boolean, user: object|null, liveOk: boolean }} */
+  const reconcile = async () => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (disposed) break
+      const seq = idSeq
+      const snap = await loadSessionSnapshot({
+        getAuthState, listContracts, readLiveUser,
+        isCurrent: () => !disposed && seq === idSeq,
+      })
+      if (!snap) continue
+      if (!snap.liveOk) return { settled: false, user: null, liveOk: false }
+      observe(snap.user?.id ?? null)
+      // A missed identity change was just detected: take a fresh snapshot.
+      if (seq !== idSeq) continue
+      readSeq += 1
+      onAccount(counterpartAccountFromUser(snap.user))
+      onAuth(snap.state)
+      onContracts({ contracts: snap.contracts, error: snap.error })
+      return { settled: true, user: snap.user, liveOk: true }
+    }
+    return { settled: false, user: null, liveOk: false }
+  }
+
+  // An operation that held the lock from a disposed session (a form or invite
+  // that is gone) may have installed an SDK session: reconcile it before this
+  // session admits anything else.
+  const offRelease = lock.onRelease(({ reconcile: needed }) => {
+    if (disposed) return
+    if (needed) reconcileUnderLock()
+    else read()
+  })
+  const reconcileUnderLock = async () => {
+    const release = lock.acquire()
+    if (!release) return
+    try {
+      await reconcile()
+    } finally {
+      release({ reconcile: disposed })
+    }
   }
 
   const { data } = authClient?.onAuthStateChange?.((event, session) => {
     if (disposed) return
-    const userId = session?.user?.id ?? null
-    if (event === 'SIGNED_OUT' && knownUserId !== null) identityChanged(null)
-    else observe(userId)
+    if (event === 'SIGNED_OUT') {
+      if (knownUserId !== null) identityChanged(null)
+    } else {
+      observe(session?.user?.id ?? null)
+    }
     read()
   }) ?? {}
 
   read()
 
-  /** Commit a confirmed live user's account, auth state and contracts. */
-  const commitLive = async (user) => {
-    observe(user?.id ?? null)
-    const g = gen
-    readSeq += 1
-    onAccount(counterpartAccountFromUser(user))
-    const auth = await getAuthState()
-    if (!live(g)) return
-    onAuth(auth)
-    if (auth?.status !== 'signed_in') return
-    const { contracts, error } = await listContracts()
-    if (!live(g)) return
-    onContracts({ contracts, error })
-  }
-
   return {
+    /** @returns {Promise<{ user: object|null, reason: string|null }>} */
     async verify(email, code) {
-      const result = await verifyCode(email, code)
-      if (disposed || !result?.user) return result
-      // The SDK established a session for result.user. Commit only if that is
-      // still the live session: a cross-tab change or sign-out meanwhile wins.
-      const user = await getUser()
-      if (disposed || !user || user.id !== result.user.id) return result
-      await commitLive(user)
-      return result
+      const release = disposed ? null : lock.acquire()
+      if (!release) return { user: null, reason: 'busy' }
+      try {
+        let result
+        try {
+          result = await verifyCode(email, code)
+        } catch {
+          result = { user: null, reason: 'error' }
+        }
+        if (!result?.user) return result ?? { user: null, reason: 'error' }
+        if (disposed) return result
+        const settled = await reconcile()
+        // Success only if the live session is the account this code proved.
+        if (settled.settled && settled.user?.id === result.user.id) return result
+        return { user: null, reason: 'superseded' }
+      } finally {
+        release({ reconcile: disposed })
+      }
     },
 
+    /** @returns {Promise<{ ok: boolean, reason?: string }>} */
     async switchAccount() {
-      identityChanged(null)
-      await signOut()
-      if (disposed) return { ok: false }
-      // Do not trust the sign-out result: reconcile with the live session.
-      const user = await getUser()
-      if (disposed) return { ok: false }
-      await commitLive(user)
-      return { ok: !user }
+      const release = disposed ? null : lock.acquire()
+      if (!release) return { ok: false, reason: 'busy' }
+      try {
+        // The expected sign-out: clear at once, so the SDK's SIGNED_OUT is
+        // no further change.
+        if (knownUserId !== null) identityChanged(null)
+        try {
+          await signOut()
+        } catch {
+          // Reconciled below with the live session either way.
+        }
+        if (disposed) return { ok: false }
+        const settled = await reconcile()
+        return { ok: settled.settled && settled.liveOk && settled.user === null }
+      } finally {
+        release({ reconcile: disposed })
+      }
     },
 
     dispose() {
       disposed = true
-      gen += 1
+      idSeq += 1
+      offRelease()
       data?.subscription?.unsubscribe?.()
     },
   }

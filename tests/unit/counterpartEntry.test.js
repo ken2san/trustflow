@@ -28,9 +28,9 @@ vi.mock('../../src/lib/supabase.js', () => ({
 
 const {
   canShowCounterpartEntry, counterpartAccountFromUser, c3Advisory,
-  createCounterpartSession, createCounterpartOtpFlow,
+  createCounterpartSession, createCounterpartOtpFlow, createAuthOperationLock, loadSessionSnapshot,
 } = await import('../../src/lib/counterpartEntry.js')
-const { requestCounterpartCode, requestSignInCode, getCurrentUser } =
+const { requestCounterpartCode, requestSignInCode, readLiveUser } =
   await import('../../src/lib/earnerAuth.js')
 const { default: InviteView } = await import('../../src/views/InviteView.jsx')
 const { default: CounterpartEntrySection } = await import('../../src/components/CounterpartEntrySection.jsx')
@@ -114,13 +114,16 @@ describe('counterpart auth requests', () => {
     }
   })
 
-  it('getCurrentUser reads the live user and never a remembered address', async () => {
+  it('readLiveUser reads the live user, and tells "no session" from a failed read', async () => {
     getUser.mockResolvedValue({ data: { user: { id: USER } }, error: null })
-    expect(await getCurrentUser()).toEqual({ id: USER })
-    getUser.mockResolvedValue({ data: null, error: new Error('no session') })
-    expect(await getCurrentUser()).toBeNull()
+    expect(await readLiveUser()).toEqual({ ok: true, user: { id: USER } })
+    const missing = Object.assign(new Error('Auth session missing!'), { name: 'AuthSessionMissingError' })
+    getUser.mockResolvedValue({ data: { user: null }, error: missing })
+    expect(await readLiveUser()).toEqual({ ok: true, user: null })
+    getUser.mockResolvedValue({ data: null, error: new Error('network') })
+    expect(await readLiveUser()).toEqual({ ok: false, user: null })
     getUser.mockRejectedValue(new Error('boom'))
-    expect(await getCurrentUser()).toBeNull()
+    expect(await readLiveUser()).toEqual({ ok: false, user: null })
   })
 })
 
@@ -191,6 +194,17 @@ describe('CounterpartEntrySection', () => {
   })
 })
 
+describe('CounterpartEntrySection while an auth operation is in flight', () => {
+  it('disables every control, including a freshly mounted form', () => {
+    const props = { invitedEmail: 'a@b.c', onRequestCode: noop, onVerifyCode: noop, onSwitchAccount: noop, authBusy: true }
+    const form = renderToStaticMarkup(React.createElement(CounterpartEntrySection, { ...props, account: counterpartAccountFromUser(null) }))
+    expect(form).toContain('Finishing a sign-in step')
+    expect(form.match(/<(input|button)\b[^>]*>/g).every(tag => /\sdisabled=""/.test(tag))).toBe(true)
+    const signedIn = renderToStaticMarkup(React.createElement(CounterpartEntrySection, { ...props, account: verified }))
+    expect(signedIn.match(/<button\b[^>]*>/g).every(tag => /\sdisabled=""/.test(tag))).toBe(true)
+  })
+})
+
 describe('App wiring (source checks)', () => {
   const app = readFileSync('src/App.jsx', 'utf8')
   const block = (start, end) => app.slice(app.indexOf(start), app.indexOf(end, app.indexOf(start)))
@@ -217,6 +231,27 @@ describe('App wiring (source checks)', () => {
     expect(app.match(/requestCounterpartCode\(/g)).toHaveLength(1)
   })
 
+  it('guards the bootstrap with the owner epoch, which every owner clear advances', () => {
+    const boot = block('// Session restoration.', 'useEffect(() => {\n    const raw')
+    expect(boot).toMatch(/const epoch = ownerEpochRef\.current;\s+const snap = await loadSessionSnapshot\(/)
+    expect(boot).toMatch(/isCurrent: \(\) => alive && epoch === ownerEpochRef\.current/)
+    expect(boot).not.toMatch(/setAuth\(state\)|await listContracts\(\)/)
+    expect(app).toMatch(/clearOwnerState: \(\) => \{\s+ownerEpochRef\.current \+= 1;/)
+    expect(app).toMatch(/onOwnerCleared: \(\) => \{\s+ownerEpochRef\.current \+= 1;/)
+  })
+
+  it('keys the session and form to the invite, and shares one App-lifetime lock', () => {
+    expect(app).toMatch(/const counterpartInviteKey = showCounterpartEntry \? inviteData\.contract_id : null;/)
+    expect(app).toMatch(/\}, \[counterpartInviteKey, counterpartLock\]\);/)
+    expect(app).toMatch(/const \[counterpartLock\] = useState\(\(\) => createAuthOperationLock\(setCounterpartAuthBusy\)\);/)
+    expect(app).toMatch(/key=\{counterpartInviteKey\}[\s\S]{0,120}authBusy=\{counterpartAuthBusy\}/)
+  })
+
+  it('leaves the owner sign-out handler as it was', () => {
+    expect(block('const handleSignOut = useCallback', '}, [addToast]);'))
+      .toMatch(/^const handleSignOut = useCallback\(async \(\) => \{\s+await signOutEarner\(\);\s+setAuth\(\{ status: 'anonymous'/)
+  })
+
   it('does not mount the issuance panel or bind the invite into an issue call', () => {
     const section = readFileSync('src/components/CounterpartEntrySection.jsx', 'utf8')
     expect(section).not.toMatch(/AgentCredentialsPanel|issueCounterpartCredential|mountCredentialPanelSession/)
@@ -236,134 +271,316 @@ const tick = () => new Promise(r => setTimeout(r, 0))
 const U = { id: 'user-u', is_anonymous: false, email: 'u@example.com', email_confirmed_at: 't' }
 const V = { id: 'user-v', is_anonymous: false, email: 'v@example.com', email_confirmed_at: 't' }
 
-function harness({ user = null } = {}) {
-  let listener = null
-  let liveUser = user
-  const writes = { account: [], auth: [], contracts: [], cleared: 0 }
-  const pending = { getUser: [], list: [], auth: [] }
-  const deps = {
-    authClient: { onAuthStateChange: (cb) => { listener = cb; return { data: { subscription: { unsubscribe: () => { listener = null } } } } } },
-    getUser: vi.fn(async () => liveUser),
-    verifyCode: vi.fn(),
-    signOut: vi.fn(async () => { liveUser = null; listener?.('SIGNED_OUT', null); return { ok: true } }),
-    getAuthState: vi.fn(async () => (liveUser && !liveUser.is_anonymous
-      ? { status: 'signed_in', email: liveUser.email, userId: liveUser.id }
-      : { status: 'anonymous', email: null, userId: null })),
-    listContracts: vi.fn(async () => ({ contracts: [{ id: `row-of-${liveUser?.id}`, invite_token: 'secret' }], error: null })),
-    onAccount: a => writes.account.push(a),
-    onAuth: a => writes.auth.push(a),
-    onContracts: c => writes.contracts.push(c),
-    onOwnerCleared: () => { writes.cleared += 1 },
+// A fake SDK that installs sessions the way supabase-js does: verifyOtp saves
+// the session and notifies SIGNED_IN *before* it resolves; signOut removes it
+// and notifies SIGNED_OUT. Another tab is `sdk.install(V)`. Any call can be
+// held open with `sdk.hold(name)` to force an ordering.
+function fakeSdk({ user = null } = {}) {
+  let session = user
+  const listeners = new Set()
+  const held = {}
+  const gate = async (name) => { if (held[name]) await held[name].shift()?.promise }
+  const sdk = {
+    get session() { return session },
+    install(u, event = u ? 'SIGNED_IN' : 'SIGNED_OUT') {
+      session = u
+      for (const cb of [...listeners]) cb(event, u ? { user: u } : null)
+    },
+    hold(name) {
+      const d = deferred()
+      ;(held[name] ??= []).push(d)
+      return d.resolve
+    },
+    readFails: false,
+    signOutThrows: false,
+    authClient: {
+      onAuthStateChange: (cb) => {
+        listeners.add(cb)
+        return { data: { subscription: { unsubscribe: () => listeners.delete(cb) } } }
+      },
+    },
+    listenerCount: () => listeners.size,
   }
-  return {
-    deps, writes, pending,
-    setLive: (u) => { liveUser = u },
-    emit: (event, u) => { liveUser = u; listener?.(event, u ? { user: u } : null) },
-    hasListener: () => listener !== null,
-  }
+  sdk.readLiveUser = vi.fn(async () => {
+    const snapshot = session
+    await gate('read')
+    return sdk.readFails ? { ok: false, user: null } : { ok: true, user: snapshot }
+  })
+  sdk.getAuthState = vi.fn(async () => {
+    const u = session
+    await gate('auth')
+    return u ? { status: 'signed_in', email: u.email, userId: u.id } : { status: 'anonymous', email: null, userId: null }
+  })
+  sdk.listContracts = vi.fn(async () => {
+    const u = session // RLS answers for whoever held the session at request time
+    await gate('list')
+    return { contracts: u ? [{ id: `row-of-${u.id}`, invite_token: `token-of-${u.id}` }] : [], error: null }
+  })
+  sdk.verifyCode = vi.fn(async (email) => {
+    const u = { id: `user-${email.split('@')[0]}`, is_anonymous: false, email, email_confirmed_at: 't' }
+    await gate('verify')
+    sdk.install(u) // session saved and SIGNED_IN emitted before verifyOtp returns
+    return { user: u, reason: null }
+  })
+  sdk.signOut = vi.fn(async () => {
+    await gate('signOut')
+    if (sdk.signOutThrows) throw new Error('signOut failed')
+    sdk.install(null)
+    return { ok: true }
+  })
+  return sdk
 }
 
-describe('createCounterpartSession: stale completions write nothing (T220 must-fix 1)', () => {
-  it('a contract list that resolves after a cross-tab account change is dropped', async () => {
-    const h = harness()
-    const list = deferred()
-    h.deps.listContracts.mockImplementationOnce(() => list.promise)
-    h.deps.verifyCode.mockImplementation(async () => { h.emit('SIGNED_IN', U); return { user: U, reason: null } })
-    const s = createCounterpartSession(h.deps)
-    await tick()
+// App's side of the boundary: the shared state the session writes, and the
+// owner epoch App bumps on every owner clear.
+function fakeApp(sdk, lock = createAuthOperationLock()) {
+  const app = { account: null, auth: null, contracts: null, epoch: 0, accounts: [], published: [], lock }
+  app.deps = {
+    authClient: sdk.authClient,
+    readLiveUser: sdk.readLiveUser,
+    verifyCode: sdk.verifyCode,
+    signOut: sdk.signOut,
+    getAuthState: sdk.getAuthState,
+    listContracts: sdk.listContracts,
+    lock,
+    onAccount: (a) => { app.account = a; app.accounts.push(a) },
+    onAuth: (a) => { app.auth = a },
+    onContracts: ({ contracts }) => { app.contracts = contracts; app.published.push(...contracts.map(c => c.id)) },
+    onOwnerCleared: () => { app.epoch += 1; app.contracts = [] },
+  }
+  // App's initial bootstrap read, guarded by the owner epoch.
+  app.bootstrap = () => {
+    const epoch = app.epoch
+    return loadSessionSnapshot({
+      getAuthState: sdk.getAuthState, listContracts: sdk.listContracts, readLiveUser: sdk.readLiveUser,
+      isCurrent: () => epoch === app.epoch,
+    })
+  }
+  return app
+}
 
+const settle = async () => { for (let i = 0; i < 20; i += 1) await tick() }
+
+describe('loadSessionSnapshot: App bootstrap cannot restore a previous account (T221 finding 1)', () => {
+  it('a bootstrap list started under U is dropped after a counterpart switch clears owner state', async () => {
+    const sdk = fakeSdk({ user: U })
+    const app = fakeApp(sdk)
+    const s = createCounterpartSession(app.deps)
+    await settle()
+
+    const releaseList = sdk.hold('list')
+    const boot = app.bootstrap() // getAuthState and listContracts start as U
+    await tick()
+    await s.switchAccount() // runs while U's rows are still in flight
+    releaseList()
+    expect(await boot).toBeNull()
+    expect(app.contracts).toEqual([])
+    expect(app.published).not.toContain('row-of-user-u')
+  })
+
+  it('needs a signed-in state to match a successful live read of the same user', async () => {
+    const sdk = fakeSdk({ user: U })
+    const always = () => true
+    const snap = await loadSessionSnapshot({ ...sdk, isCurrent: always })
+    expect(snap).toMatchObject({ state: { userId: 'user-u' }, contracts: [{ id: 'row-of-user-u' }], liveOk: true })
+
+    // The auth state was read for U, but the live session is now V.
+    sdk.getAuthState.mockResolvedValueOnce({ status: 'signed_in', email: U.email, userId: U.id })
+    sdk.install(V)
+    expect(await loadSessionSnapshot({ ...sdk, isCurrent: always })).toBeNull()
+
+    // A failed live read is never "nobody": signed-in rows are withheld.
+    sdk.readFails = true
+    expect(await loadSessionSnapshot({ ...sdk, isCurrent: always })).toBeNull()
+    // With no session and no rows it fails closed and still publishes.
+    sdk.install(null)
+    expect(await loadSessionSnapshot({ ...sdk, isCurrent: always }))
+      .toMatchObject({ state: { status: 'anonymous' }, contracts: [], liveOk: false })
+  })
+})
+
+describe('createCounterpartSession: operations commit only confirmed snapshots (T221 finding 1)', () => {
+  it('admits the expected SIGNED_IN of its own verify and publishes that account', async () => {
+    const sdk = fakeSdk()
+    const app = fakeApp(sdk)
+    const s = createCounterpartSession(app.deps)
+    await settle()
+    const result = await s.verify('u@example.com', '12345678')
+    expect(result.user.id).toBe('user-u')
+    expect(app.auth).toMatchObject({ status: 'signed_in', userId: 'user-u' })
+    expect(app.account).toMatchObject({ status: 'verified', userId: 'user-u' })
+    expect(app.contracts).toEqual([{ id: 'row-of-user-u', invite_token: 'token-of-user-u' }])
+  })
+
+  it('a verify overtaken by another tab reports superseded and never publishes the proved account', async () => {
+    const sdk = fakeSdk()
+    const app = fakeApp(sdk)
+    const s = createCounterpartSession(app.deps)
+    await settle()
+    const releaseList = sdk.hold('list')
     const verifying = s.verify('u@example.com', '12345678')
-    await tick()
-    expect(h.deps.listContracts).toHaveBeenCalledTimes(1)
-    // Another tab switches to V while U's rows are still loading.
-    h.emit('SIGNED_IN', V)
-    const clearedBefore = h.writes.cleared
-    list.resolve({ contracts: [{ id: 'row-of-user-u', invite_token: 'u-secret' }], error: null })
-    await verifying
-    await tick()
-
-    expect(h.writes.contracts).toEqual([])
-    expect(clearedBefore).toBeGreaterThan(0)
-    expect(h.writes.account.at(-1)).toMatchObject({ status: 'verified', userId: 'user-v' })
+    await settle() // U installed; reconcile is waiting on U's rows
+    sdk.install(V) // another tab
+    releaseList()
+    expect(await verifying).toEqual({ user: null, reason: 'superseded' })
+    expect(app.published).not.toContain('row-of-user-u')
+    expect(app.auth).toMatchObject({ userId: 'user-v' }) // only the live truth
   })
 
-  it('a verify whose session is no longer live commits no account, auth or contracts', async () => {
-    const h = harness()
-    const verify = deferred()
-    h.deps.verifyCode.mockImplementation(() => verify.promise)
-    const s = createCounterpartSession(h.deps)
-    await tick()
-    const verifying = s.verify('u@example.com', '12345678')
-    // Meanwhile V signs in elsewhere; the old U completion arrives afterwards.
-    h.emit('SIGNED_IN', V)
-    verify.resolve({ user: U, reason: null })
-    await verifying
-    await tick()
-    expect(h.writes.auth).toEqual([])
-    expect(h.writes.contracts).toEqual([])
-    expect(h.writes.account.some(a => a.userId === 'user-u')).toBe(false)
+  it('does not publish an auth state that belongs to another user', async () => {
+    const sdk = fakeSdk()
+    const app = fakeApp(sdk)
+    const s = createCounterpartSession(app.deps)
+    await settle()
+    sdk.getAuthState.mockResolvedValueOnce({ status: 'signed_in', email: V.email, userId: V.id })
+    await s.verify('u@example.com', '12345678')
+    expect(app.auth).toMatchObject({ userId: 'user-u' })
+    expect(sdk.getAuthState.mock.calls.length).toBeGreaterThan(1)
   })
 
-  it('clears the verified account and owner rows at once on sign-out, before any re-read resolves', async () => {
-    const h = harness({ user: U })
-    const s = createCounterpartSession(h.deps)
-    await tick()
-    expect(h.writes.account.at(-1)).toMatchObject({ status: 'verified', userId: 'user-u' })
-    h.deps.getUser.mockImplementation(() => new Promise(() => {})) // re-reads never resolve
-    h.emit('SIGNED_OUT', null)
-    expect(h.writes.account.at(-1)).toEqual({ status: 'none', userId: null, email: null })
-    expect(h.writes.cleared).toBe(1)
-    s.dispose()
+  it('a read that began before an identity change cannot promote the old user', async () => {
+    const sdk = fakeSdk({ user: U })
+    const app = fakeApp(sdk)
+    const releaseRead = sdk.hold('read')
+    createCounterpartSession(app.deps) // first read holds U's snapshot
+    sdk.install(V)
+    await settle()
+    releaseRead()
+    await settle()
+    expect(app.account).toMatchObject({ userId: 'user-v' })
+    expect(app.accounts.some(a => a.userId === 'user-u')).toBe(false)
   })
 
-  it('an older account read cannot overwrite a newer one', async () => {
-    const h = harness()
-    const first = deferred()
-    h.deps.getUser.mockImplementationOnce(() => first.promise)
-    createCounterpartSession(h.deps)
-    h.emit('TOKEN_REFRESHED', null) // second read, resolves with null at once
-    await tick()
-    first.resolve(U)
-    await tick()
-    expect(h.writes.account.every(a => a.status === 'none')).toBe(true)
+  it('clears the account and owner rows at once on sign-out, before any re-read resolves', async () => {
+    const sdk = fakeSdk({ user: U })
+    const app = fakeApp(sdk)
+    createCounterpartSession(app.deps)
+    await settle()
+    expect(app.account).toMatchObject({ userId: 'user-u' })
+    sdk.hold('read')
+    sdk.install(null)
+    expect(app.account).toEqual({ status: 'none', userId: null, email: null })
+    expect(app.epoch).toBe(1)
   })
 
-  it('switch account confirms sign-out with the live session; a failed sign-out is reported, not assumed', async () => {
-    const ok = harness({ user: U })
-    const s1 = createCounterpartSession(ok.deps)
-    await tick()
-    expect(await s1.switchAccount()).toEqual({ ok: true })
-    expect(ok.writes.auth.at(-1)).toEqual({ status: 'anonymous', email: null, userId: null })
-    expect(ok.writes.account.at(-1).status).toBe('none')
+  it('an owner arriving signed in is not cleared by the first observation', async () => {
+    const sdk = fakeSdk({ user: U })
+    const app = fakeApp(sdk)
+    createCounterpartSession(app.deps)
+    sdk.install(U, 'INITIAL_SESSION')
+    await settle()
+    expect(app.epoch).toBe(0)
+  })
+})
 
-    const bad = harness({ user: U })
-    bad.deps.signOut.mockResolvedValue({ ok: false }) // session stays
-    const s2 = createCounterpartSession(bad.deps)
-    await tick()
-    expect(await s2.switchAccount()).toEqual({ ok: false })
-    // Reconciled with the live session: still U, auth not falsely cleared.
-    expect(bad.writes.auth.at(-1)).toMatchObject({ status: 'signed_in', userId: 'user-u' })
-    expect(bad.writes.account.at(-1)).toMatchObject({ status: 'verified', userId: 'user-u' })
+describe('auth operations are serialized across form remount and invite change (T221 finding 2)', () => {
+  it('a second verify or a switch is refused while a verify is in flight, then admitted after reconcile', async () => {
+    const sdk = fakeSdk()
+    const app = fakeApp(sdk)
+    const s = createCounterpartSession(app.deps)
+    await settle()
+    const releaseVerify = sdk.hold('verify')
+    const first = s.verify('u@example.com', '11111111') // from the first form
+    // Guest identify → back to review mounts a fresh form; it calls the same session.
+    expect(app.lock.held).toBe(true)
+    expect(await s.verify('w@example.com', '22222222')).toEqual({ user: null, reason: 'busy' })
+    expect(await s.switchAccount()).toEqual({ ok: false, reason: 'busy' })
+    expect(sdk.verifyCode).toHaveBeenCalledTimes(1)
+
+    releaseVerify()
+    expect((await first).user.id).toBe('user-u')
+    expect(app.lock.held).toBe(false)
+    expect(app.auth).toMatchObject({ userId: 'user-u' }) // reconciled before release
+    expect(await s.switchAccount()).toEqual({ ok: true })
   })
 
-  it('the first observation does not clear an owner who arrives signed in', async () => {
-    const h = harness({ user: U })
-    createCounterpartSession(h.deps)
-    h.emit('INITIAL_SESSION', U)
-    await tick()
-    expect(h.writes.cleared).toBe(0)
+  it('a session disposed mid-verify hands the installed SDK session to the next one to reconcile', async () => {
+    const sdk = fakeSdk()
+    const lock = createAuthOperationLock()
+    const oldApp = fakeApp(sdk, lock)
+    const old = createCounterpartSession(oldApp.deps)
+    await settle()
+    const releaseVerify = sdk.hold('verify')
+    const late = old.verify('u@example.com', '11111111')
+    old.dispose()
+
+    const app = fakeApp(sdk, lock)
+    const next = createCounterpartSession(app.deps)
+    await settle()
+    expect(await next.verify('w@example.com', '22222222')).toEqual({ user: null, reason: 'busy' })
+
+    releaseVerify() // the SDK installs U under the newer session
+    await late
+    await settle()
+    expect(oldApp.auth).toBeNull() // the disposed session published nothing
+    expect(app.auth).toMatchObject({ userId: 'user-u' })
+    expect(app.account).toMatchObject({ status: 'verified', userId: 'user-u' })
+    expect(lock.held).toBe(false)
+  })
+
+  it('switch account holds the lock, so the OTP form it exposes cannot start a verify', async () => {
+    const sdk = fakeSdk({ user: U })
+    const app = fakeApp(sdk)
+    const s = createCounterpartSession(app.deps)
+    await settle()
+    const releaseSignOut = sdk.hold('signOut')
+    const switching = s.switchAccount()
+    expect(app.account.status).toBe('none') // form now shows the email step...
+    expect(await s.verify('w@example.com', '22222222')).toEqual({ user: null, reason: 'busy' }) // ...but cannot verify
+    releaseSignOut()
+    expect(await switching).toEqual({ ok: true })
+    expect(app.auth).toEqual({ status: 'anonymous', email: null, userId: null })
+  })
+})
+
+describe('switch account reconciles with the live session (T221 finding 3)', () => {
+  it('a thrown sign-out is caught here, reported, and the live account restored', async () => {
+    const sdk = fakeSdk({ user: U })
+    sdk.signOutThrows = true
+    const app = fakeApp(sdk)
+    const s = createCounterpartSession(app.deps)
+    await settle()
+    expect(await s.switchAccount()).toEqual({ ok: false })
+    expect(app.account).toMatchObject({ status: 'verified', userId: 'user-u' })
+    expect(app.auth).toMatchObject({ userId: 'user-u' })
+  })
+
+  it('a failed live read is not taken as signed out', async () => {
+    const sdk = fakeSdk({ user: U })
+    const app = fakeApp(sdk)
+    const s = createCounterpartSession(app.deps)
+    await settle()
+    sdk.readFails = true
+    expect(await s.switchAccount()).toEqual({ ok: false })
+  })
+
+  it('a competing sign-in during the switch is reported, and only the live account is shown', async () => {
+    const sdk = fakeSdk({ user: U })
+    const app = fakeApp(sdk)
+    const s = createCounterpartSession(app.deps)
+    await settle()
+    const releaseAuth = sdk.hold('auth') // the switch's reconcile waits here
+    const switching = s.switchAccount()
+    await settle()
+    expect(sdk.signOut).toHaveBeenCalledTimes(1)
+    sdk.install(V) // another tab signs in after the sign-out, mid-reconcile
+    releaseAuth()
+    expect(await switching).toEqual({ ok: false })
+    expect(app.account).toMatchObject({ userId: 'user-v' })
+    expect(app.published).not.toContain('row-of-user-u')
   })
 
   it('dispose drops in-flight results and unsubscribes', async () => {
-    const h = harness()
-    const read = deferred()
-    h.deps.getUser.mockImplementationOnce(() => read.promise)
-    const s = createCounterpartSession(h.deps)
+    const sdk = fakeSdk()
+    const app = fakeApp(sdk)
+    const releaseRead = sdk.hold('read')
+    const s = createCounterpartSession(app.deps)
     s.dispose()
-    read.resolve(U)
-    await tick()
-    expect(h.writes.account).toEqual([])
-    expect(h.hasListener()).toBe(false)
+    sdk.install(U)
+    releaseRead()
+    await settle()
+    expect(app.accounts.every(a => a.status === 'none')).toBe(true)
+    expect(sdk.listenerCount()).toBe(0)
   })
 })
 

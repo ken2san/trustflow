@@ -67,7 +67,10 @@ import { loadRuntimeSnapshot, restorableView, saveRuntimeSnapshot } from './lib/
 import { currentActorIdentity, ensureActorIdentity } from './lib/identity.js';
 import { createContract, listContracts, inviteUrlFor, fetchInvite, acceptInvite, fetchGuestEvidence, deleteDraftContract, reissueGuestAccess, guestAccessUrlFor, shownTermsDigest } from './lib/contracts.js';
 import { canShowOwnerCredentials, subscribeAppAuthBoundary } from './lib/entryCredentials.js';
-import { canShowCounterpartEntry, counterpartAccountFromUser, createCounterpartSession } from './lib/counterpartEntry.js';
+import {
+  canShowCounterpartEntry, counterpartAccountFromUser, createCounterpartSession,
+  createAuthOperationLock, loadSessionSnapshot,
+} from './lib/counterpartEntry.js';
 import { supabase } from './lib/supabase.js';
 import { storeGuestAccessToken, listGuestAgreementIds, getGuestAgreementLabel } from './lib/guestSession.js';
 import {
@@ -77,7 +80,7 @@ import {
 import {
   requestEarnerVerification, verifyEarnerOtp, isEarnerVerified,
   requestSignInCode, verifySignInCode, getAuthState, signOutEarner,
-  recallEarnerEmail, describeAuthError, requestCounterpartCode, getCurrentUser,
+  recallEarnerEmail, describeAuthError, requestCounterpartCode, readLiveUser,
 } from './lib/earnerAuth.js';
 
 
@@ -210,6 +213,11 @@ const App = () => {
   const [myContracts, setMyContracts] = useState([]);
   const [contractsLoading, setContractsLoading] = useState(true);
   const [contractsError, setContractsError] = useState(null);
+  // Advances whenever owner rows are cleared for a sign-out or account change
+  // (the App auth boundary and the counterpart session both clear them). A
+  // session snapshot that began under an older epoch must not publish, or it
+  // could restore the previous account's rows, invite tokens included.
+  const ownerEpochRef = useRef(0);
 
   const [selectedItem, setSelectedItem] = useState(null);
   const [status, setStatus] = useState('idle');
@@ -274,17 +282,29 @@ const App = () => {
   // before this resolves, so by the time getAuthState answers, an expired
   // refresh token has already failed and reports as 'expired' rather than
   // looking like a brand-new visitor.
+  //
+  // The auth state and rows are published together, and only if no owner
+  // clear happened since the read began and a signed-in state matches the live
+  // user (loadSessionSnapshot). Otherwise it reads again; after three tries it
+  // fails closed with no rows.
   useEffect(() => {
     let alive = true;
     (async () => {
-      const state = await getAuthState();
-      if (!alive) return;
-      setAuth(state);
-
-      const { contracts, error } = await listContracts();
-      if (!alive) return;
-      setMyContracts(contracts);
-      setContractsError(error ? (error.message ?? String(error)) : null);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const epoch = ownerEpochRef.current;
+        const snap = await loadSessionSnapshot({
+          getAuthState, listContracts, readLiveUser,
+          isCurrent: () => alive && epoch === ownerEpochRef.current,
+        });
+        if (!alive) return;
+        if (!snap) continue;
+        setAuth(snap.state);
+        setMyContracts(snap.contracts);
+        setContractsError(snap.error ? (snap.error.message ?? String(snap.error)) : null);
+        setContractsLoading(false);
+        return;
+      }
+      setContractsError('Could not confirm which account this browser holds.');
       setContractsLoading(false);
     })();
     return () => { alive = false; };
@@ -471,21 +491,30 @@ const App = () => {
   // 'invite', inviteData) survives OTP, sign-out and account switch.
   const showCounterpartEntry = view === 'invite'
     && canShowCounterpartEntry({ inviteData, tokenError: inviteTokenError });
+  // The counterpart session's lifetime is keyed to the invite it serves, not
+  // only to visibility: a different invite gets a fresh session and form.
+  const counterpartInviteKey = showCounterpartEntry ? inviteData.contract_id : null;
   const [counterpartAccount, setCounterpartAccount] = useState(() => counterpartAccountFromUser(null));
-  // One session boundary per showing of the section (createCounterpartSession):
-  // account reads, OTP completion, sign-out reconcile and the contract-list
-  // commit all belong to one generation, which a sign-out, identity change or
-  // unmount ends. Superseded completions write nothing.
+  // One lock for every auth-changing counterpart operation (verify, switch).
+  // It lives as long as App, so it outlasts a form remount (guest identify and
+  // back) and a session disposal: nothing new starts until a pending SDK
+  // session is reconciled. While held, the section is disabled.
+  const [counterpartAuthBusy, setCounterpartAuthBusy] = useState(false);
+  const [counterpartLock] = useState(() => createAuthOperationLock(setCounterpartAuthBusy));
+  // One session boundary per invite (createCounterpartSession): account reads,
+  // OTP completion and sign-out reconcile publish only identity-checked,
+  // non-superseded snapshots.
   const counterpartSessionRef = useRef(null);
   useEffect(() => {
-    if (!showCounterpartEntry) return undefined;
+    if (!counterpartInviteKey) return undefined;
     const session = createCounterpartSession({
       authClient: supabase?.auth,
-      getUser: getCurrentUser,
+      readLiveUser,
       verifyCode: verifySignInCode,
       signOut: signOutEarner,
       getAuthState,
       listContracts,
+      lock: counterpartLock,
       onAccount: setCounterpartAccount,
       onAuth: setAuth,
       onContracts: ({ contracts, error }) => {
@@ -494,6 +523,7 @@ const App = () => {
         setContractsLoading(false);
       },
       onOwnerCleared: () => {
+        ownerEpochRef.current += 1;
         setMyContracts([]);
         setAgreement(prev => (prev?.source === 'owner' ? null : prev));
       },
@@ -504,7 +534,7 @@ const App = () => {
       if (counterpartSessionRef.current === session) counterpartSessionRef.current = null;
       setCounterpartAccount(counterpartAccountFromUser(null));
     };
-  }, [showCounterpartEntry]);
+  }, [counterpartInviteKey, counterpartLock]);
 
   const handleCounterpartVerify = useCallback(async (email, code) => (
     counterpartSessionRef.current
@@ -532,6 +562,7 @@ const App = () => {
     getRememberedEmail: recallEarnerEmail,
     setAuth,
     clearOwnerState: () => {
+      ownerEpochRef.current += 1;
       setMyContracts([]);
       if (agreementRef.current?.source === 'owner') {
         setAgreement(prev => (prev?.source === 'owner' ? null : prev));
@@ -1496,7 +1527,9 @@ const App = () => {
             }}
             counterpartSlot={showCounterpartEntry ? (
               <CounterpartEntrySection
+                key={counterpartInviteKey}
                 account={counterpartAccount}
+                authBusy={counterpartAuthBusy}
                 invitedEmail={inviteData?.invited_hirer_email ?? null}
                 onRequestCode={(email) => requestCounterpartCode(email, captchaToken)}
                 onVerifyCode={handleCounterpartVerify}

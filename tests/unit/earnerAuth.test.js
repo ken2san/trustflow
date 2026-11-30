@@ -221,8 +221,11 @@ describe('signOutEarner', () => {
     expect(await signOutEarner()).toEqual({ ok: true })
     auth.signOut.mockResolvedValueOnce({ error: { message: 'network' } })
     expect(await signOutEarner()).toEqual({ ok: false })
-    auth.signOut.mockRejectedValueOnce(new Error('boom'))
-    expect(await signOutEarner()).toEqual({ ok: false })
     expect(auth.signOut).toHaveBeenLastCalledWith({ scope: 'local' })
+  })
+
+  it('still lets a thrown SDK sign-out propagate, so the owner sign-out stops at it', async () => {
+    auth.signOut.mockRejectedValueOnce(new Error('boom'))
+    await expect(signOutEarner()).rejects.toThrow('boom')
   })
 })

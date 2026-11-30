@@ -37,6 +37,8 @@ const VERIFY_ERRORS = {
   expired_code: 'That code has expired. Request a new one.',
   not_configured: 'Signing in is unavailable — this build has no Supabase connection.',
   error: 'The code could not be checked. Try again in a moment.',
+  busy: 'Another sign-in step is still finishing. Try again in a moment.',
+  superseded: "This browser's account changed while the code was being checked. Check the account shown here.",
 };
 
 export default function CounterpartEntrySection({
@@ -48,6 +50,10 @@ export default function CounterpartEntrySection({
   onVerifyCode,
   onSwitchAccount,
   captchaSlot = null,
+  // True while any counterpart verify or sign-out is in flight, including one
+  // started by an earlier copy of this form. Every control is then disabled,
+  // so no competing auth operation can start.
+  authBusy = false,
 }) {
   const [email, setEmail] = React.useState(invitedEmail ?? '');
   const [code, setCode] = React.useState('');
@@ -60,7 +66,7 @@ export default function CounterpartEntrySection({
   React.useEffect(() => () => flow.reset(), [flow]);
 
   const { stage, sentTo } = otp;
-  const busy = stage === 'busy' || stage === 'verifying';
+  const busy = stage === 'busy' || stage === 'verifying' || authBusy;
   const verified = account?.status === 'verified';
   const advisory = c3Advisory(account, invitedEmail);
   const errorTable = otp.error?.kind === 'request' ? REQUEST_ERRORS : VERIFY_ERRORS;
@@ -134,7 +140,7 @@ export default function CounterpartEntrySection({
           </p>
           <button
             onClick={switchAccount}
-            disabled={switching}
+            disabled={switching || authBusy}
             className="flex items-center gap-2 text-xs text-slate-400 hover:text-white transition-colors disabled:opacity-40"
           >
             {switching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <LogOut className="w-3.5 h-3.5" />}
@@ -165,7 +171,7 @@ export default function CounterpartEntrySection({
             disabled={!email.trim() || busy}
             className="w-full py-3 rounded-2xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-200 text-sm font-bold hover:bg-indigo-500/20 transition-all disabled:opacity-40 flex items-center justify-center gap-2"
           >
-            {busy ? <><Loader2 className="w-4 h-4 animate-spin" /> Sending…</> : <><Mail className="w-4 h-4" /> Send me a code</>}
+            {stage === 'busy' ? <><Loader2 className="w-4 h-4 animate-spin" /> Sending…</> : <><Mail className="w-4 h-4" /> Send me a code</>}
           </button>
         </div>
       ) : (
@@ -190,7 +196,7 @@ export default function CounterpartEntrySection({
             disabled={!code.trim() || busy}
             className="w-full py-3 rounded-2xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-200 text-sm font-bold hover:bg-indigo-500/20 transition-all disabled:opacity-40 flex items-center justify-center gap-2"
           >
-            {busy ? <><Loader2 className="w-4 h-4 animate-spin" /> Checking…</> : 'Confirm code'}
+            {stage === 'verifying' ? <><Loader2 className="w-4 h-4 animate-spin" /> Checking…</> : 'Confirm code'}
           </button>
           <button
             onClick={changeAddress}
@@ -202,6 +208,13 @@ export default function CounterpartEntrySection({
             Use a different address
           </button>
         </div>
+      )}
+
+      {authBusy && (
+        <p role="status" className="flex items-center gap-2 text-xs text-slate-400">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          Finishing a sign-in step for this browser…
+        </p>
       )}
 
       {error && (

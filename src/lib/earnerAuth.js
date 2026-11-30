@@ -212,17 +212,24 @@ export async function requestCounterpartCode(email, captchaToken = null) {
 }
 
 /**
- * The live authenticated user, or null. Unlike getAuthState it never falls
- * back to a remembered address, so a caller deciding who the account is reads
- * only what the session holds now (including `email_confirmed_at`).
+ * The live authenticated user. Unlike getAuthState it never falls back to a
+ * remembered address, so a caller deciding who the account is reads only what
+ * the session holds now (including `email_confirmed_at`).
+ *
+ * `ok` separates "no session" (ok, user null) from a read that failed (not
+ * ok): a failed read must never be taken as proof that a sign-out happened.
+ *
+ * @returns {Promise<{ ok: boolean, user: object|null }>}
  */
-export async function getCurrentUser() {
-  if (!supabase) return null
+export async function readLiveUser() {
+  if (!supabase) return { ok: true, user: null }
   try {
     const { data, error } = await supabase.auth.getUser()
-    return error ? null : (data?.user ?? null)
+    if (!error) return { ok: true, user: data?.user ?? null }
+    if (error.name === 'AuthSessionMissingError') return { ok: true, user: null }
+    return { ok: false, user: null }
   } catch {
-    return null
+    return { ok: false, user: null }
   }
 }
 
@@ -297,19 +304,15 @@ export async function getAuthState() {
  * no explanation. Signing out here means this browser.
  */
 /**
- * @returns {Promise<{ ok: boolean }>} ok is false when the SDK reported an
- *   error or threw. Callers that must know whether a session remains still
- *   re-read the live user; this result is only what the SDK said.
+ * @returns {Promise<{ ok: boolean }>} ok is false when the SDK returned an
+ *   error. A thrown SDK failure still propagates, exactly as before, so the
+ *   owner's sign-out stops at it; the counterpart path catches it itself.
  */
 export async function signOutEarner() {
   forgetEarnerEmail()
   if (!supabase) return { ok: true }
-  try {
-    const { error } = (await supabase.auth.signOut({ scope: 'local' })) ?? {}
-    return { ok: !error }
-  } catch {
-    return { ok: false }
-  }
+  const { error } = (await supabase.auth.signOut({ scope: 'local' })) ?? {}
+  return { ok: !error }
 }
 
 // ── Turning a raw Auth error into something that says what to do ───────────
