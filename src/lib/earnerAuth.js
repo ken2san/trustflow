@@ -296,10 +296,20 @@ export async function getAuthState() {
  * laptop would also sign the Earner out of their own phone, mid-contract, with
  * no explanation. Signing out here means this browser.
  */
+/**
+ * @returns {Promise<{ ok: boolean }>} ok is false when the SDK reported an
+ *   error or threw. Callers that must know whether a session remains still
+ *   re-read the live user; this result is only what the SDK said.
+ */
 export async function signOutEarner() {
   forgetEarnerEmail()
-  if (!supabase) return
-  await supabase.auth.signOut({ scope: 'local' })
+  if (!supabase) return { ok: true }
+  try {
+    const { error } = (await supabase.auth.signOut({ scope: 'local' })) ?? {}
+    return { ok: !error }
+  } catch {
+    return { ok: false }
+  }
 }
 
 // ── Turning a raw Auth error into something that says what to do ───────────

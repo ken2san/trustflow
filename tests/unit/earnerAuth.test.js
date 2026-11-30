@@ -215,4 +215,14 @@ describe('signOutEarner', () => {
     expect(auth.signOut).toHaveBeenCalled()
     expect(recallEarnerEmail()).toBeNull()
   })
+
+  it('reports whether the SDK signed out, instead of dropping its error', async () => {
+    auth.signOut.mockResolvedValueOnce({ error: null })
+    expect(await signOutEarner()).toEqual({ ok: true })
+    auth.signOut.mockResolvedValueOnce({ error: { message: 'network' } })
+    expect(await signOutEarner()).toEqual({ ok: false })
+    auth.signOut.mockRejectedValueOnce(new Error('boom'))
+    expect(await signOutEarner()).toEqual({ ok: false })
+    expect(auth.signOut).toHaveBeenLastCalledWith({ scope: 'local' })
+  })
 })

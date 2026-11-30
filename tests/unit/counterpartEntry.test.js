@@ -26,8 +26,10 @@ vi.mock('../../src/lib/supabase.js', () => ({
   invokeErrorReason: vi.fn(),
 }))
 
-const { canShowCounterpartEntry, counterpartAccountFromUser, c3Advisory } =
-  await import('../../src/lib/counterpartEntry.js')
+const {
+  canShowCounterpartEntry, counterpartAccountFromUser, c3Advisory,
+  createCounterpartSession, createCounterpartOtpFlow,
+} = await import('../../src/lib/counterpartEntry.js')
 const { requestCounterpartCode, requestSignInCode, getCurrentUser } =
   await import('../../src/lib/earnerAuth.js')
 const { default: InviteView } = await import('../../src/views/InviteView.jsx')
@@ -179,6 +181,8 @@ describe('CounterpartEntrySection', () => {
     const mismatch = render({ account: { ...verified, email: 'other@example.com' } })
     expect(mismatch).toContain('other@example.com')
     expect(mismatch).toContain('This invitation was sent to a different address')
+    // Advisory only: the client does not claim the server's decision.
+    expect(mismatch).not.toContain('The server will refuse')
     // No credential panel or issue action in Slice 2.
     for (const html of [match, mismatch]) {
       expect(html).not.toMatch(/Issue (an )?(agent )?credential<\/button>|Create credential|x-trustflow-grant/)
@@ -201,8 +205,10 @@ describe('App wiring (source checks)', () => {
     const handlers = block('// Row 10 counterpart entry', 'const authRef = useRef(auth);')
     expect(handlers.length).toBeGreaterThan(200)
     expect(handlers).not.toMatch(/setView\(|replaceState|pushState|location\.(href|assign|replace)/)
-    // Auth is updated explicitly after the code is confirmed.
-    expect(handlers).toMatch(/setAuth\(await getAuthState\(\)\)/)
+    // Auth, account and contracts are written only through the session boundary.
+    expect(handlers).toMatch(/createCounterpartSession\(\{[\s\S]*onAuth: setAuth,/)
+    expect(handlers).not.toMatch(/refreshContracts|setAuth\(await/)
+    expect(handlers).toMatch(/session\.dispose\(\)/)
   })
 
   it('uses the account-creating request only for the counterpart section', () => {
@@ -215,5 +221,194 @@ describe('App wiring (source checks)', () => {
     const section = readFileSync('src/components/CounterpartEntrySection.jsx', 'utf8')
     expect(section).not.toMatch(/AgentCredentialsPanel|issueCounterpartCredential|mountCredentialPanelSession/)
     expect(app).not.toMatch(/issueCounterpartCredential/)
+  })
+})
+
+// ── T220 must-fix orderings ──────────────────────────────────────────────────
+
+// A promise the test resolves by hand, to force an ordering.
+function deferred() {
+  let resolve
+  const promise = new Promise(r => { resolve = r })
+  return { promise, resolve }
+}
+const tick = () => new Promise(r => setTimeout(r, 0))
+const U = { id: 'user-u', is_anonymous: false, email: 'u@example.com', email_confirmed_at: 't' }
+const V = { id: 'user-v', is_anonymous: false, email: 'v@example.com', email_confirmed_at: 't' }
+
+function harness({ user = null } = {}) {
+  let listener = null
+  let liveUser = user
+  const writes = { account: [], auth: [], contracts: [], cleared: 0 }
+  const pending = { getUser: [], list: [], auth: [] }
+  const deps = {
+    authClient: { onAuthStateChange: (cb) => { listener = cb; return { data: { subscription: { unsubscribe: () => { listener = null } } } } } },
+    getUser: vi.fn(async () => liveUser),
+    verifyCode: vi.fn(),
+    signOut: vi.fn(async () => { liveUser = null; listener?.('SIGNED_OUT', null); return { ok: true } }),
+    getAuthState: vi.fn(async () => (liveUser && !liveUser.is_anonymous
+      ? { status: 'signed_in', email: liveUser.email, userId: liveUser.id }
+      : { status: 'anonymous', email: null, userId: null })),
+    listContracts: vi.fn(async () => ({ contracts: [{ id: `row-of-${liveUser?.id}`, invite_token: 'secret' }], error: null })),
+    onAccount: a => writes.account.push(a),
+    onAuth: a => writes.auth.push(a),
+    onContracts: c => writes.contracts.push(c),
+    onOwnerCleared: () => { writes.cleared += 1 },
+  }
+  return {
+    deps, writes, pending,
+    setLive: (u) => { liveUser = u },
+    emit: (event, u) => { liveUser = u; listener?.(event, u ? { user: u } : null) },
+    hasListener: () => listener !== null,
+  }
+}
+
+describe('createCounterpartSession: stale completions write nothing (T220 must-fix 1)', () => {
+  it('a contract list that resolves after a cross-tab account change is dropped', async () => {
+    const h = harness()
+    const list = deferred()
+    h.deps.listContracts.mockImplementationOnce(() => list.promise)
+    h.deps.verifyCode.mockImplementation(async () => { h.emit('SIGNED_IN', U); return { user: U, reason: null } })
+    const s = createCounterpartSession(h.deps)
+    await tick()
+
+    const verifying = s.verify('u@example.com', '12345678')
+    await tick()
+    expect(h.deps.listContracts).toHaveBeenCalledTimes(1)
+    // Another tab switches to V while U's rows are still loading.
+    h.emit('SIGNED_IN', V)
+    const clearedBefore = h.writes.cleared
+    list.resolve({ contracts: [{ id: 'row-of-user-u', invite_token: 'u-secret' }], error: null })
+    await verifying
+    await tick()
+
+    expect(h.writes.contracts).toEqual([])
+    expect(clearedBefore).toBeGreaterThan(0)
+    expect(h.writes.account.at(-1)).toMatchObject({ status: 'verified', userId: 'user-v' })
+  })
+
+  it('a verify whose session is no longer live commits no account, auth or contracts', async () => {
+    const h = harness()
+    const verify = deferred()
+    h.deps.verifyCode.mockImplementation(() => verify.promise)
+    const s = createCounterpartSession(h.deps)
+    await tick()
+    const verifying = s.verify('u@example.com', '12345678')
+    // Meanwhile V signs in elsewhere; the old U completion arrives afterwards.
+    h.emit('SIGNED_IN', V)
+    verify.resolve({ user: U, reason: null })
+    await verifying
+    await tick()
+    expect(h.writes.auth).toEqual([])
+    expect(h.writes.contracts).toEqual([])
+    expect(h.writes.account.some(a => a.userId === 'user-u')).toBe(false)
+  })
+
+  it('clears the verified account and owner rows at once on sign-out, before any re-read resolves', async () => {
+    const h = harness({ user: U })
+    const s = createCounterpartSession(h.deps)
+    await tick()
+    expect(h.writes.account.at(-1)).toMatchObject({ status: 'verified', userId: 'user-u' })
+    h.deps.getUser.mockImplementation(() => new Promise(() => {})) // re-reads never resolve
+    h.emit('SIGNED_OUT', null)
+    expect(h.writes.account.at(-1)).toEqual({ status: 'none', userId: null, email: null })
+    expect(h.writes.cleared).toBe(1)
+    s.dispose()
+  })
+
+  it('an older account read cannot overwrite a newer one', async () => {
+    const h = harness()
+    const first = deferred()
+    h.deps.getUser.mockImplementationOnce(() => first.promise)
+    createCounterpartSession(h.deps)
+    h.emit('TOKEN_REFRESHED', null) // second read, resolves with null at once
+    await tick()
+    first.resolve(U)
+    await tick()
+    expect(h.writes.account.every(a => a.status === 'none')).toBe(true)
+  })
+
+  it('switch account confirms sign-out with the live session; a failed sign-out is reported, not assumed', async () => {
+    const ok = harness({ user: U })
+    const s1 = createCounterpartSession(ok.deps)
+    await tick()
+    expect(await s1.switchAccount()).toEqual({ ok: true })
+    expect(ok.writes.auth.at(-1)).toEqual({ status: 'anonymous', email: null, userId: null })
+    expect(ok.writes.account.at(-1).status).toBe('none')
+
+    const bad = harness({ user: U })
+    bad.deps.signOut.mockResolvedValue({ ok: false }) // session stays
+    const s2 = createCounterpartSession(bad.deps)
+    await tick()
+    expect(await s2.switchAccount()).toEqual({ ok: false })
+    // Reconciled with the live session: still U, auth not falsely cleared.
+    expect(bad.writes.auth.at(-1)).toMatchObject({ status: 'signed_in', userId: 'user-u' })
+    expect(bad.writes.account.at(-1)).toMatchObject({ status: 'verified', userId: 'user-u' })
+  })
+
+  it('the first observation does not clear an owner who arrives signed in', async () => {
+    const h = harness({ user: U })
+    createCounterpartSession(h.deps)
+    h.emit('INITIAL_SESSION', U)
+    await tick()
+    expect(h.writes.cleared).toBe(0)
+  })
+
+  it('dispose drops in-flight results and unsubscribes', async () => {
+    const h = harness()
+    const read = deferred()
+    h.deps.getUser.mockImplementationOnce(() => read.promise)
+    const s = createCounterpartSession(h.deps)
+    s.dispose()
+    read.resolve(U)
+    await tick()
+    expect(h.writes.account).toEqual([])
+    expect(h.hasListener()).toBe(false)
+  })
+})
+
+describe('createCounterpartOtpFlow: the code stays on the address it was sent to (T220 must-fix 2)', () => {
+  it('verifies against the requested address even if the form changes during the send', async () => {
+    const flow = createCounterpartOtpFlow()
+    const send = deferred()
+    const requestCode = vi.fn(() => send.promise)
+    const sending = flow.send(' first@example.com ', requestCode)
+    // A second send for another address is refused while the first is in flight.
+    expect(await flow.send('second@example.com', requestCode)).toBeNull()
+    expect(flow.changeAddress()).toBe(false)
+    send.resolve({ ok: true, reason: null })
+    await sending
+    expect(flow.state).toMatchObject({ stage: 'code', sentTo: 'first@example.com' })
+
+    const verifyCode = vi.fn(async () => ({ user: U, reason: null }))
+    await flow.verify(' 12345678 ', verifyCode)
+    expect(verifyCode).toHaveBeenCalledWith('first@example.com', '12345678')
+    expect(requestCode).toHaveBeenCalledTimes(1)
+  })
+
+  it('cannot leave the code step mid-verify, and a superseded completion changes nothing', async () => {
+    const flow = createCounterpartOtpFlow()
+    await flow.send('a@example.com', async () => ({ ok: true }))
+    const verify = deferred()
+    const pendingVerify = flow.verify('11112222', () => verify.promise)
+    expect(flow.state.stage).toBe('verifying')
+    expect(flow.changeAddress()).toBe(false)
+    expect(await flow.send('b@example.com', async () => ({ ok: true }))).toBeNull()
+
+    flow.reset() // account switch or unmount
+    verify.resolve({ user: null, reason: 'invalid_code' })
+    await pendingVerify
+    expect(flow.state).toEqual({ stage: 'email', sentTo: null, error: null })
+  })
+
+  it('keeps the pinned address on a wrong code, and maps request and verify errors', async () => {
+    const flow = createCounterpartOtpFlow()
+    await flow.send('x@example.com', async () => ({ ok: false, reason: 'rate_limited' }))
+    expect(flow.state).toMatchObject({ stage: 'email', error: { kind: 'request', reason: 'rate_limited' } })
+    await flow.send('x@example.com', async () => ({ ok: true }))
+    await flow.verify('1', async () => ({ user: null, reason: 'invalid_code' }))
+    expect(flow.state).toMatchObject({ stage: 'code', sentTo: 'x@example.com', error: { kind: 'verify', reason: 'invalid_code' } })
+    expect(flow.changeAddress()).toBe(true)
+    expect(flow.state.sentTo).toBeNull()
   })
 })

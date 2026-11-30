@@ -67,7 +67,7 @@ import { loadRuntimeSnapshot, restorableView, saveRuntimeSnapshot } from './lib/
 import { currentActorIdentity, ensureActorIdentity } from './lib/identity.js';
 import { createContract, listContracts, inviteUrlFor, fetchInvite, acceptInvite, fetchGuestEvidence, deleteDraftContract, reissueGuestAccess, guestAccessUrlFor, shownTermsDigest } from './lib/contracts.js';
 import { canShowOwnerCredentials, subscribeAppAuthBoundary } from './lib/entryCredentials.js';
-import { canShowCounterpartEntry, counterpartAccountFromUser } from './lib/counterpartEntry.js';
+import { canShowCounterpartEntry, counterpartAccountFromUser, createCounterpartSession } from './lib/counterpartEntry.js';
 import { supabase } from './lib/supabase.js';
 import { storeGuestAccessToken, listGuestAgreementIds, getGuestAgreementLabel } from './lib/guestSession.js';
 import {
@@ -472,41 +472,51 @@ const App = () => {
   const showCounterpartEntry = view === 'invite'
     && canShowCounterpartEntry({ inviteData, tokenError: inviteTokenError });
   const [counterpartAccount, setCounterpartAccount] = useState(() => counterpartAccountFromUser(null));
-  const refreshCounterpartAccount = useCallback(async () => {
-    setCounterpartAccount(counterpartAccountFromUser(await getCurrentUser()));
-  }, []);
+  // One session boundary per showing of the section (createCounterpartSession):
+  // account reads, OTP completion, sign-out reconcile and the contract-list
+  // commit all belong to one generation, which a sign-out, identity change or
+  // unmount ends. Superseded completions write nothing.
+  const counterpartSessionRef = useRef(null);
   useEffect(() => {
     if (!showCounterpartEntry) return undefined;
-    let alive = true;
-    const reread = async () => {
-      const user = await getCurrentUser();
-      if (alive) setCounterpartAccount(counterpartAccountFromUser(user));
+    const session = createCounterpartSession({
+      authClient: supabase?.auth,
+      getUser: getCurrentUser,
+      verifyCode: verifySignInCode,
+      signOut: signOutEarner,
+      getAuthState,
+      listContracts,
+      onAccount: setCounterpartAccount,
+      onAuth: setAuth,
+      onContracts: ({ contracts, error }) => {
+        setMyContracts(contracts);
+        setContractsError(error ? (error.message ?? String(error)) : null);
+        setContractsLoading(false);
+      },
+      onOwnerCleared: () => {
+        setMyContracts([]);
+        setAgreement(prev => (prev?.source === 'owner' ? null : prev));
+      },
+    });
+    counterpartSessionRef.current = session;
+    return () => {
+      session.dispose();
+      if (counterpartSessionRef.current === session) counterpartSessionRef.current = null;
+      setCounterpartAccount(counterpartAccountFromUser(null));
     };
-    reread();
-    // Cross-tab sign-in, sign-out or account change re-reads the live user.
-    const { data } = supabase?.auth?.onAuthStateChange?.(() => { reread(); }) ?? {};
-    return () => { alive = false; data?.subscription?.unsubscribe?.(); };
   }, [showCounterpartEntry]);
 
-  const handleCounterpartVerify = useCallback(async (email, code) => {
-    const result = await verifySignInCode(email, code);
-    if (result.user) {
-      // The App auth boundary is a no-op for a browser that was not signed in,
-      // so auth is updated explicitly here — without leaving the invite.
-      setAuth(await getAuthState());
-      await refreshCounterpartAccount();
-      await refreshContracts();
-    }
-    return result;
-  }, [refreshCounterpartAccount, refreshContracts]);
+  const handleCounterpartVerify = useCallback(async (email, code) => (
+    counterpartSessionRef.current
+      ? counterpartSessionRef.current.verify(email, code)
+      : { user: null, reason: 'error' }
+  ), []);
 
-  const handleCounterpartSwitchAccount = useCallback(async () => {
-    await signOutEarner();
-    setAuth({ status: 'anonymous', email: null, userId: null });
-    setMyContracts([]);
-    setAgreement(prev => (prev?.source === 'owner' ? null : prev));
-    await refreshCounterpartAccount();
-  }, [refreshCounterpartAccount]);
+  const handleCounterpartSwitchAccount = useCallback(async () => (
+    counterpartSessionRef.current
+      ? counterpartSessionRef.current.switchAccount()
+      : { ok: false }
+  ), []);
 
   const authRef = useRef(auth);
   useEffect(() => { authRef.current = auth; }, [auth]);

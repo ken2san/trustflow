@@ -12,11 +12,15 @@
 //
 // The invite is never dropped: requesting and entering a code, and switching
 // account, all stay on this screen. Nothing here navigates or edits the URL.
+//
+// The OTP transaction lives in createCounterpartOtpFlow: the code is verified
+// only against the address it was sent to, and the address and stage cannot
+// change while a send or verify is in flight.
 
 import React from 'react';
 import { Bot, Mail, Loader2, AlertTriangle, CheckCircle2, LogOut } from 'lucide-react';
 import { RATE_LIMIT_MESSAGE } from '../lib/earnerAuth.js';
-import { c3Advisory } from '../lib/counterpartEntry.js';
+import { c3Advisory, createCounterpartOtpFlow } from '../lib/counterpartEntry.js';
 
 const REQUEST_ERRORS = {
   rate_limited: RATE_LIMIT_MESSAGE,
@@ -25,6 +29,8 @@ const REQUEST_ERRORS = {
   captcha_failed: 'The challenge below was not completed, or has expired. Complete it and try again.',
   error: 'The code could not be sent. Try again in a moment.',
 };
+
+const SWITCH_FAILED = 'Signing out did not complete. This browser may still hold that account; try again.';
 
 const VERIFY_ERRORS = {
   invalid_code: 'That code was not correct. Check the most recent email and try again.',
@@ -45,48 +51,44 @@ export default function CounterpartEntrySection({
 }) {
   const [email, setEmail] = React.useState(invitedEmail ?? '');
   const [code, setCode] = React.useState('');
-  const [stage, setStage] = React.useState('email'); // 'email' | 'busy' | 'code' | 'verifying'
-  const [error, setError] = React.useState(null);
+  const [otp, setOtp] = React.useState({ stage: 'email', sentTo: null, error: null });
   const [switching, setSwitching] = React.useState(false);
+  const [switchFailed, setSwitchFailed] = React.useState(false);
 
+  const [flow] = React.useState(() => createCounterpartOtpFlow({ onChange: setOtp }));
+  // An unmount abandons any in-flight send or verify.
+  React.useEffect(() => () => flow.reset(), [flow]);
+
+  const { stage, sentTo } = otp;
   const busy = stage === 'busy' || stage === 'verifying';
   const verified = account?.status === 'verified';
   const advisory = c3Advisory(account, invitedEmail);
+  const errorTable = otp.error?.kind === 'request' ? REQUEST_ERRORS : VERIFY_ERRORS;
+  const error = otp.error
+    ? (errorTable[otp.error.reason] ?? errorTable.error)
+    : (switchFailed ? SWITCH_FAILED : null);
 
-  const sendCode = async () => {
-    setError(null);
-    setStage('busy');
-    const { ok, reason } = await onRequestCode(email.trim());
-    if (!ok) {
-      setError(REQUEST_ERRORS[reason] ?? REQUEST_ERRORS.error);
-      setStage('email');
-      return;
-    }
-    setStage('code');
-  };
+  const sendCode = () => { setSwitchFailed(false); flow.send(email, onRequestCode); };
 
   const submitCode = async () => {
-    setError(null);
-    setStage('verifying');
-    const { user, reason } = await onVerifyCode(email.trim(), code.trim());
-    if (!user) {
-      setError(VERIFY_ERRORS[reason] ?? VERIFY_ERRORS.error);
-      setStage('code');
-      return;
-    }
-    setCode('');
-    setStage('email');
+    const result = await flow.verify(code, onVerifyCode);
+    if (result?.user) setCode('');
   };
+
+  const changeAddress = () => { if (flow.changeAddress()) setCode(''); };
 
   const switchAccount = async () => {
     setSwitching(true);
+    setSwitchFailed(false);
+    flow.reset();
+    setCode('');
     try {
-      await onSwitchAccount();
+      const result = await onSwitchAccount();
+      if (result?.ok === false) setSwitchFailed(true);
+    } catch {
+      setSwitchFailed(true);
     } finally {
       setSwitching(false);
-      setStage('email');
-      setCode('');
-      setError(null);
     }
   };
 
@@ -121,8 +123,9 @@ export default function CounterpartEntrySection({
           {advisory === 'mismatch' && (
             <p role="status" className="flex items-start gap-2 text-xs text-amber-400 leading-relaxed">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-              This invitation was sent to a different address. The server will refuse an agent
-              credential unless you sign in with the address it was sent to.
+              This invitation was sent to a different address. The server makes the final
+              check, and is likely to refuse an agent credential unless you sign in with the
+              address it was sent to.
             </p>
           )}
           <p className="text-[11px] text-slate-500 leading-relaxed">
@@ -150,6 +153,8 @@ export default function CounterpartEntrySection({
             value={email}
             onChange={e => setEmail(e.target.value)}
             onKeyDown={e => { if (e.key === 'Enter' && email.trim() && !busy) sendCode(); }}
+            // Locked while a code is being requested for this address.
+            disabled={busy}
             placeholder="you@example.com"
             aria-label="Email address for your verified account"
             className="w-full bg-[#0f172a] border border-white/10 focus:border-indigo-500/50 rounded-2xl px-5 py-3 text-white text-sm outline-none transition-all placeholder:text-slate-600"
@@ -166,7 +171,7 @@ export default function CounterpartEntrySection({
       ) : (
         <div className="space-y-3">
           <p className="text-xs text-slate-500">
-            A code was sent to <span className="text-slate-300">{email}</span>.
+            A code was sent to <span className="text-slate-300">{sentTo}</span>.
           </p>
           <input
             type="text"
@@ -188,8 +193,11 @@ export default function CounterpartEntrySection({
             {busy ? <><Loader2 className="w-4 h-4 animate-spin" /> Checking…</> : 'Confirm code'}
           </button>
           <button
-            onClick={() => { setStage('email'); setCode(''); setError(null); }}
-            className="w-full py-1 text-xs text-slate-500 hover:text-slate-300 transition-colors"
+            onClick={changeAddress}
+            // The code being checked belongs to the address above; it cannot
+            // be abandoned mid-check.
+            disabled={busy}
+            className="w-full py-1 text-xs text-slate-500 hover:text-slate-300 transition-colors disabled:opacity-40"
           >
             Use a different address
           </button>
