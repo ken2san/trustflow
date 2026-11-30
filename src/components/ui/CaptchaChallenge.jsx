@@ -9,11 +9,10 @@
 // a toll on reading, and the anonymous session that used to be minted there is
 // no longer created at all.
 //
-// Renders nothing when Turnstile cannot be reached. A challenge that failed to
-// load must not look like a challenge that was failed, and the auth call it
-// guards degrades on its own terms: with no token the server either does not
-// require one, or answers captcha_failed, which the caller reports as what it
-// is.
+// When Turnstile cannot be reached it says so in one line. A challenge that
+// failed to load must not look like a challenge that was failed; and since
+// Send stays disabled until a fresh token arrives (T306), silence would leave
+// a dead button with no reason.
 
 import { useEffect, useRef, useState } from 'react';
 import { renderCaptcha, captchaConfigured, captchaIsTestKey } from '../../lib/captcha.js';
@@ -44,7 +43,14 @@ export default function CaptchaChallenge({ onToken, className = '' }) {
   // Unconfigured is not a failure and must leave no trace on the page: a
   // deployment without a site key has no CAPTCHA, and saying so to a visitor
   // would be noise about someone else's settings.
-  if (!captchaConfigured() || !available) return null;
+  if (!captchaConfigured()) return null;
+  if (!available) {
+    return (
+      <p role="status" className={`text-xs text-amber-400 ${className}`}>
+        The security check could not load. Reload the page, or try another browser.
+      </p>
+    );
+  }
 
   return (
     <div className={className}>

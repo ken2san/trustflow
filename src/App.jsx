@@ -245,7 +245,26 @@ const App = () => {
   // The Turnstile token, when the deployment is protected. Null is the normal
   // resting state: the widget sets it on solve and clears it on expiry, and
   // the auth calls omit the field entirely rather than sending an empty one.
-  const [captchaToken, setCaptchaToken] = useState(null);
+  const [captchaToken, setCaptchaTokenState] = useState(null);
+  // Turnstile tokens are single use: the server spends one on every send it
+  // checks, whatever the outcome. So each send takes the token once, clears
+  // it, and remounts the widget (new key) so a fresh challenge issues the
+  // next; Send stays disabled until it does (T306). The ref makes the take
+  // atomic, so two sends in one render cannot both carry the same token.
+  const captchaTokenRef = useRef(null);
+  const [captchaKey, setCaptchaKey] = useState(0);
+  const setCaptchaToken = useCallback((token) => {
+    captchaTokenRef.current = token;
+    setCaptchaTokenState(token);
+  }, []);
+  const takeCaptchaToken = useCallback(() => {
+    const token = captchaTokenRef.current;
+    captchaTokenRef.current = null;
+    setCaptchaTokenState(null);
+    setCaptchaKey(k => k + 1);
+    return token;
+  }, []);
+  const captchaPending = captchaConfigured() && !captchaToken;
   const [otpCode, setOtpCode] = useState('');
   const [otpError, setOtpError] = useState(null);
   const [isRuntimeHydrated, setIsRuntimeHydrated] = useState(false);
@@ -910,7 +929,8 @@ const App = () => {
       // account, so there has to be one. It is created here rather than on
       // load, which is the only place a captcha challenge can honestly appear:
       // the person is in front of a form they chose to fill in.
-      const identity = await ensureActorIdentity(captchaToken);
+      const sentToken = takeCaptchaToken();
+      const identity = await ensureActorIdentity(sentToken);
       if (identity.source !== 'supabase-auth') {
         // Three different causes, and they must not share a sentence: no
         // challenge was shown because this build has none, a challenge was
@@ -920,7 +940,7 @@ const App = () => {
           !captchaConfigured()
             ? 'Could not start a session. This deployment may be missing its '
               + 'challenge configuration — the site owner needs to look at it.'
-            : captchaToken
+            : sentToken
               ? 'Could not start a session. Check your connection and try again.'
               : 'Please complete the challenge below first.',
         );
@@ -946,7 +966,7 @@ const App = () => {
       setOtpError(describeAuthError(err) ?? String(err?.message ?? err));
       setOtpStage('idle');
     }
-  }, [byocForm, persistContractAndLink, captchaToken]);
+  }, [byocForm, persistContractAndLink, takeCaptchaToken]);
 
   const handleVerifyEarnerCode = useCallback(async () => {
     setOtpError(null);
@@ -1244,7 +1264,7 @@ const App = () => {
             {/* Sticky footer */}
             <div className="px-10 pb-10 pt-4 border-t border-white/5 flex flex-col gap-3">
               {otpStage !== 'code' && (
-                <CaptchaChallenge onToken={setCaptchaToken} />
+                <CaptchaChallenge key={captchaKey} onToken={setCaptchaToken} />
               )}
               <button
                 onClick={handleSendInvite}
@@ -1261,6 +1281,8 @@ const App = () => {
                   // after the person has already spent an emailed code.
                   || Boolean(amountProblem)
                   || Boolean(dodProblem)
+                  // No fresh challenge token yet (fail closed; T306).
+                  || captchaPending
                 }
                 className="flex-1 py-4 rounded-2xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-black transition-all text-sm"
               >
@@ -1397,8 +1419,9 @@ const App = () => {
           <SignInView
             initialEmail={auth.email ?? ''}
             expired={auth.status === 'expired'}
-            onRequestCode={(email) => requestSignInCode(email, captchaToken)}
-            captchaSlot={<CaptchaChallenge onToken={setCaptchaToken} />}
+            onRequestCode={(email) => requestSignInCode(email, takeCaptchaToken())}
+            captchaSlot={<CaptchaChallenge key={captchaKey} onToken={setCaptchaToken} />}
+            sendBlocked={captchaPending}
             onVerifyCode={async (email, code) => {
               const result = await verifySignInCode(email, code);
               if (result.user) await handleSignedIn(result.user.id);
@@ -1513,8 +1536,9 @@ const App = () => {
               <CounterpartEntrySection
                 key={counterpartInviteKey}
                 invitedEmail={inviteData?.invited_hirer_email ?? null}
-                captchaToken={captchaToken}
-                captchaSlot={<CaptchaChallenge onToken={setCaptchaToken} />}
+                takeCaptchaToken={takeCaptchaToken}
+                captchaSlot={<CaptchaChallenge key={captchaKey} onToken={setCaptchaToken} />}
+                sendBlocked={captchaPending}
               />
             ) : null}
             onDecline={() => {

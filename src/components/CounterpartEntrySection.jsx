@@ -54,7 +54,7 @@ const UNAVAILABLE_VERIFY = Object.freeze({ user: null, reason: 'error' });
  * created in an effect, not at render, so StrictMode's mount, unmount, mount
  * leaves a live one; the discarded one never made a client.
  */
-export default function CounterpartEntrySection({ invitedEmail = null, captchaToken = null, captchaSlot = null }) {
+export default function CounterpartEntrySection({ invitedEmail = null, takeCaptchaToken = () => null, captchaSlot = null, sendBlocked = false }) {
   const [account, setAccount] = React.useState(() => counterpartAccountFromUser(null));
   const authRef = React.useRef(null);
   React.useEffect(() => {
@@ -71,7 +71,8 @@ export default function CounterpartEntrySection({ invitedEmail = null, captchaTo
       account={account}
       invitedEmail={invitedEmail}
       captchaSlot={captchaSlot}
-      onRequestCode={(email) => authRef.current?.requestCode(email, captchaToken) ?? Promise.resolve(UNAVAILABLE)}
+      sendBlocked={sendBlocked}
+      onRequestCode={(email) => authRef.current?.requestCode(email, takeCaptchaToken()) ?? Promise.resolve(UNAVAILABLE)}
       onVerifyCode={(email, code) => authRef.current?.verify(email, code) ?? Promise.resolve(UNAVAILABLE_VERIFY)}
       onSwitchAccount={() => { authRef.current?.switchAccount(); }}
     />
@@ -88,6 +89,8 @@ export function CounterpartEntryForm({
   onVerifyCode,
   onSwitchAccount,
   captchaSlot = null,
+  // True while the challenge has no fresh token: a send would be refused.
+  sendBlocked = false,
 }) {
   const [email, setEmail] = React.useState(invitedEmail ?? '');
   const [code, setCode] = React.useState('');
@@ -175,7 +178,7 @@ export function CounterpartEntryForm({
             type="email"
             value={email}
             onChange={e => setEmail(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter' && email.trim() && !busy) sendCode(); }}
+            onKeyDown={e => { if (e.key === 'Enter' && email.trim() && !busy && !sendBlocked) sendCode(); }}
             // Locked while a code is being requested for this address.
             disabled={busy}
             placeholder="you@example.com"
@@ -185,7 +188,7 @@ export function CounterpartEntryForm({
           {captchaSlot}
           <button
             onClick={sendCode}
-            disabled={!email.trim() || busy}
+            disabled={!email.trim() || busy || sendBlocked}
             className="w-full py-3 rounded-2xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-200 text-sm font-bold hover:bg-indigo-500/20 transition-all disabled:opacity-40 flex items-center justify-center gap-2"
           >
             {stage === 'busy' ? <><Loader2 className="w-4 h-4 animate-spin" /> Sending…</> : <><Mail className="w-4 h-4" /> Send me a code</>}

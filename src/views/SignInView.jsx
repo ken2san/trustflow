@@ -44,6 +44,8 @@ export default function SignInView({
   // that makes the auth request. Absent in tests and in any build without a
   // site key, which is why every use is guarded.
   captchaSlot = null,
+  // True while the challenge has no fresh token: a send would be refused.
+  sendBlocked = false,
 }) {
   const [email, setEmail] = React.useState(initialEmail ?? '');
   const [code, setCode] = React.useState('');
@@ -98,7 +100,7 @@ export default function SignInView({
             type="email"
             value={email}
             onChange={e => setEmail(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter' && email.trim() && !busy) sendCode(); }}
+            onKeyDown={e => { if (e.key === 'Enter' && email.trim() && !busy && !sendBlocked) sendCode(); }}
             placeholder="you@example.com"
             autoFocus
             aria-label="Email address"
@@ -107,7 +109,7 @@ export default function SignInView({
           {captchaSlot}
           <button
             onClick={sendCode}
-            disabled={!email.trim() || busy}
+            disabled={!email.trim() || busy || sendBlocked}
             className="w-full py-4 rounded-2xl bg-white text-[#020617] font-black hover:bg-indigo-400 hover:text-white transition-all disabled:opacity-40 disabled:hover:bg-white disabled:hover:text-[#020617] flex items-center justify-center gap-2"
           >
             {busy ? <><Loader2 className="w-4 h-4 animate-spin" /> Sending…</> : 'Send me a code'}
