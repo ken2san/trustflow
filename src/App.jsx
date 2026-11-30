@@ -477,8 +477,9 @@ const App = () => {
   // Signing in or out swaps which rows RLS will return, so both re-read.
   // The account shown and the toast come only from a guarded publish (Codex
   // T226): nothing from a read the epoch has since outdated, and no success
-  // unless the signed-in rows actually loaded.
-  const handleSignedIn = useCallback(async () => {
+  // unless the signed-in rows actually loaded for the user the code was
+  // verified for (`expectedUserId`, Codex T227).
+  const handleSignedIn = useCallback(async (expectedUserId) => {
     setView('home');
     setContractsLoading(true);
     let confirmed = null;
@@ -487,7 +488,7 @@ const App = () => {
       if (!confirmed) addToast('Could not confirm your sign-in', 'Retry from Home in a moment.', 'error');
       return;
     }
-    if (confirmed.snap.state?.status !== 'signed_in') {
+    if (confirmed.snap.state?.status !== 'signed_in' || !expectedUserId || confirmed.snap.state.userId !== expectedUserId) {
       addToast('Could not confirm your sign-in', 'This browser does not hold that account. Try signing in again.', 'error');
     } else if (confirmed.snap.error) {
       addToast('Signed in', 'Your contracts could not be loaded. Retry from Home.', 'error');
@@ -1400,7 +1401,7 @@ const App = () => {
             captchaSlot={<CaptchaChallenge onToken={setCaptchaToken} />}
             onVerifyCode={async (email, code) => {
               const result = await verifySignInCode(email, code);
-              if (result.user) await handleSignedIn();
+              if (result.user) await handleSignedIn(result.user.id);
               return result;
             }}
             onBack={() => setView('home')}

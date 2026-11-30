@@ -257,6 +257,10 @@ describe('App wiring (source checks)', () => {
     expect(signedIn).toMatch(/await commitGuarded\(\(\) => true, \(snap\) => \{ confirmed = \{ snap, epoch: ownerEpochRef\.current \}; \}\);/)
     expect(signedIn).toMatch(/if \(!confirmed \|\| confirmed\.epoch !== ownerEpochRef\.current\)/)
     expect(signedIn).not.toMatch(/setAuth|getAuthState/)
+    // ...and only for the user the OTP confirmed (Codex T227).
+    expect(signedIn).toMatch(/const handleSignedIn = useCallback\(async \(expectedUserId\) =>/)
+    expect(signedIn).toMatch(/confirmed\.snap\.state\?\.status !== 'signed_in' \|\| !expectedUserId \|\| confirmed\.snap\.state\.userId !== expectedUserId/)
+    expect(app).toMatch(/if \(result\.user\) await handleSignedIn\(result\.user\.id\);/)
     expect(signedIn.indexOf("'Your contracts are back.'")).toBeGreaterThan(signedIn.indexOf('confirmed.snap.error'))
   })
 
@@ -283,7 +287,7 @@ describe('App wiring (source checks)', () => {
     expect(app).toMatch(/<CounterpartEntrySection\s+key=\{counterpartInviteKey\}\s+invitedEmail=\{inviteData\?\.invited_hirer_email \?\? null\}\s+captchaToken=\{captchaToken\}/)
     expect(app).not.toMatch(/counterpartAccount|counterpartAuthBusy|counterpartSessionRef|subscribeAuthOperations/)
     // SignInView still verifies through verifySignInCode on the shared client.
-    expect(app).toMatch(/const result = await verifySignInCode\(email, code\);\s+if \(result\.user\) await handleSignedIn\(\);/)
+    expect(app).toMatch(/const result = await verifySignInCode\(email, code\);\s+if \(result\.user\) await handleSignedIn\(result\.user\.id\);/)
   })
 
   it('does not mount the issuance panel or bind the invite into an issue call', () => {
