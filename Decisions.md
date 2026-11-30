@@ -1,6 +1,6 @@
 # TrustFlow — Architecture Decisions
 
-_Last updated: 2026-11-28_
+_Last updated: 2026-11-30_
 
 > This file records significant design decisions and the reasoning behind them.
 > AI agents must read this before proposing changes to established patterns.
@@ -14,6 +14,17 @@ _Last updated: 2026-11-28_
 ---
 
 ## Current scope
+
+### [2026-11-30] — Row 10 counterpart auth runs on a private in-memory client; owner auth back to pre-Row-10
+
+**Decision, by the owner** (Kenji, 2026-11-30 13:38 ET; design `docs/row10-auth-design-v2.md`, Codex T225 GO with changes). **Status:** built locally in T297 (`ee43c65`..`8b91a8a`), not pushed, flag off.
+
+- **Option A:** the counterpart proves a mailbox on a private supabase client (`persistSession: false`, `autoRefreshToken: false`, `detectSessionInUrl: false`, unique `storageKey`), one per section mount (keyed by invite) and per account. Nothing else reads that session.
+- **Redo, and why:** the T293–T295 session-write boundary (Web Locks, pending marker, blocked sessions) is removed. Four Codex NOs (T221–T224) traced to the counterpart writing into the shared session; the boundary also stopped owners without Web Locks from signing in.
+- **K1 yes:** the lock-free Home row guard (epoch, live user, row ownership, checked at publication) stays on every Home writer.
+- **K2 yes:** the counterpart always re-proves the mailbox in the section, even if the owner client holds that account.
+- **K3 yes:** owner-only multi-tab verify/claim races are pre-existing and tracked separately.
+- **Consequences:** Slice 3 must pass the section's client into issue, list and revoke, with no fallback to the shared client (design §2.2).
 
 ### [2026-11-28] — Phase 1 browser v5 owner exports accept `INDETERMINATE_INCOMPLETE_EVIDENCE` (Option A)
 
