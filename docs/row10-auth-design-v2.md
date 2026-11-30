@@ -93,7 +93,7 @@ T2–T6 exist only because Row 10 made a second, concurrent writer of the shared
 3. the live user has the OTP result's id, is not anonymous, has a confirmed email (`counterpartAccountFromUser` → `verified`), and that email is the address the code was sent to;
 4. the slot is still current.
 
-Otherwise nothing is shown, and a slot whose session may exist (a verify that returned a user, or one that failed other than by the server refusing the code: a timeout, a network failure, a 5xx or a throw) is retired, so its session is asked to be revoked.
+Otherwise nothing is shown, and a slot whose session may exist (a verify that returned a user, or one that failed other than by the server refusing the code: a timeout, a network failure, a 5xx or a throw) is retired, so its session is asked to be revoked. When the code may already be used up (an unknown verify outcome, or any failure after the server accepted it), the form returns to the address step, keeping the address, and asks for a new code (`needs_new_code`, Codex T227).
 
 **No event publishing:** the controller subscribes to no auth events. The account comes only from step 3 above.
 
@@ -105,7 +105,7 @@ Otherwise nothing is shown, and a slot whose session may exist (a verify that re
 - then calls `signOut({ scope: 'local' })` on that client, also bounded, treating an error return and a throw alike, and drops the client;
 - reports `signOutOk: true|false`, for tests and logs only: true means only that the SDK returned no error.
 
-**What logout is and is not:** a local-scope logout is a *request* to revoke that session. A network failure, a timeout, a closed tab or a reload before it is sent leaves the server session usable for as long as the project's session settings allow, which can outlast the issued access token (about 1 h). A verify that timed out may also have created a session this client never received. A logout is never proof that the server revoked the session, or that an already-dispatched write was undone. Nothing in this browser can use the session afterwards, because the client and its memory storage are dropped.
+**What logout is and is not:** a local-scope logout is a *request* to revoke that session. A network failure, a timeout, a closed tab or a reload before it is sent leaves the server session usable for as long as the project's session settings allow, which can outlast the issued access token (about 1 h). A verify that timed out may also have created a session this client never received. After a logout that failed on the network or timed out, whether the server revoked the session is unknown. A logout is never proof that the server revoked the session, or that an already-dispatched write was undone. Nothing in this browser can use the session afterwards, because the client and its memory storage are dropped.
 
 **Same-origin script** can still read the private client while it lives. That is no worse than the shared session, which is in localStorage.
 

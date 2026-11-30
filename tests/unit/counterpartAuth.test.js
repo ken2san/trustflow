@@ -187,9 +187,9 @@ describe('createCounterpartAuth', () => {
       ['unconfirmed', () => { server.override.liveUser = u => ({ ...u, email_confirmed_at: null }) }, 'unconfirmed'],
       ['anonymous', () => { server.override.liveUser = u => ({ ...u, is_anonymous: true }) }, 'unconfirmed'],
       ['other address', () => { server.override.liveUser = u => ({ ...u, email: 'other@b.c' }) }, 'unconfirmed'],
-      ['other id', () => { server.override.liveUser = u => ({ ...u, id: 'someone-else' }) }, 'error'],
-      ['failed live read', () => { server.override.user = () => json(401, { error_code: 'bad_jwt', msg: 'no' }) }, 'error'],
-      ['thrown live read', () => { server.override.user = () => { throw new TypeError('network down') } }, 'error'],
+      ['other id', () => { server.override.liveUser = u => ({ ...u, id: 'someone-else' }) }, 'needs_new_code'],
+      ['failed live read', () => { server.override.user = () => json(401, { error_code: 'bad_jwt', msg: 'no' }) }, 'needs_new_code'],
+      ['thrown live read', () => { server.override.user = () => { throw new TypeError('network down') } }, 'needs_new_code'],
     ]) {
       server = fakeGoTrue()
       vi.stubGlobal('fetch', server.fetch)
@@ -306,11 +306,11 @@ describe('createCounterpartAuth', () => {
       () => { throw new TypeError('network down') },
     ]) {
       server.override.verify = fail
-      expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'error' })
+      expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'needs_new_code' })
     }
     delete server.override.verify
     server.park('verify') // times out
-    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'error' })
+    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'needs_new_code' })
     // Each of the three retired its slot, so each next verify made a new
     // client: the first, two after failures, and one after the timeout.
     await auth.verify('a@b.c', '1')
@@ -325,7 +325,7 @@ describe('createCounterpartAuth', () => {
     } }
     const auth = createCounterpartAuth({ makeClient: () => client })
     expect(await auth.requestCode('a@b.c')).toEqual({ ok: false, reason: 'error' })
-    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'error' })
+    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'needs_new_code' })
   })
 
   it('two forms at once hold independent sessions', async () => {

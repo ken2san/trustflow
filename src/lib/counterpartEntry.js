@@ -189,8 +189,11 @@ export function createCounterpartOtpFlow({ onChange = () => {} } = {}) {
       set({ stage: 'verifying', error: null })
       const result = await verifyCode(address, token)
       if (mine !== op) return result
-      if (!result?.user) set({ stage: 'code', error: { kind: 'verify', reason: result?.reason ?? 'error' } })
-      else set({ stage: 'email', sentTo: null })
+      if (result?.user) set({ stage: 'email', sentTo: null })
+      // The code may be used up: back to the address step (the form keeps
+      // the address) to request a new one (Codex T227).
+      else if (result?.reason === 'needs_new_code') set({ stage: 'email', sentTo: null, error: { kind: 'verify', reason: 'needs_new_code' } })
+      else set({ stage: 'code', error: { kind: 'verify', reason: result?.reason ?? 'error' } })
       return result
     },
 

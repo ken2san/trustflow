@@ -222,7 +222,9 @@ export function createCounterpartAuth({
      * with a live read on the same client.
      * @returns {Promise<{ user: object|null, reason: string|null }>}
      *   reason: 'not_configured' | 'invalid_code' | 'expired_code'
-     *         | 'unconfirmed' | 'superseded' | 'error'
+     *         | 'unconfirmed' | 'needs_new_code' | 'superseded' | 'error'
+     *   'needs_new_code': the code may already be used up (the server may
+     *   have accepted it), so retyping it is pointless (Codex T227).
      */
     async verify(email, token) {
       const address = String(email ?? '').trim()
@@ -244,19 +246,20 @@ export function createCounterpartAuth({
         // session was saved. A timeout, a network failure or a throw may come
         // after the save, so it retires the slot (Codex T226).
         const status = typeof error.status === 'number' ? error.status : 0
-        if (status < 400 || status >= 500) return reject('error')
+        if (status < 400 || status >= 500) return reject('needs_new_code')
         const message = String(error.message ?? '').toLowerCase()
         if (message.includes('expired')) return { user: null, reason: 'expired_code' }
         if (status === 403 || message.includes('invalid')) return { user: null, reason: 'invalid_code' }
         return { user: null, reason: 'error' }
       }
       const otpUser = data?.user ?? null
-      if (!otpUser?.id) return reject('error')
+      // From here the server accepted the code, so it is used up.
+      if (!otpUser?.id) return reject('needs_new_code')
 
       const live = await call(s, auth => auth.getUser())
       if (!isCurrent(s)) return { user: null, reason: 'superseded' }
       const user = live.error ? null : (live.data?.user ?? null)
-      if (!user || user.id !== otpUser.id) return reject('error')
+      if (!user || user.id !== otpUser.id) return reject('needs_new_code')
       const account = counterpartAccountFromUser(user)
       if (account.status !== 'verified' || !sameAddress(account.email, address)) return reject('unconfirmed')
 

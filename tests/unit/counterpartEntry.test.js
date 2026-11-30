@@ -574,6 +574,21 @@ describe('createCounterpartOtpFlow: the code stays on the address it was sent to
     expect(requestCode).toHaveBeenCalledTimes(1)
   })
 
+  it('a code that may be used up returns to the address step for a new code (Codex T227)', async () => {
+    const flow = createCounterpartOtpFlow()
+    await flow.send('a@example.com', async () => ({ ok: true }))
+    await flow.verify('11112222', async () => ({ user: null, reason: 'invalid_code' }))
+    expect(flow.state).toMatchObject({ stage: 'code', sentTo: 'a@example.com', error: { reason: 'invalid_code' } })
+    await flow.verify('11112222', async () => ({ user: null, reason: 'needs_new_code' }))
+    expect(flow.state).toEqual({ stage: 'email', sentTo: null, error: { kind: 'verify', reason: 'needs_new_code' } })
+    // The form keeps its address input; the next send is allowed at once.
+    const requestCode = vi.fn(async () => ({ ok: true }))
+    await flow.send('a@example.com', requestCode)
+    expect(requestCode).toHaveBeenCalledWith('a@example.com')
+    const section = readFileSync('src/components/CounterpartEntrySection.jsx', 'utf8')
+    expect(section).toMatch(/needs_new_code: 'That code could not be confirmed, and it may already have been used\. Send a new code to this address\.'/)
+  })
+
   it('cannot leave the code step mid-verify, and a superseded completion changes nothing', async () => {
     const flow = createCounterpartOtpFlow()
     await flow.send('a@example.com', async () => ({ ok: true }))

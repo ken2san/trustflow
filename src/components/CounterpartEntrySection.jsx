@@ -43,6 +43,7 @@ const VERIFY_ERRORS = {
   not_configured: 'Signing in is unavailable — this build has no Supabase connection.',
   error: 'The code could not be checked. Try again in a moment.',
   unconfirmed: 'That code was accepted, but the account behind it has no confirmed email at this address. Request a new code.',
+  needs_new_code: 'That code could not be confirmed, and it may already have been used. Send a new code to this address.',
 };
 
 const UNAVAILABLE = Object.freeze({ ok: false, reason: 'error' });
@@ -107,7 +108,7 @@ export function CounterpartEntryForm({
 
   const submitCode = async () => {
     const result = await flow.verify(code, onVerifyCode);
-    if (result?.user) setCode('');
+    if (result?.user || result?.reason === 'needs_new_code') setCode('');
   };
 
   const changeAddress = () => { if (flow.changeAddress()) setCode(''); };
