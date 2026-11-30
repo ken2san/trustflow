@@ -22,6 +22,8 @@
 // Prints no token or key.
 
 import { chromium } from '@playwright/test'
+import { createHash } from 'node:crypto'
+import { appendFileSync } from 'node:fs'
 import { SUPABASE_URL, SUPABASE_KEY, EARNER_EMAIL, EARNER_PASSWORD } from '../tests/e2e/liveEnv.js'
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => {
@@ -247,19 +249,68 @@ async function runFlagOffInvite(browser, base) {
   await context.close()
 }
 
-async function manual(url) {
+// --record (T303): logs every auth send the page makes (status, error code,
+// and a short sha256 of its CAPTCHA token, never the token), flags a token
+// sent twice, and replays the first successfully used token once, to a
+// non-existent address with create_user false (no mail, no user), to show a
+// reused token is refused. The token lives only in memory until that replay.
+const AUTH_SEND = /\/auth\/v1\/(otp|signup|recover|token\?grant_type=password)/
+
+function attachRecorder(context, logFile) {
+  const seen = new Set()
+  let replayed = false
+  const log = (line) => {
+    const stamped = `${new Date().toISOString()} ${line}`
+    console.log(stamped)
+    if (logFile) appendFileSync(logFile, `${stamped}\n`)
+  }
+  context.on('response', async (res) => {
+    const req = res.request()
+    if (req.method() !== 'POST' || !AUTH_SEND.test(req.url())) return
+    let token = null
+    try { token = JSON.parse(req.postData() ?? '{}')?.gotrue_meta_security?.captcha_token ?? null } catch { /* no body */ }
+    const hash = token ? createHash('sha256').update(token).digest('hex').slice(0, 10) : 'none'
+    const reused = token && seen.has(hash)
+    if (token) seen.add(hash)
+    let code = ''
+    try { code = (await res.json())?.error_code ?? '' } catch { /* empty body */ }
+    const path = new URL(req.url()).pathname.replace('/auth/v1/', '') + (req.url().includes('grant_type=password') ? '?password' : '')
+    log(`[send] ${path} HTTP ${res.status()} ${code} token=${hash}${reused ? ' REUSED' : token ? ' new' : ''}`)
+    if (res.status() === 200 && token && !replayed) {
+      replayed = true
+      const replay = await fetch(`${SUPABASE_URL}/auth/v1/otp`, {
+        method: 'POST',
+        headers: { apikey: SUPABASE_KEY, 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'tf-captcha-reuse-probe@example.invalid', create_user: false, gotrue_meta_security: { captcha_token: token } }),
+      })
+      let rcode = ''
+      try { rcode = (await replay.json())?.error_code ?? '' } catch { /* empty */ }
+      token = null
+      log(`[replay] token=${hash} reused once -> HTTP ${replay.status} ${rcode} (${rcode === 'captcha_failed' ? 'refused: PASS' : 'NOT refused: FAIL'})`)
+    }
+  })
+}
+
+async function manual(url, { record = false, logFile = null } = {}) {
   const browser = await chromium.launch({ headless: false })
   const context = await browser.newContext()
   await context.addInitScript(INIT)
+  if (record) attachRecorder(context, logFile)
   const page = await context.newPage()
   await page.goto(url)
-  console.log(`Opened ${url} with Web Locks removed. Close the window when done.`)
-  await page.waitForEvent('close', { timeout: 0 })
-  await browser.close()
+  console.log(`Opened ${url} with Web Locks removed${record ? ', recording auth sends' : ''}. Close every tab when done.`)
+  // Finish when the last tab closes, not the first.
+  await new Promise((resolve) => {
+    const check = () => { if (context.pages().length === 0) resolve() }
+    context.on('page', p => p.on('close', check))
+    page.on('close', check)
+    browser.on('disconnected', resolve)
+  })
+  await browser.close().catch(() => {})
 }
 
 if (args.manual) {
-  await manual(args.manual)
+  await manual(args.manual, { record: Boolean(args.record), logFile: typeof args.log === 'string' ? args.log : null })
 } else {
   const browser = await chromium.launch()
   try {
