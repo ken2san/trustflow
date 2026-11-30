@@ -228,6 +228,20 @@ reads as a broken sign-in rather than a missing template. Production's templates
 were rewritten on 2026-09-27; this project's were not, and that was found the
 hard way on 2026-10-10. Any template here needs `{{ .Token }}` in the body.
 
+On 2026-11-30 (T305) Kenji edited two more E2E templates in the dashboard,
+because they were still stock and had no code, so typed-code flows that land on
+them failed: **Confirm sign up** (subject and body now contain `{{ .Token }}`;
+a first `signInWithOtp` with `shouldCreateUser: true` for a new address, as the
+counterpart section sends, goes through this one) and **Change Email Address**
+(now contains the code; the BYOC claim's `updateUser({ email })` sends it).
+Per Supabase's template docs, every authentication template can carry
+`{{ .Token }}`, and the stock **Magic Link**, **Invite user** and **Change
+Email Address** templates carry only a link. So any of these that a typed-code
+flow reaches must contain `{{ .Token }}`: Magic Link (sign-in for an existing
+address), Invite user (if `inviteUserByEmail` is ever used with a code), and
+Reauthentication (its stock template already contains the code; keep it).
+Not checked in the dashboard here; Magic Link was fixed on 2026-10-10.
+
 **OTP length is a project setting too.** This product uses 8 digits rather than
 Supabase's default 6, and the inputs are fixed at 8 — a 6-digit code cannot even
 be submitted. A project restored or rebuilt from migrations comes back at 6.
