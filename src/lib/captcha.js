@@ -111,7 +111,7 @@ export function loadCaptchaScript() {
  * would fail server-side with a message about the agreement instead of about
  * the challenge.
  */
-export async function renderCaptcha(container, onToken, { shouldRender = () => true } = {}) {
+export async function renderCaptcha(container, onToken, { isAlive = () => true } = {}) {
   if (!captchaConfigured()) return null
   const ready = await loadCaptchaScript()
   // The caller may have unmounted while the script loaded. React StrictMode
@@ -119,18 +119,24 @@ export async function renderCaptcha(container, onToken, { shouldRender = () => t
   // rendering for the discarded mount first made Turnstile reject the live
   // one ("already rendered in this container"), and the discarded mount's
   // cleanup then removed the only widget, so no challenge showed (T304).
-  if (!ready || !container || !shouldRender()) return null
+  if (!ready || !container || !isAlive()) return null
 
+  // Turnstile may still deliver a callback queued before remove(). A widget
+  // whose caller has unmounted, or that was disposed, must not touch the
+  // caller's token: checked when the callback runs, not only at render.
+  let disposed = false
+  const report = (token) => { if (!disposed && isAlive()) onToken(token) }
   const widgetId = window.turnstile.render(container, {
     sitekey: CAPTCHA_SITE_KEY,
-    callback: (token) => onToken(token ?? null),
-    'expired-callback': () => onToken(null),
-    'error-callback': () => onToken(null),
+    callback: (token) => report(token ?? null),
+    'expired-callback': () => report(null),
+    'error-callback': () => report(null),
   })
   // A rejected render returns no id: report it as unavailable, not as a widget.
   if (widgetId === undefined || widgetId === null) return null
 
   return () => {
+    disposed = true
     try { window.turnstile.remove(widgetId) } catch { /* already gone */ }
   }
 }

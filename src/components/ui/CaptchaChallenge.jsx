@@ -32,7 +32,7 @@ export default function CaptchaChallenge({ onToken, className = '' }) {
     let dispose = null;
     let alive = true;
 
-    renderCaptcha(host.current, (token) => latest.current?.(token), { shouldRender: () => alive }).then((d) => {
+    renderCaptcha(host.current, (token) => latest.current?.(token), { isAlive: () => alive }).then((d) => {
       if (!alive) { d?.(); return; }
       dispose = d;
       if (!d) setAvailable(false);

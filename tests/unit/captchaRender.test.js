@@ -40,7 +40,7 @@ describe('renderCaptcha', () => {
 
   it('does not render for a caller that unmounted while the script loaded', async () => {
     fresh()
-    expect(await renderCaptcha({}, () => {}, { shouldRender: () => false })).toBeNull()
+    expect(await renderCaptcha({}, () => {}, { isAlive: () => false })).toBeNull()
     expect(turnstile.render).not.toHaveBeenCalled()
   })
 
@@ -51,7 +51,7 @@ describe('renderCaptcha', () => {
     const mount = () => {
       let alive = true
       let dispose = null
-      const done = renderCaptcha(el, () => {}, { shouldRender: () => alive }).then((d) => {
+      const done = renderCaptcha(el, () => {}, { isAlive: () => alive }).then((d) => {
         if (!alive) { d?.(); return }
         dispose = d
       })
@@ -64,6 +64,58 @@ describe('renderCaptcha', () => {
     expect(turnstile.render).toHaveBeenCalledTimes(1)
     expect(turnstile.remove).not.toHaveBeenCalled()
     expect(second.live()).toBeTypeOf('function')
+  })
+
+  // Codex T229: a callback Turnstile queued before remove() can still run
+  // after cleanup, and must not overwrite or clear the parent's token.
+  describe('callbacks after cleanup do not reach the parent', () => {
+    const fire = {
+      success: (o) => o.callback('tok-late'),
+      expired: (o) => o['expired-callback'](),
+      error: (o) => o['error-callback'](),
+    }
+
+    it('each callback reports while the mount is live', async () => {
+      for (const [name, run] of Object.entries(fire)) {
+        fresh()
+        const onToken = vi.fn()
+        await renderCaptcha({}, onToken, { isAlive: () => true })
+        run(turnstile.render.mock.calls[0][1])
+        expect(onToken, name).toHaveBeenCalledWith(name === 'success' ? 'tok-late' : null)
+      }
+    })
+
+    for (const [name, run] of Object.entries(fire)) {
+      it(`${name} after unmount (alive=false, then disposed) is dropped`, async () => {
+        fresh()
+        const onToken = vi.fn()
+        let alive = true
+        const dispose = await renderCaptcha({}, onToken, { isAlive: () => alive })
+        alive = false
+        dispose()
+        run(turnstile.render.mock.calls[0][1])
+        expect(onToken).not.toHaveBeenCalled()
+      })
+
+      it(`${name} after unmount but before the disposer ran is dropped`, async () => {
+        fresh()
+        const onToken = vi.fn()
+        let alive = true
+        await renderCaptcha({}, onToken, { isAlive: () => alive })
+        alive = false
+        run(turnstile.render.mock.calls[0][1])
+        expect(onToken).not.toHaveBeenCalled()
+      })
+
+      it(`${name} after the disposer ran is dropped even if the caller kept no alive flag`, async () => {
+        fresh()
+        const onToken = vi.fn()
+        const dispose = await renderCaptcha({}, onToken)
+        dispose()
+        run(turnstile.render.mock.calls[0][1])
+        expect(onToken).not.toHaveBeenCalled()
+      })
+    }
   })
 
   it('a render Turnstile rejects is reported as unavailable, not as a widget', async () => {
