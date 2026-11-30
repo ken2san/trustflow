@@ -64,12 +64,12 @@ import { logEvent, EVENT_TYPES, fetchContractEvents } from './lib/eventLog.js';
 import { downloadAuditTrail } from './lib/auditExport.js';
 import { downloadGuestRecord } from './lib/guestRecordExport.js';
 import { loadRuntimeSnapshot, restorableView, saveRuntimeSnapshot } from './lib/runtimeState.js';
-import { currentActorIdentity, ensureActorIdentity } from './lib/identity.js';
+import { currentActorIdentity } from './lib/identity.js';
 import { createContract, listContracts, inviteUrlFor, fetchInvite, acceptInvite, fetchGuestEvidence, deleteDraftContract, reissueGuestAccess, guestAccessUrlFor, shownTermsDigest } from './lib/contracts.js';
 import { canShowOwnerCredentials, subscribeAppAuthBoundary } from './lib/entryCredentials.js';
 import {
   canShowCounterpartEntry, counterpartAccountFromUser, createCounterpartSession,
-  createIdentityEpochTracker, commitGuardedSession,
+  createIdentityEpochTracker, commitGuardedSession, gateAppAuthPublish,
 } from './lib/counterpartEntry.js';
 import { supabase } from './lib/supabase.js';
 import { storeGuestAccessToken, listGuestAgreementIds, getGuestAgreementLabel } from './lib/guestSession.js';
@@ -81,7 +81,7 @@ import {
   requestEarnerVerification, verifyEarnerOtp, isEarnerVerified,
   requestSignInCode, verifySignInCode, getAuthState, signOutEarner,
   recallEarnerEmail, describeAuthError, requestCounterpartCode, readLiveUser,
-  isAuthOperationPending, subscribeAuthOperations,
+  isAuthOperationPending, subscribeAuthOperations, whenAuthSettled, ensureClaimSession,
 } from './lib/earnerAuth.js';
 
 
@@ -266,19 +266,6 @@ const App = () => {
 
   useEffect(() => { const handleKeyDown = (e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'k') { e.preventDefault(); setIsCommandOpen(prev => !prev); } }; window.addEventListener('keydown', handleKeyDown); return () => window.removeEventListener('keydown', handleKeyDown); }, []);
 
-  // Load the invite from the contract row. Read-only: this does not consume
-  // the one-time token — that happens when the Hirer actually accepts.
-  // Load the signed-in user's contracts. RLS decides which rows come back, so
-  // an anonymous or signed-out session simply sees none — which is the correct
-  // empty state, not an error.
-  const refreshContracts = useCallback(async () => {
-    setContractsLoading(true);
-    const { contracts, error } = await listContracts();
-    setMyContracts(contracts);
-    setContractsError(error ? (error.message ?? String(error)) : null);
-    setContractsLoading(false);
-  }, []);
-
   // Session restoration. supabase-js reads the stored session and refreshes it
   // before this resolves, so by the time getAuthState answers, an expired
   // refresh token has already failed and reports as 'expired' rather than
@@ -289,16 +276,19 @@ const App = () => {
   // epoch records sign-ins as well as clears — a signed-in state matches the
   // live user, and every row belongs to that user (loadSessionSnapshot). The
   // epoch is checked again at the write. Otherwise it reads again; after three
-  // tries it fails closed with no rows. Home's Retry uses the same commit.
+  // tries it fails closed with no rows. Every other writer of the Home rows
+  // (Retry, refresh after sign-in or delete, the agreement follow-up) uses the
+  // same commit, which also waits for any pending session write to be decided.
   useEffect(() => {
     const tracker = createIdentityEpochTracker(() => { ownerEpochRef.current += 1; });
     const { data } = supabase?.auth?.onAuthStateChange?.((event, session) => tracker.observe(event, session)) ?? {};
     return () => data?.subscription?.unsubscribe?.();
   }, []);
 
-  const commitGuarded = useCallback((isAlive) => commitGuardedSession({
+  const commitGuarded = useCallback((isAlive, onPublished) => commitGuardedSession({
     getEpoch: () => ownerEpochRef.current,
     isAlive,
+    waitSettled: whenAuthSettled,
     getAuthState,
     listContracts,
     readLiveUser,
@@ -307,6 +297,7 @@ const App = () => {
       setMyContracts(snap.contracts);
       setContractsError(snap.error ? (snap.error.message ?? String(snap.error)) : null);
       setContractsLoading(false);
+      onPublished?.(snap);
     },
     failClosed: () => {
       setMyContracts([]);
@@ -321,8 +312,10 @@ const App = () => {
     return () => { alive = false; };
   }, [commitGuarded]);
 
-  // Home's Retry: the same guarded commit, never an unguarded list read.
-  const retryHomeContracts = useCallback(() => {
+  // The signed-in user's contracts, for Home's Retry and every refresh: the
+  // same guarded commit, never an unguarded list read. RLS decides which rows
+  // come back, so an anonymous session simply sees none.
+  const refreshContracts = useCallback(() => {
     setContractsLoading(true);
     return commitGuarded(() => true);
   }, [commitGuarded]);
@@ -485,9 +478,8 @@ const App = () => {
   }, []);
 
   // Signing in or out swaps which rows RLS will return, so both re-read.
+  // The account is published by the guarded commit, once its session is decided.
   const handleSignedIn = useCallback(async () => {
-    const state = await getAuthState();
-    setAuth(state);
     setView('home');
     await refreshContracts();
     addToast('Signed in', 'Your contracts are back.', 'success');
@@ -576,7 +568,13 @@ const App = () => {
     authClient: supabase?.auth,
     getAuth: () => authRef.current,
     getRememberedEmail: recallEarnerEmail,
-    setAuth,
+    // A new signed-in identity is never published straight from the event:
+    // it may be a tentative session. Show no account and re-read (guarded).
+    setAuth: (next) => {
+      const { auth: shown, recommit } = gateAppAuthPublish(next);
+      setAuth(shown);
+      if (recommit) Promise.resolve().then(refreshContracts);
+    },
     clearOwnerState: () => {
       ownerEpochRef.current += 1;
       setMyContracts([]);
@@ -585,7 +583,7 @@ const App = () => {
         setView(v => (v === 'agreement' ? 'home' : v));
       }
     },
-  }), []);
+  }), [refreshContracts]);
 
   const handleBYOCStart = useCallback(() => {
     // It used to reserve a client-side UUID here. Nothing reads it: the
@@ -813,11 +811,12 @@ const App = () => {
     }
 
     // State is projected from the log, so re-read rather than guessing at it.
-    if (agreement.role === 'receiver' && contract.viewer_role === undefined) {
-      await refreshContracts();
-    }
-    const { contracts } = await listContracts();
-    const fresh = contracts.find(c => c.id === contract.id);
+    // The rows come from the same guarded commit as every other Home writer,
+    // and the fresh row is read from the snapshot that commit published.
+    let snap = null;
+    await commitGuarded(() => true, (published) => { snap = published; });
+    const epoch = ownerEpochRef.current;
+    const fresh = snap?.contracts.find(c => c.id === contract.id);
     if (fresh) {
       // The event is already written at this point, so a failed re-read is a
       // stale screen, not a failed action — and saying nothing would be the
@@ -831,6 +830,9 @@ const App = () => {
         setAgreementError('Your action was recorded, but this screen could not be refreshed. Reopen the agreement to see it.');
         return;
       }
+      // The account changed while the events were read: the owner's screen
+      // was cleared, and nothing of it may come back.
+      if (ownerEpochRef.current !== epoch) return;
       // Merged into what is already open, not rebuilt from the parts this
       // function happens to know about. Rebuilding dropped `source`, and the
       // screen decides from that alone whether to offer the export, the
@@ -838,17 +840,19 @@ const App = () => {
       // three vanish from the owner's own agreement until it was reopened.
       // Found in QA 2026-10-11, after Mark as delivered.
       //
-      // The id guard is the other half: there are two awaits above this, and
+      // The id guard is the other half: there are awaits above this, and
       // whoever was on screen when it started may not be on screen now.
       setAgreement(prev => (prev?.contract?.id === contract.id
         ? { ...prev, contract: fresh, events: shapeOwnerEvents(rows, fresh, actorId) }
         : prev));
-      setMyContracts(contracts);
-    } else {
+    } else if (snap || agreement.source !== 'owner') {
       // Guest path: no PostgREST access, so re-read the shaped response.
       await openAgreementAsGuest(contract.id);
+    } else {
+      // The owner's account could not be confirmed, so nothing is re-read.
+      setAgreementError('Your action was recorded, but this screen could not be refreshed. Reopen the agreement to see it.');
     }
-  }, [agreement, actorId, refreshContracts, openAgreementAsGuest]);
+  }, [agreement, actorId, commitGuarded, openAgreementAsGuest]);
 
   const copyInviteLink = useCallback(async (contract) => {
     if (!contract?.invite_token) return;
@@ -942,7 +946,12 @@ const App = () => {
       // account, so there has to be one. It is created here rather than on
       // load, which is the only place a captcha challenge can honestly appear:
       // the person is in front of a form they chose to fill in.
-      const identity = await ensureActorIdentity(captchaToken);
+      const identity = await ensureClaimSession(captchaToken);
+      if (identity.source === 'busy') {
+        setOtpError('Another sign-in step is running in this browser. Try again in a moment.');
+        setOtpStage('idle');
+        return;
+      }
       if (identity.source !== 'supabase-auth') {
         // Three different causes, and they must not share a sentence: no
         // challenge was shown because this build has none, a challenge was
@@ -1444,7 +1453,7 @@ const App = () => {
             contracts={myContracts}
             loading={contractsLoading}
             error={contractsError}
-            onRetry={retryHomeContracts}
+            onRetry={refreshContracts}
             onNewContract={handleBYOCStart}
             onOpenContract={openContractFromHome}
             onCopyInvite={copyInviteLink}

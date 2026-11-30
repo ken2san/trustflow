@@ -23,9 +23,14 @@ const {
   rememberEarnerEmail, recallEarnerEmail, isEarnerVerified,
 } = await import('../../src/lib/earnerAuth.js')
 
+// A sign-in runs only under the browser-wide Web Lock (earnerAuth's session
+// write boundary), so the tests provide one that is always granted.
+const grantedLocks = { request: (_name, _opts, cb) => Promise.resolve().then(cb) }
+
 beforeEach(() => {
   store.clear()
   for (const fn of Object.values(auth)) fn.mockReset()
+  vi.stubGlobal('navigator', { locks: grantedLocks })
 })
 
 // ── Requesting a code ───────────────────────────────────────────────────────
@@ -127,6 +132,12 @@ describe('verifySignInCode', () => {
 
     auth.verifyOtp.mockResolvedValue({ data: null, error: { status: 403, message: 'Invalid token' } })
     expect((await verifySignInCode('me@example.com', '000000')).reason).toBe('invalid_code')
+  })
+
+  it('is refused, and sends nothing, when this browser cannot take the session-write lock', async () => {
+    vi.stubGlobal('navigator', {})
+    expect(await verifySignInCode('me@example.com', '123456')).toEqual({ user: null, reason: 'busy' })
+    expect(auth.verifyOtp).not.toHaveBeenCalled()
   })
 
   it('does not remember an address that failed to sign in', async () => {

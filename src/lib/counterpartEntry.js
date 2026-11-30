@@ -90,18 +90,24 @@ export async function loadSessionSnapshot({ getAuthState, listContracts, readLiv
 }
 
 /**
- * App's guarded commit of session state into shared Home state, used by the
- * initial load and by Home's Retry. A snapshot is published only if the
- * identity epoch (`getEpoch`, advanced on every sign-in, sign-out and owner
- * clear) did not move from before its first await to the write itself.
- * After `attempts` stale or unconfirmable snapshots it fails closed.
+ * App's guarded commit of session state into shared Home state. Every writer
+ * of the Home rows uses it: the initial load, Retry, the refresh after sign-in
+ * or a draft delete, and the agreement follow-up. A snapshot is published only
+ * if the identity epoch (`getEpoch`, advanced on every sign-in, sign-out and
+ * owner clear) did not move from before its first await to the write itself.
+ * Each attempt first waits for any pending session write to be decided
+ * (`waitSettled`), so it never reads a tentative session; readLiveUser refuses
+ * one anyway. After `attempts` stale or unconfirmable snapshots it fails closed.
  *
  * @returns {Promise<'published'|'failed'|'abandoned'>}
  */
 export async function commitGuardedSession({
-  getEpoch, isAlive = () => true, getAuthState, listContracts, readLiveUser, publish, failClosed, attempts = 3,
+  getEpoch, isAlive = () => true, waitSettled = async () => true,
+  getAuthState, listContracts, readLiveUser, publish, failClosed, attempts = 3,
 }) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
+    await waitSettled()
+    if (!isAlive()) return 'abandoned'
     const epoch = getEpoch()
     const isCurrent = () => isAlive() && epoch === getEpoch()
     const snap = await loadSessionSnapshot({ getAuthState, listContracts, readLiveUser, isCurrent })
@@ -113,6 +119,21 @@ export async function commitGuardedSession({
   if (!isAlive()) return 'abandoned'
   failClosed()
   return 'failed'
+}
+
+/**
+ * What App's auth subscriber may publish for an auth event. Clearing (a
+ * sign-out, or a change away from the shown owner) is always published at
+ * once. A new signed-in identity is not: its session may be one a pending
+ * write has not decided yet (supabase-js emits SIGNED_IN before the write can
+ * classify it). App shows no account and re-reads through the guarded commit
+ * instead, which waits for the decision.
+ *
+ * @returns {{ auth: object, recommit: boolean }}
+ */
+export function gateAppAuthPublish(nextAuth) {
+  if (nextAuth?.status !== 'signed_in') return { auth: nextAuth, recommit: false }
+  return { auth: { status: 'anonymous', email: null, userId: null }, recommit: true }
 }
 
 /**
@@ -144,12 +165,13 @@ export function createIdentityEpochTracker(bump) {
  *   and the owner's rows at once (onAccount none, onOwnerCleared).
  * - Session writes (verify, sign-out) go through earnerAuth's browser-wide
  *   boundary (`authOps`), which serializes them with the owner's sign-in and
- *   sign-out and across tabs, and removes or quarantines a session that an
- *   overtaken verify installed. That boundary is module state, so nothing
- *   depends on this session outliving its form or invite.
+ *   sign-out, the email claim and other tabs, and blocks (and removes, if
+ *   still current) a session that an overtaken write installed. That boundary
+ *   is module state plus localStorage, so nothing depends on this session
+ *   outliving its form or invite.
  * - Reads: a plain account read publishes only if no identity change happened
- *   since it began, it is the latest read, and no session write is pending.
- *   When the last pending write finishes, the account is read again.
+ *   since it began, it is the latest read, and no session write is pending in
+ *   any tab. When the last pending write finishes, the account is read again.
  * - Verify and switch end with `reconcile`, the only path that publishes auth
  *   and rows: a snapshot whose auth, rows and live user agree, published only
  *   if no identity change overtook it, checked again at the write.

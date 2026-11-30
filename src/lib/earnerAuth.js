@@ -23,48 +23,232 @@
 
 import { supabase } from './supabase.js'
 import { captchaOptions } from './captcha.js'
+import { ensureActorIdentity } from './identity.js'
 
 const NOT_CONFIGURED = new Error('Supabase is not configured')
 
 // ── One boundary for every session write in this browser ────────────────────
 //
-// Verifying a code and signing out both replace the session that every tab of
-// this origin shares. They run one at a time: queued within this tab, and,
-// where the browser has the Web Locks API, under one lock across tabs, so a
-// sign-in in another tab of this app waits instead of racing. The boundary is
-// module state, so it survives view changes and App remounts.
+// Verifying a code, an anonymous sign-in, claiming an email and signing out
+// all replace or rewrite the session every tab of this origin shares. They run
+// one at a time: queued within this tab, and under one Web Lock across tabs.
+// A write that changes who is signed in is refused (reason 'busy') when that
+// lock cannot be granted (no Web Locks, or another tab held it too long): it
+// never runs uncoordinated. Signing out may run without the lock, because it
+// only removes a session, and a write it overlaps sees it (see runSessionWrite).
 //
-// The lock is best effort: a tab that waits too long runs anyway, a browser
-// without Web Locks has none, and a session can still change underneath (an
-// expiry, another app on the origin). So a verify also watches the session
-// while it runs; see verifySignInCode.
+// A session the SDK saves during a write is tentative: supabase-js saves it
+// and emits SIGNED_IN before the write can classify it. So every write leaves
+// a marker in localStorage for its whole duration, including any cleanup, and
+// a session it has to reject is blocked by its exact session key, also in
+// localStorage. readLiveUser refuses while any tab's write is pending and for
+// a blocked session, so nothing protected runs on a tentative or rejected
+// session in this tab, another tab, or after a reload. A marker whose writer
+// is gone (a reload or crash mid-write) is resolved fail-closed: a session
+// other than the one the write started from is blocked.
 
 const AUTH_LOCK_NAME = 'trustflow-auth-session-write'
 const AUTH_LOCK_WAIT_MS = 30_000
+const WRITE_MARKER_KEY = 'tf_auth_write_pending'
+const BLOCKED_SESSIONS_KEY = 'tf_auth_blocked_sessions'
+const WRITE_MARKER_TTL_MS = 60_000
+const BLOCKED_SESSIONS_MAX = 20
+const TAB_ID = globalThis.crypto?.randomUUID?.() ?? `tab-${Math.random().toString(36).slice(2)}`
+
 let authTail = Promise.resolve()
 let authPending = 0
 const authBusyListeners = new Set()
+// Kept in memory too, for a browser whose storage refuses writes.
+const blockedInMemory = new Set()
+
+function notifyAuthBusy() {
+  const busy = isAuthOperationPending()
+  for (const fn of [...authBusyListeners]) fn(busy)
+}
 
 function setAuthPending(delta) {
   authPending += delta
-  for (const fn of [...authBusyListeners]) fn(authPending > 0)
+  notifyAuthBusy()
 }
 
-/** True while any session write is queued or running in this tab. */
+function readStored(key) {
+  try { return JSON.parse(localStorage.getItem(key) ?? 'null') } catch { return null }
+}
+
+function writeStored(key, value) {
+  try {
+    if (value === null) localStorage.removeItem(key)
+    else localStorage.setItem(key, JSON.stringify(value))
+  } catch { /* storage unavailable: the in-memory state still applies here */ }
+}
+
+// Another tab's marker, or this tab's from before a reload.
+function foreignMarker() {
+  const marker = readStored(WRITE_MARKER_KEY)
+  return marker && typeof marker === 'object' && marker.tab !== TAB_ID ? marker : null
+}
+
+// Pending until its writer clears it or settleAbandonedWrite resolves it.
+function foreignWritePending() {
+  return !!foreignMarker()
+}
+
+/**
+ * A key for one sign-in session: the access token's `session_id` claim, which
+ * survives token refreshes and changes on every new sign-in. A replayed event
+ * for the same session has the same key; a new session never does.
+ * null = no session.
+ */
+export function sessionKeyOf(session) {
+  if (!session) return null
+  const token = session.access_token
+  if (typeof token === 'string' && token) {
+    try {
+      const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+      const claims = JSON.parse(atob(part))
+      if (typeof claims?.session_id === 'string' && claims.session_id) return `sid:${claims.session_id}`
+    } catch { /* not a JWT: fall back to the token itself */ }
+    return `tok:${token}`
+  }
+  return session.user?.id ? `user:${session.user.id}` : 'unknown'
+}
+
+/** The current session's key and user id; key undefined if it cannot be read. */
+async function currentSession() {
+  if (!supabase?.auth?.getSession) return { key: undefined, userId: undefined }
+  try {
+    const { data, error } = (await supabase.auth.getSession()) ?? {}
+    if (error) return { key: undefined, userId: undefined }
+    const session = data?.session ?? null
+    return { key: sessionKeyOf(session), userId: session?.user?.id ?? null }
+  } catch {
+    return { key: undefined, userId: undefined }
+  }
+}
+
+function blockedKeys() {
+  const stored = readStored(BLOCKED_SESSIONS_KEY)
+  return new Set([...blockedInMemory, ...(Array.isArray(stored) ? stored : [])])
+}
+
+/** Whether this session key was rejected by a write (in any tab, persisted). */
+export function isBlockedSession(key) {
+  return typeof key === 'string' && blockedKeys().has(key)
+}
+
+function blockSession(key) {
+  if (typeof key !== 'string') return
+  blockedInMemory.add(key)
+  const stored = readStored(BLOCKED_SESSIONS_KEY)
+  const list = (Array.isArray(stored) ? stored : []).filter(k => k !== key)
+  writeStored(BLOCKED_SESSIONS_KEY, [...list, key].slice(-BLOCKED_SESSIONS_MAX))
+}
+
+function clearBlockedSessions() {
+  blockedInMemory.clear()
+  writeStored(BLOCKED_SESSIONS_KEY, null)
+}
+
+/**
+ * True while any session write is queued or running in this tab, or another
+ * tab's write is in progress. While true the session is tentative.
+ */
 export function isAuthOperationPending() {
-  return authPending > 0
+  return authPending > 0 || foreignWritePending()
 }
 
 /** Calls fn(busy) now and on every change. Returns an unsubscribe. */
 export function subscribeAuthOperations(fn) {
   authBusyListeners.add(fn)
-  fn(authPending > 0)
+  fn(isAuthOperationPending())
   return () => { authBusyListeners.delete(fn) }
 }
 
-async function underBrowserLock(fn) {
+// Another tab starting or finishing a write, or blocking a session.
+globalThis.window?.addEventListener?.('storage', (event) => {
+  if (event.key === null || event.key === WRITE_MARKER_KEY || event.key === BLOCKED_SESSIONS_KEY) notifyAuthBusy()
+})
+
+/**
+ * Resolve a marker whose writer is gone: nobody holds the write lock (where
+ * the browser can say), or else it is older than the TTL. The writer never
+ * classified the session it may have saved, so any session other than the
+ * one it started from is blocked.
+ */
+export async function settleAbandonedWrite() {
+  const marker = foreignMarker()
+  if (!marker) return
+  let abandoned
   const locks = globalThis.navigator?.locks
-  if (!locks?.request) return fn()
+  if (locks?.query) {
+    try {
+      const { held = [] } = (await locks.query()) ?? {}
+      abandoned = !held.some(lock => lock?.name === AUTH_LOCK_NAME)
+    } catch {
+      return
+    }
+  } else {
+    abandoned = Date.now() - Number(marker.at) >= WRITE_MARKER_TTL_MS
+  }
+  // Re-read: a live writer clears its marker before it releases the lock.
+  if (!abandoned || readStored(WRITE_MARKER_KEY)?.nonce !== marker.nonce) return
+  const { key } = await currentSession()
+  if (key !== null && (key === undefined || key !== marker.start)) blockSession(key ?? 'unknown')
+  if (readStored(WRITE_MARKER_KEY)?.nonce === marker.nonce) writeStored(WRITE_MARKER_KEY, null)
+  notifyAuthBusy()
+}
+
+/**
+ * Resolves once no session write is pending (true), or false after
+ * `timeoutMs`. Guarded commits wait on this before reading, so they read a
+ * decided session rather than failing closed on a tentative one.
+ */
+export async function whenAuthSettled({ timeoutMs = AUTH_LOCK_WAIT_MS + 5_000 } = {}) {
+  await settleAbandonedWrite()
+  if (!isAuthOperationPending()) return true
+  return new Promise((resolve) => {
+    let done = false
+    let off = null
+    const finish = (value) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      off?.()
+      resolve(value)
+    }
+    const timer = setTimeout(() => finish(false), timeoutMs)
+    off = subscribeAuthOperations((busy) => { if (!busy) queueMicrotask(() => finish(true)) })
+    if (done) off()
+  })
+}
+
+class AuthLockUnavailable extends Error {
+  constructor() {
+    super('Another sign-in step is running in this browser.')
+    this.name = 'AuthLockUnavailable'
+  }
+}
+
+// The marker spans the whole write, cleanup included, so other tabs and a
+// reload treat the session as tentative until this write has decided it.
+async function withWriteMarker(fn) {
+  const nonce = globalThis.crypto?.randomUUID?.() ?? String(Math.random())
+  writeStored(WRITE_MARKER_KEY, { tab: TAB_ID, nonce, at: Date.now(), start: '?' })
+  try {
+    const { key: startKey } = await currentSession()
+    writeStored(WRITE_MARKER_KEY, { tab: TAB_ID, nonce, at: Date.now(), start: startKey ?? '?' })
+    return await fn({ startKey })
+  } finally {
+    if (readStored(WRITE_MARKER_KEY)?.nonce === nonce) writeStored(WRITE_MARKER_KEY, null)
+  }
+}
+
+async function underBrowserLock(fn, requireLock) {
+  const locks = globalThis.navigator?.locks
+  if (!locks?.request) {
+    if (requireLock) throw new AuthLockUnavailable()
+    return withWriteMarker(fn)
+  }
   const abort = new AbortController()
   const timer = setTimeout(() => abort.abort(), AUTH_LOCK_WAIT_MS)
   let started = false
@@ -72,34 +256,95 @@ async function underBrowserLock(fn) {
     return await locks.request(AUTH_LOCK_NAME, { signal: abort.signal }, () => {
       started = true
       clearTimeout(timer)
-      return fn()
+      return withWriteMarker(fn)
     })
   } catch (err) {
-    // Waited too long for another tab: run anyway; the session watch in
-    // verifySignInCode still catches an overlap.
-    if (!started && abort.signal.aborted) return fn()
-    throw err
+    if (started) throw err
+    // The lock was not granted: no coordination, so refuse a sign-in.
+    if (requireLock) throw new AuthLockUnavailable()
+    return withWriteMarker(fn)
   } finally {
     clearTimeout(timer)
   }
 }
 
-/** Run one session write after every earlier one. Rejections propagate. */
-export function runAuthOperation(fn) {
+/**
+ * Run one session write after every earlier one, under the browser-wide lock.
+ * fn receives { startKey }. Rejections propagate; a refused lock rejects with
+ * AuthLockUnavailable unless `requireLock` is false.
+ */
+export function runAuthOperation(fn, { requireLock = true } = {}) {
   setAuthPending(+1)
-  const run = authTail.then(() => underBrowserLock(fn))
+  const run = authTail.then(() => underBrowserLock(fn, requireLock))
   authTail = run.catch(() => {})
   return run.finally(() => setAuthPending(-1))
 }
 
-// Users whose session a superseded verify installed and could not remove.
-// Their live reads are refused (readLiveUser is not ok), so every guarded
-// snapshot fails closed for them until they sign in again or sign out.
-const quarantinedUserIds = new Set()
+/**
+ * A session write that may install a session, with a watch for being
+ * overtaken. `write()` returns { value, session } where `session` is the
+ * session it installed (null if none, undefined if it cannot say).
+ *
+ * The watch records the key of every session the SDK reports while the write
+ * and its cleanup run. Replays of the starting session or of the write's own
+ * session are not changes; any other key (another sign-in, a sign-out, a new
+ * session for the same account) means the write was overtaken. Then the
+ * session it installed is blocked first, and removed only if that exact
+ * session is still the current one.
+ *
+ * @returns {Promise<{ value, overtaken: boolean }>}
+ */
+async function runSessionWrite(write) {
+  return runAuthOperation(async ({ startKey }) => {
+    const seen = []
+    const { data: watch } = supabase.auth.onAuthStateChange?.((event, session) => {
+      if (event === 'INITIAL_SESSION') return
+      seen.push(event === 'SIGNED_OUT' ? null : sessionKeyOf(session))
+    }) ?? {}
+    try {
+      const { value, session } = await write()
+      if (session === null) return { value, overtaken: false }
+      const fresh = [...new Set(seen.filter(k => startKey === undefined || k !== startKey))]
+      const ownKey = session !== undefined ? sessionKeyOf(session) : (fresh.length === 1 ? fresh[0] : undefined)
+      const overtaken = fresh.some(k => k !== ownKey)
+      if (!overtaken) return { value, overtaken: false }
+      // The session this write started from was decided before it began, so
+      // only a session the write itself installed is rejected.
+      const { key: now } = await currentSession()
+      const reject = ownKey ?? now
+      if (reject && reject !== startKey) {
+        blockSession(reject)
+        if (now === reject) {
+          try { await supabase.auth.signOut({ scope: 'local' }) } catch { /* stays blocked */ }
+        }
+      }
+      return { value, overtaken: true }
+    } finally {
+      watch?.subscription?.unsubscribe?.()
+    }
+  })
+}
 
-/** Whether this user's session came from a superseded verify. */
-export function isQuarantinedUser(userId) {
-  return typeof userId === 'string' && quarantinedUserIds.has(userId)
+const BUSY_ERROR = Object.freeze({ code: 'auth_busy', message: 'Another sign-in step is running in this browser. Try again in a moment.' })
+const SUPERSEDED_ERROR = Object.freeze({ code: 'auth_superseded', message: "This browser's account changed while that was running. Start again." })
+
+/**
+ * The session a first-time email claim needs (ensureActorIdentity's
+ * anonymous sign-in), created inside the session-write boundary.
+ * source is 'busy' when the lock was refused or the sign-in was overtaken.
+ */
+export async function ensureClaimSession(captchaToken = null) {
+  if (!supabase) return ensureActorIdentity(captchaToken)
+  try {
+    const { value, overtaken } = await runSessionWrite(async () => ({
+      value: await ensureActorIdentity(captchaToken),
+      session: undefined,
+    }))
+    return overtaken ? { actorId: null, source: 'busy' } : value
+  } catch (err) {
+    if (err instanceof AuthLockUnavailable) return { actorId: null, source: 'busy' }
+    throw err
+  }
 }
 
 /**
@@ -108,8 +353,19 @@ export function isQuarantinedUser(userId) {
  */
 export async function requestEarnerVerification(email) {
   if (!supabase) return { error: NOT_CONFIGURED }
-  const { error } = await supabase.auth.updateUser({ email })
-  return { error: error ?? null }
+  // updateUser saves the session it holds, so it runs inside the boundary;
+  // the session it installs is the one it started from.
+  try {
+    const { value: error, overtaken } = await runSessionWrite(async () => {
+      const { data: before } = (await supabase.auth.getSession?.()) ?? {}
+      const { error } = await supabase.auth.updateUser({ email })
+      return { value: error ?? null, session: error ? null : (before?.session ?? undefined) }
+    })
+    return { error: overtaken ? SUPERSEDED_ERROR : error }
+  } catch (err) {
+    if (err instanceof AuthLockUnavailable) return { error: BUSY_ERROR }
+    throw err
+  }
 }
 
 /**
@@ -119,12 +375,21 @@ export async function requestEarnerVerification(email) {
  */
 export async function verifyEarnerOtp(email, token) {
   if (!supabase) return { user: null, error: NOT_CONFIGURED }
-  const { data, error } = await supabase.auth.verifyOtp({
-    email,
-    token: String(token).trim(),
-    type: 'email_change',
-  })
-  return { user: data?.user ?? null, error: error ?? null }
+  try {
+    const { value, overtaken } = await runSessionWrite(async () => {
+      const { data, error } = await supabase.auth.verifyOtp({
+        email,
+        token: String(token).trim(),
+        type: 'email_change',
+      })
+      const result = { user: data?.user ?? null, error: error ?? null }
+      return { value: result, session: result.user ? (data?.session ?? undefined) : null }
+    })
+    return overtaken ? { user: null, error: SUPERSEDED_ERROR } : value
+  } catch (err) {
+    if (err instanceof AuthLockUnavailable) return { user: null, error: BUSY_ERROR }
+    throw err
+  }
 }
 
 /**
@@ -299,18 +564,25 @@ export async function requestCounterpartCode(email, captchaToken = null) {
  */
 export async function readLiveUser() {
   if (!supabase) return { ok: true, user: null }
+  const NOT_OK = { ok: false, user: null }
+  // A session is only confirmed once no write is deciding it.
+  await settleAbandonedWrite()
+  if (isAuthOperationPending()) return NOT_OK
+  const { key, userId } = await currentSession()
+  if (isBlockedSession(key)) return NOT_OK
   try {
     const { data, error } = await supabase.auth.getUser()
+    if (isAuthOperationPending()) return NOT_OK
     if (!error) {
       const user = data?.user ?? null
-      // A session a superseded verify left behind is never confirmed.
-      if (isQuarantinedUser(user?.id)) return { ok: false, user: null }
+      // The session read and the user read must describe the same account.
+      if (userId !== undefined && (user?.id ?? null) !== userId) return NOT_OK
       return { ok: true, user }
     }
     if (error.name === 'AuthSessionMissingError') return { ok: true, user: null }
-    return { ok: false, user: null }
+    return NOT_OK
   } catch {
-    return { ok: false, user: null }
+    return NOT_OK
   }
 }
 
@@ -321,83 +593,44 @@ export async function readLiveUser() {
  * when an anonymous user first claims an address — same six digits, different
  * verification path, and using the wrong one fails with a confusing error.
  *
- * It runs through the session-write boundary. If another sign-in or sign-out
- * reached this browser's session while the code was being checked, the
- * session this older request installed is removed (or quarantined) and the
- * result is 'superseded' — it never stands in for the newer one.
+ * It runs through the session-write boundary (runSessionWrite). If another
+ * sign-in or sign-out reached this browser's session while the code was being
+ * checked, the session this older request installed is blocked, removed if it
+ * is still current, and the result is 'superseded'. 'busy' means the
+ * browser-wide lock was not granted, so nothing was sent.
  *
  * @returns {Promise<{ user: object|null, reason: string|null }>}
  *          reason is 'not_configured' | 'invalid_code' | 'expired_code' |
- *          'superseded' | 'error'
+ *          'superseded' | 'busy' | 'error'
  */
 export async function verifySignInCode(email, token) {
   if (!supabase) return { user: null, reason: 'not_configured' }
-  return runAuthOperation(() => verifyUnderBoundary(email, token))
-}
-
-async function verifyUnderBoundary(email, token) {
-  // Who held the session when this operation began, and every identity the
-  // SDK reported while it ran. verifyOtp saves its session and emits
-  // SIGNED_IN before it returns, so its own user shows up here; anyone else
-  // (another tab's sign-in or sign-out) means this operation was overtaken.
-  let startUserId
+  let outcome
   try {
-    const { data } = (await supabase.auth.getSession?.()) ?? {}
-    startUserId = data?.session?.user?.id ?? null
-  } catch {
-    startUserId = undefined
-  }
-  const seen = []
-  const { data: watch } = supabase.auth.onAuthStateChange?.((event, session) => {
-    if (event === 'INITIAL_SESSION') return
-    seen.push(event === 'SIGNED_OUT' ? null : (session?.user?.id ?? null))
-  }) ?? {}
-
-  let data
-  let error
-  try {
-    ;({ data, error } = await supabase.auth.verifyOtp({
-      email: String(email ?? '').trim(),
-      token: String(token ?? '').trim(),
-      type: 'email',
-    }))
-  } finally {
-    watch?.subscription?.unsubscribe?.()
-  }
-
-  if (error) {
-    const message = (error.message ?? '').toLowerCase()
-    if (message.includes('expired')) return { user: null, reason: 'expired_code' }
-    if (error.status === 403 || message.includes('invalid')) return { user: null, reason: 'invalid_code' }
-    return { user: null, reason: 'error' }
-  }
-
-  const user = data?.user ?? null
-  if (!user) return { user: null, reason: 'error' }
-
-  const overtaken = seen.some(id => id !== user.id && id !== startUserId)
-  if (overtaken) {
-    // The SDK may already have saved this older operation's session over the
-    // newer one. Remove it rather than let it drive anything; if that fails,
-    // quarantine it so guarded reads refuse it.
-    let removed
-    try {
-      const { data: now } = (await supabase.auth.getSession?.()) ?? {}
-      if (now?.session?.user?.id !== user.id) removed = true
-      else {
-        const { error: outError } = (await supabase.auth.signOut({ scope: 'local' })) ?? {}
-        removed = !outError
+    outcome = await runSessionWrite(async () => {
+      const { data, error } = await supabase.auth.verifyOtp({
+        email: String(email ?? '').trim(),
+        token: String(token ?? '').trim(),
+        type: 'email',
+      })
+      if (error) {
+        const message = (error.message ?? '').toLowerCase()
+        if (message.includes('expired')) return { value: { user: null, reason: 'expired_code' }, session: null }
+        if (error.status === 403 || message.includes('invalid')) return { value: { user: null, reason: 'invalid_code' }, session: null }
+        return { value: { user: null, reason: 'error' }, session: null }
       }
-    } catch {
-      removed = false
-    }
-    if (!removed) quarantinedUserIds.add(user.id)
-    return { user: null, reason: 'superseded' }
+      const user = data?.user ?? null
+      if (!user) return { value: { user: null, reason: 'error' }, session: null }
+      return { value: { user, reason: null }, session: data?.session ?? undefined }
+    })
+  } catch (err) {
+    if (err instanceof AuthLockUnavailable) return { user: null, reason: 'busy' }
+    throw err
   }
-
-  quarantinedUserIds.delete(user.id)
-  if (user.email) rememberEarnerEmail(user.email)
-  return { user, reason: null }
+  if (outcome.overtaken) return { user: null, reason: 'superseded' }
+  const { user } = outcome.value
+  if (user?.email) rememberEarnerEmail(user.email)
+  return outcome.value
 }
 
 /**
@@ -449,11 +682,13 @@ export async function getAuthState() {
 export async function signOutEarner() {
   forgetEarnerEmail()
   if (!supabase) return { ok: true }
+  // Signing out only removes a session, so it may run without the lock.
   return runAuthOperation(async () => {
     const { error } = (await supabase.auth.signOut({ scope: 'local' })) ?? {}
-    if (!error) quarantinedUserIds.clear()
+    // No session is left in this browser, so no blocked one either.
+    if (!error) clearBlockedSessions()
     return { ok: !error }
-  })
+  }, { requireLock: false })
 }
 
 // ── Turning a raw Auth error into something that says what to do ───────────
