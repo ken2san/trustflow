@@ -212,19 +212,24 @@ export function createCounterpartAuth({
 
       const { data, error } = await call(s, auth => auth.verifyOtp({ email: address, token: code, type: 'email' }))
       if (!isCurrent(s)) return { user: null, reason: 'superseded' }
-      if (error) {
-        const message = String(error.message ?? '').toLowerCase()
-        if (message.includes('expired')) return { user: null, reason: 'expired_code' }
-        if (error.status === 403 || message.includes('invalid')) return { user: null, reason: 'invalid_code' }
-        return { user: null, reason: 'error' }
-      }
-      const otpUser = data?.user ?? null
       // A session may have been saved on this client: anything short of a
       // confirmed account retires the slot, which asks to revoke it.
       const reject = (reason) => {
         if (slot === s) retireCurrent()
         return { user: null, reason }
       }
+      if (error) {
+        // Only the server's own refusal of the code (a 4xx answer) proves no
+        // session was saved. A timeout, a network failure or a throw may come
+        // after the save, so it retires the slot (Codex T226).
+        const status = typeof error.status === 'number' ? error.status : 0
+        if (status < 400 || status >= 500) return reject('error')
+        const message = String(error.message ?? '').toLowerCase()
+        if (message.includes('expired')) return { user: null, reason: 'expired_code' }
+        if (status === 403 || message.includes('invalid')) return { user: null, reason: 'invalid_code' }
+        return { user: null, reason: 'error' }
+      }
+      const otpUser = data?.user ?? null
       if (!otpUser?.id) return reject('error')
 
       const live = await call(s, auth => auth.getUser())

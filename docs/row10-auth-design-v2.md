@@ -93,7 +93,7 @@ T2–T6 exist only because Row 10 made a second, concurrent writer of the shared
 3. the live user has the OTP result's id, is not anonymous, has a confirmed email (`counterpartAccountFromUser` → `verified`), and that email is the address the code was sent to;
 4. the slot is still current.
 
-Otherwise nothing is shown, and a slot whose session may exist (a verify that returned a user) is retired, so its session is asked to be revoked.
+Otherwise nothing is shown, and a slot whose session may exist (a verify that returned a user, or one that failed other than by the server refusing the code: a timeout, a network failure, a 5xx or a throw) is retired, so its session is asked to be revoked.
 
 **No event publishing:** the controller subscribes to no auth events. The account comes only from step 3 above.
 

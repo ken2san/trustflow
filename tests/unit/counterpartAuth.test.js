@@ -293,6 +293,30 @@ describe('createCounterpartAuth', () => {
     expect(await other.dispose()).toEqual({ signOutOk: false })
   })
 
+  it('retires the slot when a verify fails in a way that may follow a save, not on a refused code (Codex T226)', async () => {
+    const quick = () => createCounterpartAuthClient({ url: BASE, anonKey: KEY, timeoutMs: 30 })
+    const made = []
+    const auth = createCounterpartAuth({ makeClient: () => { const c = quick(); made.push(c); return c } })
+    server.override.verify = () => json(403, { error_code: 'otp_expired', msg: 'Token has expired or is invalid' })
+    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'expired_code' })
+    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'expired_code' })
+    expect(made).toHaveLength(1) // a refused code keeps the slot
+    for (const fail of [
+      () => json(500, { msg: 'down' }),
+      () => { throw new TypeError('network down') },
+    ]) {
+      server.override.verify = fail
+      expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'error' })
+    }
+    delete server.override.verify
+    server.park('verify') // times out
+    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'error' })
+    // Each of the three retired its slot, so each next verify made a new
+    // client: the first, two after failures, and one after the timeout.
+    await auth.verify('a@b.c', '1')
+    expect(made).toHaveLength(4)
+  })
+
   it('an SDK call that throws is an error, not a crash', async () => {
     const client = { auth: {
       signInWithOtp: async () => { throw new Error('x') },
