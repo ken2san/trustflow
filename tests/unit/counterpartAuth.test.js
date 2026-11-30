@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 // and logout are observed on the wire, not assumed from source.
 
 import {
-  COUNTERPART_AUTH_OPTIONS, createCounterpartAuthClient, createCounterpartAuth,
+  COUNTERPART_AUTH_OPTIONS, createCounterpartAuthClient, createCounterpartAuth, fetchWithTimeout,
 } from '../../src/lib/counterpartAuth.js'
 
 const BASE = 'https://counterpart.test'
@@ -67,7 +67,16 @@ function fakeGoTrue() {
     }
     calls.push(call)
     const gate = hold[call.path.split('/').pop()]
-    if (gate) { delete hold[call.path.split('/').pop()]; await gate.promise }
+    if (gate) {
+      delete hold[call.path.split('/').pop()]
+      // A parked request honors its abort signal, like a real fetch.
+      await new Promise((resolve, reject) => {
+        gate.promise.then(resolve)
+        const { signal } = init
+        if (signal?.aborted) reject(signal.reason)
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    }
     return handle(call)
   })
 
@@ -211,7 +220,7 @@ describe('createCounterpartAuth', () => {
 
     release()
     expect(await late).toEqual({ user: null, reason: 'superseded' })
-    expect(await switched).toEqual({ revoked: true })
+    expect(await switched).toEqual({ signOutOk: true })
     expect(server.of('/auth/v1/logout').map(c => c.auth)).toEqual(['Bearer at-1'])
     expect(server.sessions.has('at-1')).toBe(false)
     expect(onAccount.mock.calls.some(([a]) => a.status === 'verified')).toBe(false)
@@ -251,7 +260,7 @@ describe('createCounterpartAuth', () => {
     const disposed = auth.dispose()
     release()
     expect(await late).toEqual({ user: null, reason: 'superseded' })
-    expect(await disposed).toEqual({ revoked: true })
+    expect(await disposed).toEqual({ signOutOk: true })
     expect(server.of('/auth/v1/logout').map(c => c.auth)).toEqual(['Bearer at-1'])
     expect(onAccount).not.toHaveBeenCalled()
 
@@ -265,7 +274,7 @@ describe('createCounterpartAuth', () => {
     const auth = createCounterpartAuth({ makeClient })
     await auth.verify('a@b.c', '1')
     server.override.logout = () => json(500, { msg: 'down' })
-    expect(await auth.switchAccount()).toEqual({ revoked: false })
+    expect(await auth.switchAccount()).toEqual({ signOutOk: false })
     expect(auth.account.status).toBe('none')
     // A new client: the old session is not reused.
     await auth.verify('a@b.c', '2')
@@ -281,7 +290,7 @@ describe('createCounterpartAuth', () => {
     }
     const other = createCounterpartAuth({ makeClient: () => throwing })
     expect((await other.verify('t@b.c', '1')).user).toBeTruthy()
-    expect(await other.dispose()).toEqual({ revoked: false })
+    expect(await other.dispose()).toEqual({ signOutOk: false })
   })
 
   it('an SDK call that throws is an error, not a crash', async () => {
@@ -307,6 +316,57 @@ describe('createCounterpartAuth', () => {
     expect(server.sessions.has('at-2')).toBe(true)
     expect(two.account.email).toBe('b@b.c')
     expect(storageWrites).toEqual([])
+  })
+
+  it('a stalled request is aborted, so retirement and its logout always finish (Codex T226)', async () => {
+    const quick = () => createCounterpartAuthClient({ url: BASE, anonKey: KEY, timeoutMs: 30 })
+    const auth = createCounterpartAuth({ makeClient: quick })
+    // A verify that never answers ends as a failed request.
+    server.park('verify')
+    expect(await auth.verify('a@b.c', '1')).toMatchObject({ user: null })
+    // A logout that never answers: the switch still settles, without proof.
+    const other = createCounterpartAuth({ makeClient: quick })
+    await other.verify('b@b.c', '2')
+    server.park('logout')
+    expect(await other.switchAccount()).toEqual({ signOutOk: false })
+    expect(server.sessions.size).toBeGreaterThan(0) // the server never acted
+  })
+
+  it('the timed fetch also follows the caller\'s own abort', async () => {
+    const seen = []
+    const inner = vi.fn((input, init) => new Promise((resolve, reject) => {
+      seen.push(init.signal)
+      init.signal.addEventListener('abort', () => reject(init.signal.reason))
+    }))
+    const outer = new AbortController()
+    const pending = fetchWithTimeout(60_000, inner)('https://x.test', { signal: outer.signal })
+    outer.abort(new Error('caller'))
+    await expect(pending).rejects.toThrow('caller')
+    expect(seen[0].aborted).toBe(true)
+    await expect(fetchWithTimeout(5, inner)('https://x.test')).rejects.toThrow('timed out')
+  })
+
+  it('removes the visibility listener at once, even while a request is stalled (Codex T226)', async () => {
+    const listeners = new Map()
+    vi.stubGlobal('window', {
+      addEventListener: (type, fn) => listeners.set(fn, type),
+      removeEventListener: (type, fn) => listeners.delete(fn),
+      location: { href: 'https://app.test/?token=t' },
+    })
+    vi.stubGlobal('document', { visibilityState: 'visible' })
+    const auth = createCounterpartAuth({ makeClient })
+    await auth.requestCode('a@b.c')
+    expect([...listeners.values()]).toContain('visibilitychange')
+    const release = server.park('verify')
+    const late = auth.verify('a@b.c', '1')
+    await flush()
+    const switched = auth.switchAccount()
+    await flush()
+    // The verify is still in flight; the local cleanup did not wait for it.
+    expect([...listeners.values()]).not.toContain('visibilitychange')
+    release()
+    expect(await late).toEqual({ user: null, reason: 'superseded' })
+    await switched
   })
 
   it('retiring removes the SDK visibility listener it registers in a browser', async () => {

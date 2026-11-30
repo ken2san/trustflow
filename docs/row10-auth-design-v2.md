@@ -97,13 +97,15 @@ Otherwise nothing is shown, and a slot whose session may exist (a verify that re
 
 **No event publishing:** the controller subscribes to no auth events. The account comes only from step 3 above.
 
-**Retirement:**
-- waits for every in-flight operation on that slot to settle (a verify may still save a session there);
-- then calls `signOut({ scope: 'local' })` on that client, treating an error return and a throw alike;
-- then `stopAutoRefresh()`, which removes the SDK's browser `visibilitychange` listener (registered even with `autoRefreshToken: false`);
-- reports `revoked: true|false`, for tests and logs only.
+**Request timeout (Codex T226):** every request on the private client, auth and functions alike, is aborted after `COUNTERPART_REQUEST_TIMEOUT_MS` (20 s). An abort is a failed request; it says nothing about what the server did.
 
-**What logout is and is not:** a local-scope logout is a *request* to revoke that session. A network failure, a closed tab or a reload before it is sent leaves the server session alive until it expires. It is never proof that the server revoked the session, or that an already-dispatched write was undone. Nothing in this browser can use the session afterwards, because the client and its memory storage are dropped.
+**Retirement:**
+- first, without waiting on the network, `stopAutoRefresh()` (after the client's local initialization), which removes the SDK's browser `visibilitychange` listener (registered even with `autoRefreshToken: false`);
+- waits for every in-flight operation on that slot to settle, each bounded by the timeout (a verify may still save a session there);
+- then calls `signOut({ scope: 'local' })` on that client, also bounded, treating an error return and a throw alike, and drops the client;
+- reports `signOutOk: true|false`, for tests and logs only: true means only that the SDK returned no error.
+
+**What logout is and is not:** a local-scope logout is a *request* to revoke that session. A network failure, a timeout, a closed tab or a reload before it is sent leaves the server session usable for as long as the project's session settings allow, which can outlast the issued access token (about 1 h). A verify that timed out may also have created a session this client never received. A logout is never proof that the server revoked the session, or that an already-dispatched write was undone. Nothing in this browser can use the session afterwards, because the client and its memory storage are dropped.
 
 **Same-origin script** can still read the private client while it lives. That is no worse than the shared session, which is in localStorage.
 

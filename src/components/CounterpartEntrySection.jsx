@@ -112,8 +112,8 @@ export function CounterpartEntryForm({
 
   const changeAddress = () => { if (flow.changeAddress()) setCode(''); };
 
-  // Forgets this form's account at once; its session is revoked in the
-  // background on its own client, which nothing else reads.
+  // Forgets this form's account at once; its own client, which nothing else
+  // reads, asks the server to revoke its session in the background.
   const switchAccount = () => {
     flow.reset();
     setCode('');

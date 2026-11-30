@@ -10,6 +10,10 @@
 // bearer. So a counterpart session is never seen by App, another tab, or a
 // reload, and a late verify can only land on its own client.
 //
+// Every request this client makes (auth and functions alike) is aborted after
+// COUNTERPART_REQUEST_TIMEOUT_MS, so a stalled request cannot hold a retired
+// client in memory indefinitely (Codex T226 must-fix 3).
+//
 // Nothing here authorizes anything. The server decides C3, the invite, the
 // distinct owner and a confirmed email.
 
@@ -23,6 +27,30 @@ export const COUNTERPART_AUTH_OPTIONS = Object.freeze({
   detectSessionInUrl: false,
 })
 
+export const COUNTERPART_REQUEST_TIMEOUT_MS = 20_000
+
+/**
+ * A fetch that aborts after `ms`, and also when the caller's own signal does.
+ * The global fetch is read per request, not captured. An abort reaches
+ * supabase-js as a failed request; it says nothing about what the server did.
+ */
+export function fetchWithTimeout(ms, fetchImpl = (...args) => globalThis.fetch(...args)) {
+  return async (input, init = {}) => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(new Error('counterpart request timed out')), ms)
+    const outer = init.signal
+    const follow = () => controller.abort(outer.reason)
+    if (outer?.aborted) follow()
+    else outer?.addEventListener?.('abort', follow, { once: true })
+    try {
+      return await fetchImpl(input, { ...init, signal: controller.signal })
+    } finally {
+      clearTimeout(timer)
+      outer?.removeEventListener?.('abort', follow)
+    }
+  }
+}
+
 function uniqueSuffix() {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
@@ -34,10 +62,12 @@ function uniqueSuffix() {
 export function createCounterpartAuthClient({
   url = import.meta.env.VITE_SUPABASE_URL,
   anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY,
+  timeoutMs = COUNTERPART_REQUEST_TIMEOUT_MS,
 } = {}) {
   if (!url || !anonKey) return null
   return createClient(url, anonKey, {
     auth: { ...COUNTERPART_AUTH_OPTIONS, storageKey: `tf-counterpart-${uniqueSuffix()}` },
+    global: { fetch: fetchWithTimeout(timeoutMs) },
   })
 }
 
@@ -57,10 +87,17 @@ const sameAddress = (a, b) => (
  *   after every await. A result from a slot that was retired or replaced is
  *   discarded ('superseded'), even if the server already acted on it.
  * - `switchAccount` and `dispose` retire the slot synchronously. Retirement
- *   waits for the slot's in-flight operations, then asks the server to revoke
- *   its session (`signOut({ scope: 'local' })` on that client only) and
- *   removes the SDK's visibility listener. A failed or unsent logout leaves
- *   the server session alive until it expires; nothing here can use it again.
+ *   first cleans up locally without waiting on the network: it removes the
+ *   SDK's visibility listener and auto-refresh (`stopAutoRefresh`, after the
+ *   client's own local initialization). Then it waits for the slot's
+ *   in-flight operations, each bounded by the request timeout, asks the
+ *   server to revoke its session (`signOut({ scope: 'local' })` on that client
+ *   only, also bounded) and drops the client.
+ * - A logout is a request, not proof. A failed, timed-out or unsent one leaves
+ *   the server session usable for as long as the project's session settings
+ *   allow, which can outlast the issued access token (about 1 h); and a verify
+ *   that timed out may have created a session this client never received.
+ *   Nothing in this browser can use either again.
  * - A verified account is exposed (`onAccount`) only after a live read on the
  *   same client confirms the OTP's user: same id, not anonymous, email
  *   confirmed, and the address the code was sent to. No auth event is
@@ -99,24 +136,34 @@ export function createCounterpartAuth({
     return op
   }
 
+  // Local only: initialization reads this client's memory storage, so the
+  // listener it registers is removed without any request.
+  const cleanUpLocally = async (client) => {
+    try { await client.auth.initialize?.() } catch { /* still stop below */ }
+    try { await client.auth.stopAutoRefresh?.() } catch { /* listener cleanup only */ }
+  }
+
   const retire = async (s) => {
     s.retired = true
     s.account = NO_ACCOUNT
+    const client = s.client
+    const local = cleanUpLocally(client)
     await Promise.allSettled([...s.ops])
-    let revoked = false
+    let signOutOk = false
     try {
-      const { error } = (await s.client.auth.signOut({ scope: 'local' })) ?? {}
-      revoked = !error
-    } catch { /* not revoked */ }
-    try { await s.client.auth.stopAutoRefresh?.() } catch { /* listener cleanup only */ }
-    return { revoked }
+      const { error } = (await client.auth.signOut({ scope: 'local' })) ?? {}
+      signOutOk = !error
+    } catch { /* not accepted */ }
+    await local
+    s.client = null
+    return { signOutOk }
   }
 
   // Detach the slot before any await, so nothing can start on it again.
   const retireCurrent = () => {
     const s = slot
     slot = null
-    return s ? retire(s) : Promise.resolve({ revoked: true })
+    return s ? retire(s) : Promise.resolve({ signOutOk: true })
   }
 
   return {
@@ -195,10 +242,13 @@ export function createCounterpartAuth({
     /**
      * Forget this form's account: the slot is retired now, and the next send
      * or verify starts a new client.
-     * @returns {Promise<{ revoked: boolean }>} settles after the logout attempt.
+     * @returns {Promise<{ signOutOk: boolean }>} settles after the logout
+     *   attempt. `signOutOk` means only that the SDK returned no error (or
+     *   there was nothing to sign out): never proof the server revoked a
+     *   session. For tests and logs only.
      */
     switchAccount() {
-      if (disposed) return Promise.resolve({ revoked: true })
+      if (disposed) return Promise.resolve({ signOutOk: true })
       const done = retireCurrent()
       onAccount(NO_ACCOUNT)
       return done
