@@ -475,13 +475,26 @@ const App = () => {
   }, []);
 
   // Signing in or out swaps which rows RLS will return, so both re-read.
+  // The account shown and the toast come only from a guarded publish (Codex
+  // T226): nothing from a read the epoch has since outdated, and no success
+  // unless the signed-in rows actually loaded.
   const handleSignedIn = useCallback(async () => {
-    const state = await getAuthState();
-    setAuth(state);
     setView('home');
-    await refreshContracts();
-    addToast('Signed in', 'Your contracts are back.', 'success');
-  }, [refreshContracts, addToast]);
+    setContractsLoading(true);
+    let confirmed = null;
+    await commitGuarded(() => true, (snap) => { confirmed = { snap, epoch: ownerEpochRef.current }; });
+    if (!confirmed || confirmed.epoch !== ownerEpochRef.current) {
+      if (!confirmed) addToast('Could not confirm your sign-in', 'Retry from Home in a moment.', 'error');
+      return;
+    }
+    if (confirmed.snap.state?.status !== 'signed_in') {
+      addToast('Could not confirm your sign-in', 'This browser does not hold that account. Try signing in again.', 'error');
+    } else if (confirmed.snap.error) {
+      addToast('Signed in', 'Your contracts could not be loaded. Retry from Home.', 'error');
+    } else {
+      addToast('Signed in', 'Your contracts are back.', 'success');
+    }
+  }, [commitGuarded, addToast]);
 
   // A resolved SDK error means the session is still held: say so, and clear
   // nothing. On success the epoch advances here too, so a Retry or refresh

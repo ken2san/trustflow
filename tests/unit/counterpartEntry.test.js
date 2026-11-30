@@ -251,9 +251,13 @@ describe('App wiring (source checks)', () => {
     expect(follow).toMatch(/await commitGuarded\(\(\) => true, \(published\) => \{ snap = published; \}\);/)
     expect(follow).toMatch(/const fresh = snap\?\.contracts\.find/)
     expect(follow).toMatch(/if \(ownerEpochRef\.current !== epoch\) return;[\s\S]*setAgreement\(prev =>/)
-    // Sign-in sets the account as before Row 10; its rows come from the commit.
-    const signedIn = block('const handleSignedIn = useCallback', '}, [refreshContracts, addToast]);')
-    expect(signedIn).toMatch(/const state = await getAuthState\(\);\s+setAuth\(state\);\s+setView\('home'\);\s+await refreshContracts\(\);/)
+    // Sign-in shows the account and its toast only from a guarded publish
+    // still current at the toast (Codex T226).
+    const signedIn = block('const handleSignedIn = useCallback', '}, [commitGuarded, addToast]);')
+    expect(signedIn).toMatch(/await commitGuarded\(\(\) => true, \(snap\) => \{ confirmed = \{ snap, epoch: ownerEpochRef\.current \}; \}\);/)
+    expect(signedIn).toMatch(/if \(!confirmed \|\| confirmed\.epoch !== ownerEpochRef\.current\)/)
+    expect(signedIn).not.toMatch(/setAuth|getAuthState/)
+    expect(signedIn.indexOf("'Your contracts are back.'")).toBeGreaterThan(signedIn.indexOf('confirmed.snap.error'))
   })
 
   it('owner sign-out shows a failure and clears nothing; success advances the epoch (Codex T226)', () => {
