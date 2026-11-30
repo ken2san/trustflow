@@ -69,7 +69,7 @@ import { createContract, listContracts, inviteUrlFor, fetchInvite, acceptInvite,
 import { canShowOwnerCredentials, subscribeAppAuthBoundary } from './lib/entryCredentials.js';
 import {
   canShowCounterpartEntry, counterpartAccountFromUser, createCounterpartSession,
-  createAuthOperationLock, loadSessionSnapshot,
+  createIdentityEpochTracker, commitGuardedSession,
 } from './lib/counterpartEntry.js';
 import { supabase } from './lib/supabase.js';
 import { storeGuestAccessToken, listGuestAgreementIds, getGuestAgreementLabel } from './lib/guestSession.js';
@@ -81,6 +81,7 @@ import {
   requestEarnerVerification, verifyEarnerOtp, isEarnerVerified,
   requestSignInCode, verifySignInCode, getAuthState, signOutEarner,
   recallEarnerEmail, describeAuthError, requestCounterpartCode, readLiveUser,
+  isAuthOperationPending, subscribeAuthOperations,
 } from './lib/earnerAuth.js';
 
 
@@ -283,32 +284,48 @@ const App = () => {
   // refresh token has already failed and reports as 'expired' rather than
   // looking like a brand-new visitor.
   //
-  // The auth state and rows are published together, and only if no owner
-  // clear happened since the read began and a signed-in state matches the live
-  // user (loadSessionSnapshot). Otherwise it reads again; after three tries it
-  // fails closed with no rows.
+  // The auth state and rows are published together (commitGuardedSession),
+  // and only if no identity transition happened since the read began — the
+  // epoch records sign-ins as well as clears — a signed-in state matches the
+  // live user, and every row belongs to that user (loadSessionSnapshot). The
+  // epoch is checked again at the write. Otherwise it reads again; after three
+  // tries it fails closed with no rows. Home's Retry uses the same commit.
   useEffect(() => {
-    let alive = true;
-    (async () => {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        const epoch = ownerEpochRef.current;
-        const snap = await loadSessionSnapshot({
-          getAuthState, listContracts, readLiveUser,
-          isCurrent: () => alive && epoch === ownerEpochRef.current,
-        });
-        if (!alive) return;
-        if (!snap) continue;
-        setAuth(snap.state);
-        setMyContracts(snap.contracts);
-        setContractsError(snap.error ? (snap.error.message ?? String(snap.error)) : null);
-        setContractsLoading(false);
-        return;
-      }
+    const tracker = createIdentityEpochTracker(() => { ownerEpochRef.current += 1; });
+    const { data } = supabase?.auth?.onAuthStateChange?.((event, session) => tracker.observe(event, session)) ?? {};
+    return () => data?.subscription?.unsubscribe?.();
+  }, []);
+
+  const commitGuarded = useCallback((isAlive) => commitGuardedSession({
+    getEpoch: () => ownerEpochRef.current,
+    isAlive,
+    getAuthState,
+    listContracts,
+    readLiveUser,
+    publish: (snap) => {
+      setAuth(snap.state);
+      setMyContracts(snap.contracts);
+      setContractsError(snap.error ? (snap.error.message ?? String(snap.error)) : null);
+      setContractsLoading(false);
+    },
+    failClosed: () => {
+      setMyContracts([]);
       setContractsError('Could not confirm which account this browser holds.');
       setContractsLoading(false);
-    })();
+    },
+  }), []);
+
+  useEffect(() => {
+    let alive = true;
+    commitGuarded(() => alive);
     return () => { alive = false; };
-  }, []);
+  }, [commitGuarded]);
+
+  // Home's Retry: the same guarded commit, never an unguarded list read.
+  const retryHomeContracts = useCallback(() => {
+    setContractsLoading(true);
+    return commitGuarded(() => true);
+  }, [commitGuarded]);
 
 
   useEffect(() => {
@@ -495,12 +512,11 @@ const App = () => {
   // only to visibility: a different invite gets a fresh session and form.
   const counterpartInviteKey = showCounterpartEntry ? inviteData.contract_id : null;
   const [counterpartAccount, setCounterpartAccount] = useState(() => counterpartAccountFromUser(null));
-  // One lock for every auth-changing counterpart operation (verify, switch).
-  // It lives as long as App, so it outlasts a form remount (guest identify and
-  // back) and a session disposal: nothing new starts until a pending SDK
-  // session is reconciled. While held, the section is disabled.
-  const [counterpartAuthBusy, setCounterpartAuthBusy] = useState(false);
-  const [counterpartLock] = useState(() => createAuthOperationLock(setCounterpartAuthBusy));
+  // True while any session write (verify, sign-out — owner or counterpart) is
+  // queued or running in this browser tab (earnerAuth's boundary, which is
+  // module state and outlives this view). While true, the section is disabled.
+  const [counterpartAuthBusy, setCounterpartAuthBusy] = useState(() => isAuthOperationPending());
+  useEffect(() => subscribeAuthOperations(setCounterpartAuthBusy), []);
   // One session boundary per invite (createCounterpartSession): account reads,
   // OTP completion and sign-out reconcile publish only identity-checked,
   // non-superseded snapshots.
@@ -514,7 +530,7 @@ const App = () => {
       signOut: signOutEarner,
       getAuthState,
       listContracts,
-      lock: counterpartLock,
+      authOps: { isPending: isAuthOperationPending, subscribe: subscribeAuthOperations },
       onAccount: setCounterpartAccount,
       onAuth: setAuth,
       onContracts: ({ contracts, error }) => {
@@ -534,7 +550,7 @@ const App = () => {
       if (counterpartSessionRef.current === session) counterpartSessionRef.current = null;
       setCounterpartAccount(counterpartAccountFromUser(null));
     };
-  }, [counterpartInviteKey, counterpartLock]);
+  }, [counterpartInviteKey]);
 
   const handleCounterpartVerify = useCallback(async (email, code) => (
     counterpartSessionRef.current
@@ -1428,7 +1444,7 @@ const App = () => {
             contracts={myContracts}
             loading={contractsLoading}
             error={contractsError}
-            onRetry={refreshContracts}
+            onRetry={retryHomeContracts}
             onNewContract={handleBYOCStart}
             onOpenContract={openContractFromHome}
             onCopyInvite={copyInviteLink}

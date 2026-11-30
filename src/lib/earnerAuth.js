@@ -26,6 +26,82 @@ import { captchaOptions } from './captcha.js'
 
 const NOT_CONFIGURED = new Error('Supabase is not configured')
 
+// ── One boundary for every session write in this browser ────────────────────
+//
+// Verifying a code and signing out both replace the session that every tab of
+// this origin shares. They run one at a time: queued within this tab, and,
+// where the browser has the Web Locks API, under one lock across tabs, so a
+// sign-in in another tab of this app waits instead of racing. The boundary is
+// module state, so it survives view changes and App remounts.
+//
+// The lock is best effort: a tab that waits too long runs anyway, a browser
+// without Web Locks has none, and a session can still change underneath (an
+// expiry, another app on the origin). So a verify also watches the session
+// while it runs; see verifySignInCode.
+
+const AUTH_LOCK_NAME = 'trustflow-auth-session-write'
+const AUTH_LOCK_WAIT_MS = 30_000
+let authTail = Promise.resolve()
+let authPending = 0
+const authBusyListeners = new Set()
+
+function setAuthPending(delta) {
+  authPending += delta
+  for (const fn of [...authBusyListeners]) fn(authPending > 0)
+}
+
+/** True while any session write is queued or running in this tab. */
+export function isAuthOperationPending() {
+  return authPending > 0
+}
+
+/** Calls fn(busy) now and on every change. Returns an unsubscribe. */
+export function subscribeAuthOperations(fn) {
+  authBusyListeners.add(fn)
+  fn(authPending > 0)
+  return () => { authBusyListeners.delete(fn) }
+}
+
+async function underBrowserLock(fn) {
+  const locks = globalThis.navigator?.locks
+  if (!locks?.request) return fn()
+  const abort = new AbortController()
+  const timer = setTimeout(() => abort.abort(), AUTH_LOCK_WAIT_MS)
+  let started = false
+  try {
+    return await locks.request(AUTH_LOCK_NAME, { signal: abort.signal }, () => {
+      started = true
+      clearTimeout(timer)
+      return fn()
+    })
+  } catch (err) {
+    // Waited too long for another tab: run anyway; the session watch in
+    // verifySignInCode still catches an overlap.
+    if (!started && abort.signal.aborted) return fn()
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Run one session write after every earlier one. Rejections propagate. */
+export function runAuthOperation(fn) {
+  setAuthPending(+1)
+  const run = authTail.then(() => underBrowserLock(fn))
+  authTail = run.catch(() => {})
+  return run.finally(() => setAuthPending(-1))
+}
+
+// Users whose session a superseded verify installed and could not remove.
+// Their live reads are refused (readLiveUser is not ok), so every guarded
+// snapshot fails closed for them until they sign in again or sign out.
+const quarantinedUserIds = new Set()
+
+/** Whether this user's session came from a superseded verify. */
+export function isQuarantinedUser(userId) {
+  return typeof userId === 'string' && quarantinedUserIds.has(userId)
+}
+
 /**
  * Ask Supabase to send a 6-digit code to `email`. Does not change the session.
  * @returns {Promise<{ error: Error|null }>}
@@ -225,7 +301,12 @@ export async function readLiveUser() {
   if (!supabase) return { ok: true, user: null }
   try {
     const { data, error } = await supabase.auth.getUser()
-    if (!error) return { ok: true, user: data?.user ?? null }
+    if (!error) {
+      const user = data?.user ?? null
+      // A session a superseded verify left behind is never confirmed.
+      if (isQuarantinedUser(user?.id)) return { ok: false, user: null }
+      return { ok: true, user }
+    }
     if (error.name === 'AuthSessionMissingError') return { ok: true, user: null }
     return { ok: false, user: null }
   } catch {
@@ -240,17 +321,49 @@ export async function readLiveUser() {
  * when an anonymous user first claims an address — same six digits, different
  * verification path, and using the wrong one fails with a confusing error.
  *
+ * It runs through the session-write boundary. If another sign-in or sign-out
+ * reached this browser's session while the code was being checked, the
+ * session this older request installed is removed (or quarantined) and the
+ * result is 'superseded' — it never stands in for the newer one.
+ *
  * @returns {Promise<{ user: object|null, reason: string|null }>}
- *          reason is 'not_configured' | 'invalid_code' | 'expired_code' | 'error'
+ *          reason is 'not_configured' | 'invalid_code' | 'expired_code' |
+ *          'superseded' | 'error'
  */
 export async function verifySignInCode(email, token) {
   if (!supabase) return { user: null, reason: 'not_configured' }
+  return runAuthOperation(() => verifyUnderBoundary(email, token))
+}
 
-  const { data, error } = await supabase.auth.verifyOtp({
-    email: String(email ?? '').trim(),
-    token: String(token ?? '').trim(),
-    type: 'email',
-  })
+async function verifyUnderBoundary(email, token) {
+  // Who held the session when this operation began, and every identity the
+  // SDK reported while it ran. verifyOtp saves its session and emits
+  // SIGNED_IN before it returns, so its own user shows up here; anyone else
+  // (another tab's sign-in or sign-out) means this operation was overtaken.
+  let startUserId
+  try {
+    const { data } = (await supabase.auth.getSession?.()) ?? {}
+    startUserId = data?.session?.user?.id ?? null
+  } catch {
+    startUserId = undefined
+  }
+  const seen = []
+  const { data: watch } = supabase.auth.onAuthStateChange?.((event, session) => {
+    if (event === 'INITIAL_SESSION') return
+    seen.push(event === 'SIGNED_OUT' ? null : (session?.user?.id ?? null))
+  }) ?? {}
+
+  let data
+  let error
+  try {
+    ;({ data, error } = await supabase.auth.verifyOtp({
+      email: String(email ?? '').trim(),
+      token: String(token ?? '').trim(),
+      type: 'email',
+    }))
+  } finally {
+    watch?.subscription?.unsubscribe?.()
+  }
 
   if (error) {
     const message = (error.message ?? '').toLowerCase()
@@ -259,8 +372,32 @@ export async function verifySignInCode(email, token) {
     return { user: null, reason: 'error' }
   }
 
-  if (data?.user?.email) rememberEarnerEmail(data.user.email)
-  return { user: data?.user ?? null, reason: null }
+  const user = data?.user ?? null
+  if (!user) return { user: null, reason: 'error' }
+
+  const overtaken = seen.some(id => id !== user.id && id !== startUserId)
+  if (overtaken) {
+    // The SDK may already have saved this older operation's session over the
+    // newer one. Remove it rather than let it drive anything; if that fails,
+    // quarantine it so guarded reads refuse it.
+    let removed
+    try {
+      const { data: now } = (await supabase.auth.getSession?.()) ?? {}
+      if (now?.session?.user?.id !== user.id) removed = true
+      else {
+        const { error: outError } = (await supabase.auth.signOut({ scope: 'local' })) ?? {}
+        removed = !outError
+      }
+    } catch {
+      removed = false
+    }
+    if (!removed) quarantinedUserIds.add(user.id)
+    return { user: null, reason: 'superseded' }
+  }
+
+  quarantinedUserIds.delete(user.id)
+  if (user.email) rememberEarnerEmail(user.email)
+  return { user, reason: null }
 }
 
 /**
@@ -307,12 +444,16 @@ export async function getAuthState() {
  * @returns {Promise<{ ok: boolean }>} ok is false when the SDK returned an
  *   error. A thrown SDK failure still propagates, exactly as before, so the
  *   owner's sign-out stops at it; the counterpart path catches it itself.
+ *   It runs through the session-write boundary (runAuthOperation).
  */
 export async function signOutEarner() {
   forgetEarnerEmail()
   if (!supabase) return { ok: true }
-  const { error } = (await supabase.auth.signOut({ scope: 'local' })) ?? {}
-  return { ok: !error }
+  return runAuthOperation(async () => {
+    const { error } = (await supabase.auth.signOut({ scope: 'local' })) ?? {}
+    if (!error) quarantinedUserIds.clear()
+    return { ok: !error }
+  })
 }
 
 // ── Turning a raw Auth error into something that says what to do ───────────

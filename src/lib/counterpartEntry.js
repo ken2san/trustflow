@@ -64,7 +64,13 @@ const NO_ACCOUNT = Object.freeze({ status: 'none', userId: null, email: null })
  * `isCurrent` must be captured by the caller before calling, so a snapshot
  * that began before a sign-out or account change can never be published.
  * A signed-in state, or any rows, must match a successful live read of the
- * same user id; a read that failed is never taken as "nobody".
+ * same user id; a read that failed is never taken as "nobody". Matching ids
+ * at both ends do not prove who the rows in between belong to, so every row
+ * must also be owned (`earner_user_id`) by that confirmed user. RLS lets a
+ * user read only rows where they are the earner (`hirer_user_id` is never
+ * written), so any other owner means the session changed mid-request.
+ *
+ * The caller must check `isCurrent()` again at the moment it publishes.
  *
  * @returns {Promise<null|{ state, contracts, error, user, liveOk }>}
  */
@@ -79,60 +85,74 @@ export async function loadSessionSnapshot({ getAuthState, listContracts, readLiv
   const needsIdentity = state?.status === 'signed_in' || contracts.length > 0
   if (needsIdentity && (liveId === undefined || liveId !== (state?.userId ?? null))) return null
   if (live?.ok && liveId !== (state?.userId ?? null)) return null
+  if (contracts.some(row => row?.earner_user_id !== liveId)) return null
   return { state, contracts, error, user: live?.ok ? (live.user ?? null) : null, liveOk: live?.ok === true }
 }
 
 /**
- * Serializes auth-changing counterpart operations (OTP verify, sign-out).
+ * App's guarded commit of session state into shared Home state, used by the
+ * initial load and by Home's Retry. A snapshot is published only if the
+ * identity epoch (`getEpoch`, advanced on every sign-in, sign-out and owner
+ * clear) did not move from before its first await to the write itself.
+ * After `attempts` stale or unconfirmable snapshots it fails closed.
  *
- * Created once by App and shared by every counterpart session, so it outlives
- * a form remount (guest identify and back) and a session disposal. While it is
- * held no other verify or switch can start, and the form is disabled. A
- * release from a disposed session asks the next one to reconcile the SDK
- * session it may have installed, before anything else is admitted.
+ * @returns {Promise<'published'|'failed'|'abandoned'>}
  */
-export function createAuthOperationLock(onChange = () => {}) {
-  let held = false
-  const listeners = new Set()
+export async function commitGuardedSession({
+  getEpoch, isAlive = () => true, getAuthState, listContracts, readLiveUser, publish, failClosed, attempts = 3,
+}) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const epoch = getEpoch()
+    const isCurrent = () => isAlive() && epoch === getEpoch()
+    const snap = await loadSessionSnapshot({ getAuthState, listContracts, readLiveUser, isCurrent })
+    if (!isAlive()) return 'abandoned'
+    if (!snap || !isCurrent()) continue
+    publish(snap)
+    return 'published'
+  }
+  if (!isAlive()) return 'abandoned'
+  failClosed()
+  return 'failed'
+}
+
+/**
+ * Records every identity transition App's own guarded loads must not outlive,
+ * including a sign-in while App still shows anonymous (which the owner auth
+ * boundary deliberately ignores). `bump` is called when the user id changes;
+ * INITIAL_SESSION only records who is there, and a re-emitted event for the
+ * same user (a token refresh, a tab regaining focus) is not a change.
+ */
+export function createIdentityEpochTracker(bump) {
+  // undefined = not yet known; null = known to have no session.
+  let known
   return {
-    get held() { return held },
-    /** @returns {null|((opts?: { reconcile?: boolean }) => void)} */
-    acquire() {
-      if (held) return null
-      held = true
-      onChange(true)
-      let done = false
-      return ({ reconcile = false } = {}) => {
-        if (done) return
-        done = true
-        held = false
-        onChange(false)
-        for (const fn of [...listeners]) fn({ reconcile })
-      }
-    },
-    onRelease(fn) {
-      listeners.add(fn)
-      return () => listeners.delete(fn)
+    observe(event, session) {
+      const userId = event === 'SIGNED_OUT' ? null : (session?.user?.id ?? null)
+      if (event === 'INITIAL_SESSION' && known === undefined) { known = userId; return }
+      if (userId === known) return
+      known = userId
+      bump()
     },
   }
 }
 
 /**
- * The counterpart section's session boundary (T220/T221 must-fix 1 and 2).
+ * The counterpart section's session boundary (T220–T222).
  *
  * - Identity: `idSeq` advances whenever the live user changes (an auth event,
  *   or a live read naming someone else). Each change clears the shown account
  *   and the owner's rows at once (onAccount none, onOwnerCleared).
+ * - Session writes (verify, sign-out) go through earnerAuth's browser-wide
+ *   boundary (`authOps`), which serializes them with the owner's sign-in and
+ *   sign-out and across tabs, and removes or quarantines a session that an
+ *   overtaken verify installed. That boundary is module state, so nothing
+ *   depends on this session outliving its form or invite.
  * - Reads: a plain account read publishes only if no identity change happened
- *   since it began, it is the latest read, and no operation holds the lock.
- * - Operations (verify, switch account) take the shared lock before their
- *   first await and end with `reconcile`, the only path that publishes auth
- *   and rows. Reconcile captures `idSeq` before each snapshot and publishes
- *   only a snapshot whose auth, rows and live user agree and that no identity
- *   change overtook. The SDK's own SIGNED_IN/SIGNED_OUT for the operation is
- *   just the identity change the reconcile then confirms; an unrelated
- *   transition is also only ever published as the live truth, never as the
- *   operation's success.
+ *   since it began, it is the latest read, and no session write is pending.
+ *   When the last pending write finishes, the account is read again.
+ * - Verify and switch end with `reconcile`, the only path that publishes auth
+ *   and rows: a snapshot whose auth, rows and live user agree, published only
+ *   if no identity change overtook it, checked again at the write.
  */
 export function createCounterpartSession({
   authClient,
@@ -145,7 +165,7 @@ export function createCounterpartSession({
   onAuth,
   onContracts,
   onOwnerCleared,
-  lock = createAuthOperationLock(),
+  authOps = { isPending: () => false, subscribe: () => () => {} },
 }) {
   let idSeq = 0
   let readSeq = 0
@@ -170,7 +190,7 @@ export function createCounterpartSession({
     const seq = idSeq
     const mine = ++readSeq
     const live = await readLiveUser()
-    if (disposed || seq !== idSeq || mine !== readSeq || lock.held || !live?.ok) return
+    if (disposed || seq !== idSeq || mine !== readSeq || authOps.isPending() || !live?.ok) return
     observe(live.user?.id ?? null)
     if (seq !== idSeq) return
     readSeq += 1
@@ -182,15 +202,13 @@ export function createCounterpartSession({
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (disposed) break
       const seq = idSeq
-      const snap = await loadSessionSnapshot({
-        getAuthState, listContracts, readLiveUser,
-        isCurrent: () => !disposed && seq === idSeq,
-      })
-      if (!snap) continue
+      const isCurrent = () => !disposed && seq === idSeq
+      const snap = await loadSessionSnapshot({ getAuthState, listContracts, readLiveUser, isCurrent })
+      if (!snap || !isCurrent()) continue
       if (!snap.liveOk) return { settled: false, user: null, liveOk: false }
       observe(snap.user?.id ?? null)
       // A missed identity change was just detected: take a fresh snapshot.
-      if (seq !== idSeq) continue
+      if (!isCurrent()) continue
       readSeq += 1
       onAccount(counterpartAccountFromUser(snap.user))
       onAuth(snap.state)
@@ -200,23 +218,12 @@ export function createCounterpartSession({
     return { settled: false, user: null, liveOk: false }
   }
 
-  // An operation that held the lock from a disposed session (a form or invite
-  // that is gone) may have installed an SDK session: reconcile it before this
-  // session admits anything else.
-  const offRelease = lock.onRelease(({ reconcile: needed }) => {
+  let wasPending = authOps.isPending()
+  const offBusy = authOps.subscribe((pending) => {
     if (disposed) return
-    if (needed) reconcileUnderLock()
-    else read()
+    if (wasPending && !pending) read()
+    wasPending = pending
   })
-  const reconcileUnderLock = async () => {
-    const release = lock.acquire()
-    if (!release) return
-    try {
-      await reconcile()
-    } finally {
-      release({ reconcile: disposed })
-    }
-  }
 
   const { data } = authClient?.onAuthStateChange?.((event, session) => {
     if (disposed) return
@@ -233,51 +240,42 @@ export function createCounterpartSession({
   return {
     /** @returns {Promise<{ user: object|null, reason: string|null }>} */
     async verify(email, code) {
-      const release = disposed ? null : lock.acquire()
-      if (!release) return { user: null, reason: 'busy' }
+      // The form is disabled while a session write is pending; refuse here too.
+      if (disposed || authOps.isPending()) return { user: null, reason: 'busy' }
+      let result
       try {
-        let result
-        try {
-          result = await verifyCode(email, code)
-        } catch {
-          result = { user: null, reason: 'error' }
-        }
-        if (!result?.user) return result ?? { user: null, reason: 'error' }
-        if (disposed) return result
-        const settled = await reconcile()
-        // Success only if the live session is the account this code proved.
-        if (settled.settled && settled.user?.id === result.user.id) return result
-        return { user: null, reason: 'superseded' }
-      } finally {
-        release({ reconcile: disposed })
+        result = await verifyCode(email, code)
+      } catch {
+        result = { user: null, reason: 'error' }
       }
+      if (!result?.user) return result ?? { user: null, reason: 'error' }
+      if (disposed) return result
+      const settled = await reconcile()
+      // Success only if the live session is the account this code proved.
+      if (settled.settled && settled.user?.id === result.user.id) return result
+      return { user: null, reason: 'superseded' }
     },
 
     /** @returns {Promise<{ ok: boolean, reason?: string }>} */
     async switchAccount() {
-      const release = disposed ? null : lock.acquire()
-      if (!release) return { ok: false, reason: 'busy' }
+      if (disposed || authOps.isPending()) return { ok: false, reason: 'busy' }
+      // The expected sign-out: clear at once, so the SDK's SIGNED_OUT is
+      // no further change.
+      if (knownUserId !== null) identityChanged(null)
       try {
-        // The expected sign-out: clear at once, so the SDK's SIGNED_OUT is
-        // no further change.
-        if (knownUserId !== null) identityChanged(null)
-        try {
-          await signOut()
-        } catch {
-          // Reconciled below with the live session either way.
-        }
-        if (disposed) return { ok: false }
-        const settled = await reconcile()
-        return { ok: settled.settled && settled.liveOk && settled.user === null }
-      } finally {
-        release({ reconcile: disposed })
+        await signOut()
+      } catch {
+        // Reconciled below with the live session either way.
       }
+      if (disposed) return { ok: false }
+      const settled = await reconcile()
+      return { ok: settled.settled && settled.liveOk && settled.user === null }
     },
 
     dispose() {
       disposed = true
       idSeq += 1
-      offRelease()
+      offBusy()
       data?.subscription?.unsubscribe?.()
     },
   }

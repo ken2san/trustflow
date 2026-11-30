@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -13,25 +13,34 @@ import { renderToStaticMarkup } from 'react-dom/server'
 
 const signInWithOtp = vi.fn()
 const getUser = vi.fn()
+// A fake SDK (fakeSdk below) installs its own auth client here, so the real
+// earnerAuth session-write boundary runs against it.
+let activeAuth = null
 
-vi.mock('../../src/lib/supabase.js', () => ({
+vi.mock('../../src/lib/supabase.js', () => {
+  const baseAuth = {
+    signInWithOtp: (...a) => signInWithOtp(...a),
+    getUser: (...a) => getUser(...a),
+    onAuthStateChange: () => ({ data: { subscription: { unsubscribe: () => {} } } }),
+  }
+  return {
   supabase: {
-    auth: {
-      signInWithOtp: (...a) => signInWithOtp(...a),
-      getUser: (...a) => getUser(...a),
-      onAuthStateChange: () => ({ data: { subscription: { unsubscribe: () => {} } } }),
-    },
+    auth: new Proxy({}, { get: (_, key) => (activeAuth && key in activeAuth ? activeAuth[key] : baseAuth[key]) }),
     functions: { invoke: vi.fn() },
   },
   invokeErrorReason: vi.fn(),
-}))
+  }
+})
 
 const {
   canShowCounterpartEntry, counterpartAccountFromUser, c3Advisory,
-  createCounterpartSession, createCounterpartOtpFlow, createAuthOperationLock, loadSessionSnapshot,
+  createCounterpartSession, createCounterpartOtpFlow, loadSessionSnapshot,
+  commitGuardedSession, createIdentityEpochTracker,
 } = await import('../../src/lib/counterpartEntry.js')
-const { requestCounterpartCode, requestSignInCode, readLiveUser } =
-  await import('../../src/lib/earnerAuth.js')
+const {
+  requestCounterpartCode, requestSignInCode, readLiveUser, verifySignInCode, signOutEarner,
+  isAuthOperationPending, subscribeAuthOperations, isQuarantinedUser,
+} = await import('../../src/lib/earnerAuth.js')
 const { default: InviteView } = await import('../../src/views/InviteView.jsx')
 const { default: CounterpartEntrySection } = await import('../../src/components/CounterpartEntrySection.jsx')
 
@@ -54,6 +63,7 @@ const noop = async () => ({ ok: true, reason: null })
 beforeEach(() => {
   signInWithOtp.mockReset()
   getUser.mockReset()
+  activeAuth = null
 })
 
 describe('canShowCounterpartEntry', () => {
@@ -231,20 +241,30 @@ describe('App wiring (source checks)', () => {
     expect(app.match(/requestCounterpartCode\(/g)).toHaveLength(1)
   })
 
-  it('guards the bootstrap with the owner epoch, which every owner clear advances', () => {
+  it('guards the bootstrap and Home Retry with one epoch-checked commit', () => {
     const boot = block('// Session restoration.', 'useEffect(() => {\n    const raw')
-    expect(boot).toMatch(/const epoch = ownerEpochRef\.current;\s+const snap = await loadSessionSnapshot\(/)
-    expect(boot).toMatch(/isCurrent: \(\) => alive && epoch === ownerEpochRef\.current/)
+    expect(boot).toMatch(/createIdentityEpochTracker\(\(\) => \{ ownerEpochRef\.current \+= 1; \}\)/)
+    expect(boot).toMatch(/onAuthStateChange\?\.\(\(event, session\) => tracker\.observe\(event, session\)\)/)
+    expect(boot).toMatch(/commitGuardedSession\(\{\s+getEpoch: \(\) => ownerEpochRef\.current,/)
+    expect(boot).toMatch(/commitGuarded\(\(\) => alive\)/)
     expect(boot).not.toMatch(/setAuth\(state\)|await listContracts\(\)/)
+    // The tracker subscribes before the bootstrap's first read.
+    expect(boot.indexOf('tracker.observe')).toBeLessThan(boot.indexOf('commitGuarded(() => alive)'))
+    expect(app).toMatch(/onRetry=\{retryHomeContracts\}/)
+    expect(app).not.toMatch(/onRetry=\{refreshContracts\}/)
+    expect(block('const retryHomeContracts', '}, [commitGuarded]);')).toMatch(/return commitGuarded\(\(\) => true\);/)
     expect(app).toMatch(/clearOwnerState: \(\) => \{\s+ownerEpochRef\.current \+= 1;/)
     expect(app).toMatch(/onOwnerCleared: \(\) => \{\s+ownerEpochRef\.current \+= 1;/)
   })
 
-  it('keys the session and form to the invite, and shares one App-lifetime lock', () => {
+  it('keys the session and form to the invite, and takes busy from the browser-wide boundary', () => {
     expect(app).toMatch(/const counterpartInviteKey = showCounterpartEntry \? inviteData\.contract_id : null;/)
-    expect(app).toMatch(/\}, \[counterpartInviteKey, counterpartLock\]\);/)
-    expect(app).toMatch(/const \[counterpartLock\] = useState\(\(\) => createAuthOperationLock\(setCounterpartAuthBusy\)\);/)
+    expect(app).toMatch(/\}, \[counterpartInviteKey\]\);/)
+    expect(app).toMatch(/useEffect\(\(\) => subscribeAuthOperations\(setCounterpartAuthBusy\), \[\]\);/)
+    expect(app).toMatch(/authOps: \{ isPending: isAuthOperationPending, subscribe: subscribeAuthOperations \}/)
     expect(app).toMatch(/key=\{counterpartInviteKey\}[\s\S]{0,120}authBusy=\{counterpartAuthBusy\}/)
+    // SignInView still verifies through verifySignInCode, now inside the boundary.
+    expect(app).toMatch(/const result = await verifySignInCode\(email, code\);\s+if \(result\.user\) await handleSignedIn\(\);/)
   })
 
   it('leaves the owner sign-out handler as it was', () => {
@@ -271,21 +291,26 @@ const tick = () => new Promise(r => setTimeout(r, 0))
 const U = { id: 'user-u', is_anonymous: false, email: 'u@example.com', email_confirmed_at: 't' }
 const V = { id: 'user-v', is_anonymous: false, email: 'v@example.com', email_confirmed_at: 't' }
 
-// A fake SDK that installs sessions the way supabase-js does: verifyOtp saves
-// the session and notifies SIGNED_IN *before* it resolves; signOut removes it
-// and notifies SIGNED_OUT. Another tab is `sdk.install(V)`. Any call can be
-// held open with `sdk.hold(name)` to force an ordering.
+// A fake auth client that behaves like supabase-js where it matters, driven
+// through the real earnerAuth boundary (verifySignInCode, signOutEarner,
+// readLiveUser):
+// - verifyOtp waits for the network, then saves its session over whatever is
+//   there and emits SIGNED_IN *before* it resolves;
+// - signOut removes the session and emits SIGNED_OUT;
+// - subscribing emits INITIAL_SESSION asynchronously;
+// - `sdk.install(V)` is another tab's sign-in, delivered to this tab's
+//   listeners (BroadcastChannel) and written to the shared session;
+// - any call can be held open with `sdk.hold(name)` to force an ordering.
 function fakeSdk({ user = null } = {}) {
   let session = user
   const listeners = new Set()
   const held = {}
-  const gate = async (name) => { if (held[name]) await held[name].shift()?.promise }
+  const gate = async (name) => { const d = held[name]?.shift(); if (d) await d.promise }
+  const notify = (event, u) => { for (const cb of [...listeners]) cb(event, u ? { user: u } : null) }
+  const missing = () => Object.assign(new Error('Auth session missing!'), { name: 'AuthSessionMissingError' })
   const sdk = {
     get session() { return session },
-    install(u, event = u ? 'SIGNED_IN' : 'SIGNED_OUT') {
-      session = u
-      for (const cb of [...listeners]) cb(event, u ? { user: u } : null)
-    },
+    install(u, event = u ? 'SIGNED_IN' : 'SIGNED_OUT') { session = u; notify(event, u) },
     hold(name) {
       const d = deferred()
       ;(held[name] ??= []).push(d)
@@ -293,294 +318,444 @@ function fakeSdk({ user = null } = {}) {
     },
     readFails: false,
     signOutThrows: false,
-    authClient: {
-      onAuthStateChange: (cb) => {
+    signOutError: false,
+    listenerCount: () => listeners.size,
+    auth: {
+      onAuthStateChange(cb) {
         listeners.add(cb)
+        queueMicrotask(() => { if (listeners.has(cb)) cb('INITIAL_SESSION', session ? { user: session } : null) })
         return { data: { subscription: { unsubscribe: () => listeners.delete(cb) } } }
       },
+      async getSession() { return { data: { session: session ? { user: session } : null }, error: null } },
+      async getUser() {
+        const u = session
+        await gate('read')
+        if (sdk.readFails) return { data: { user: null }, error: new Error('network') }
+        return u ? { data: { user: u }, error: null } : { data: { user: null }, error: missing() }
+      },
+      async verifyOtp({ email }) {
+        const u = { id: `user-${email.split('@')[0]}`, is_anonymous: false, email, email_confirmed_at: 't' }
+        await gate('verify')
+        session = u
+        notify('SIGNED_IN', u)
+        return { data: { user: u, session: { user: u } }, error: null }
+      },
+      async signOut() {
+        await gate('signOut')
+        if (sdk.signOutThrows) throw new Error('signOut failed')
+        if (sdk.signOutError) return { error: { message: 'could not sign out' } }
+        session = null
+        notify('SIGNED_OUT', null)
+        return { error: null }
+      },
     },
-    listenerCount: () => listeners.size,
   }
-  sdk.readLiveUser = vi.fn(async () => {
-    const snapshot = session
-    await gate('read')
-    return sdk.readFails ? { ok: false, user: null } : { ok: true, user: snapshot }
-  })
   sdk.getAuthState = vi.fn(async () => {
     const u = session
     await gate('auth')
     return u ? { status: 'signed_in', email: u.email, userId: u.id } : { status: 'anonymous', email: null, userId: null }
   })
+  // RLS answers for whoever held the session when the request was made.
   sdk.listContracts = vi.fn(async () => {
-    const u = session // RLS answers for whoever held the session at request time
+    const u = session
     await gate('list')
-    return { contracts: u ? [{ id: `row-of-${u.id}`, invite_token: `token-of-${u.id}` }] : [], error: null }
+    return { contracts: u ? [{ id: `row-of-${u.id}`, earner_user_id: u.id, invite_token: `token-of-${u.id}` }] : [], error: null }
   })
-  sdk.verifyCode = vi.fn(async (email) => {
-    const u = { id: `user-${email.split('@')[0]}`, is_anonymous: false, email, email_confirmed_at: 't' }
-    await gate('verify')
-    sdk.install(u) // session saved and SIGNED_IN emitted before verifyOtp returns
-    return { user: u, reason: null }
-  })
-  sdk.signOut = vi.fn(async () => {
-    await gate('signOut')
-    if (sdk.signOutThrows) throw new Error('signOut failed')
-    sdk.install(null)
-    return { ok: true }
-  })
+  activeAuth = sdk.auth
   return sdk
 }
 
-// App's side of the boundary: the shared state the session writes, and the
-// owner epoch App bumps on every owner clear.
-function fakeApp(sdk, lock = createAuthOperationLock()) {
-  const app = { account: null, auth: null, contracts: null, epoch: 0, accounts: [], published: [], lock }
+// App's side: the shared state the counterpart session writes, the identity
+// epoch App's tracker and owner clears advance, and App's guarded commit
+// (initial load and Home Retry).
+function fakeApp(sdk) {
+  const app = { account: null, auth: null, contracts: null, epoch: 0, accounts: [], published: [], error: null }
+  const tracker = createIdentityEpochTracker(() => { app.epoch += 1 })
+  app.unsubscribe = sdk.auth.onAuthStateChange((event, session) => tracker.observe(event, session)).data.subscription.unsubscribe
+  const publishRows = (contracts) => { app.contracts = contracts; app.published.push(...contracts.map(c => c.id)) }
   app.deps = {
-    authClient: sdk.authClient,
-    readLiveUser: sdk.readLiveUser,
-    verifyCode: sdk.verifyCode,
-    signOut: sdk.signOut,
+    authClient: sdk.auth,
+    readLiveUser,
+    verifyCode: verifySignInCode,
+    signOut: signOutEarner,
     getAuthState: sdk.getAuthState,
     listContracts: sdk.listContracts,
-    lock,
+    authOps: { isPending: isAuthOperationPending, subscribe: subscribeAuthOperations },
     onAccount: (a) => { app.account = a; app.accounts.push(a) },
     onAuth: (a) => { app.auth = a },
-    onContracts: ({ contracts }) => { app.contracts = contracts; app.published.push(...contracts.map(c => c.id)) },
+    onContracts: ({ contracts }) => publishRows(contracts),
     onOwnerCleared: () => { app.epoch += 1; app.contracts = [] },
   }
-  // App's initial bootstrap read, guarded by the owner epoch.
-  app.bootstrap = () => {
-    const epoch = app.epoch
-    return loadSessionSnapshot({
-      getAuthState: sdk.getAuthState, listContracts: sdk.listContracts, readLiveUser: sdk.readLiveUser,
-      isCurrent: () => epoch === app.epoch,
-    })
-  }
+  app.commit = (opts = {}) => commitGuardedSession({
+    getEpoch: () => app.epoch,
+    getAuthState: sdk.getAuthState,
+    listContracts: sdk.listContracts,
+    readLiveUser,
+    publish: (snap) => { app.auth = snap.state; publishRows(snap.contracts) },
+    failClosed: () => { app.contracts = []; app.error = 'unconfirmed' },
+    ...opts,
+  })
   return app
 }
 
 const settle = async () => { for (let i = 0; i < 20; i += 1) await tick() }
 
-describe('loadSessionSnapshot: App bootstrap cannot restore a previous account (T221 finding 1)', () => {
-  it('a bootstrap list started under U is dropped after a counterpart switch clears owner state', async () => {
-    const sdk = fakeSdk({ user: U })
-    const app = fakeApp(sdk)
-    const s = createCounterpartSession(app.deps)
+describe('T222 fake-SDK orderings', () => {
+  afterEach(async () => {
     await settle()
-
-    const releaseList = sdk.hold('list')
-    const boot = app.bootstrap() // getAuthState and listContracts start as U
-    await tick()
-    await s.switchAccount() // runs while U's rows are still in flight
-    releaseList()
-    expect(await boot).toBeNull()
-    expect(app.contracts).toEqual([])
-    expect(app.published).not.toContain('row-of-user-u')
+    // No test may leave a session write pending: the boundary is module state.
+    expect(isAuthOperationPending()).toBe(false)
   })
 
-  it('needs a signed-in state to match a successful live read of the same user', async () => {
-    const sdk = fakeSdk({ user: U })
-    const always = () => true
-    const snap = await loadSessionSnapshot({ ...sdk, isCurrent: always })
-    expect(snap).toMatchObject({ state: { userId: 'user-u' }, contracts: [{ id: 'row-of-user-u' }], liveOk: true })
+  describe('finding 1: rows and their publication are bound to the confirmed user', () => {
+    it('rejects rows owned by someone else even when both auth reads name the same user', async () => {
+      const sdk = fakeSdk({ user: U })
+      const always = () => true
+      expect(await loadSessionSnapshot({ ...sdk, readLiveUser, isCurrent: always }))
+        .toMatchObject({ state: { userId: 'user-u' }, contracts: [{ earner_user_id: 'user-u' }], liveOk: true })
+      // The session went to V and came back to U around the list request,
+      // with no event observed.
+      sdk.listContracts.mockResolvedValueOnce({ contracts: [{ id: 'row-of-user-v', earner_user_id: V.id }], error: null })
+      expect(await loadSessionSnapshot({ ...sdk, readLiveUser, isCurrent: always })).toBeNull()
+    })
 
-    // The auth state was read for U, but the live session is now V.
-    sdk.getAuthState.mockResolvedValueOnce({ status: 'signed_in', email: U.email, userId: U.id })
-    sdk.install(V)
-    expect(await loadSessionSnapshot({ ...sdk, isCurrent: always })).toBeNull()
+    it('needs a signed-in state to match a successful live read, and fails closed otherwise', async () => {
+      const sdk = fakeSdk({ user: U })
+      const always = () => true
+      sdk.getAuthState.mockResolvedValueOnce({ status: 'signed_in', email: U.email, userId: U.id })
+      sdk.install(V)
+      expect(await loadSessionSnapshot({ ...sdk, readLiveUser, isCurrent: always })).toBeNull()
+      sdk.readFails = true
+      expect(await loadSessionSnapshot({ ...sdk, readLiveUser, isCurrent: always })).toBeNull()
+      sdk.install(null)
+      expect(await loadSessionSnapshot({ ...sdk, readLiveUser, isCurrent: always }))
+        .toMatchObject({ state: { status: 'anonymous' }, contracts: [], liveOk: false })
+    })
 
-    // A failed live read is never "nobody": signed-in rows are withheld.
-    sdk.readFails = true
-    expect(await loadSessionSnapshot({ ...sdk, isCurrent: always })).toBeNull()
-    // With no session and no rows it fails closed and still publishes.
-    sdk.install(null)
-    expect(await loadSessionSnapshot({ ...sdk, isCurrent: always }))
-      .toMatchObject({ state: { status: 'anonymous' }, contracts: [], liveOk: false })
-  })
-})
+    it('the identity epoch records a sign-in while App is still anonymous, but not a re-emit', () => {
+      const bumps = vi.fn()
+      const t = createIdentityEpochTracker(bumps)
+      t.observe('INITIAL_SESSION', null)
+      expect(bumps).not.toHaveBeenCalled()
+      t.observe('SIGNED_IN', { user: U })
+      expect(bumps).toHaveBeenCalledTimes(1)
+      t.observe('SIGNED_IN', { user: U }) // tab focus re-emit
+      t.observe('TOKEN_REFRESHED', { user: U })
+      expect(bumps).toHaveBeenCalledTimes(1)
+      t.observe('SIGNED_OUT', null)
+      expect(bumps).toHaveBeenCalledTimes(2)
+    })
 
-describe('createCounterpartSession: operations commit only confirmed snapshots (T221 finding 1)', () => {
-  it('admits the expected SIGNED_IN of its own verify and publishes that account', async () => {
-    const sdk = fakeSdk()
-    const app = fakeApp(sdk)
-    const s = createCounterpartSession(app.deps)
-    await settle()
-    const result = await s.verify('u@example.com', '12345678')
-    expect(result.user.id).toBe('user-u')
-    expect(app.auth).toMatchObject({ status: 'signed_in', userId: 'user-u' })
-    expect(app.account).toMatchObject({ status: 'verified', userId: 'user-u' })
-    expect(app.contracts).toEqual([{ id: 'row-of-user-u', invite_token: 'token-of-user-u' }])
-  })
+    it('bootstrap: a sign-in elsewhere while App shows anonymous drops the stale snapshot', async () => {
+      const sdk = fakeSdk()
+      const app = fakeApp(sdk)
+      await settle()
+      const releaseList = sdk.hold('list')
+      const boot = app.commit()
+      await tick()
+      sdk.install(U) // App auth is anonymous; only the tracker records this
+      releaseList()
+      expect(await boot).toBe('published')
+      expect(app.auth).toMatchObject({ userId: 'user-u' }) // retried, not the anonymous snapshot
+      expect(app.contracts).toEqual([{ id: 'row-of-user-u', earner_user_id: 'user-u', invite_token: 'token-of-user-u' }])
+      app.unsubscribe()
+    })
 
-  it('a verify overtaken by another tab reports superseded and never publishes the proved account', async () => {
-    const sdk = fakeSdk()
-    const app = fakeApp(sdk)
-    const s = createCounterpartSession(app.deps)
-    await settle()
-    const releaseList = sdk.hold('list')
-    const verifying = s.verify('u@example.com', '12345678')
-    await settle() // U installed; reconcile is waiting on U's rows
-    sdk.install(V) // another tab
-    releaseList()
-    expect(await verifying).toEqual({ user: null, reason: 'superseded' })
-    expect(app.published).not.toContain('row-of-user-u')
-    expect(app.auth).toMatchObject({ userId: 'user-v' }) // only the live truth
-  })
-
-  it('does not publish an auth state that belongs to another user', async () => {
-    const sdk = fakeSdk()
-    const app = fakeApp(sdk)
-    const s = createCounterpartSession(app.deps)
-    await settle()
-    sdk.getAuthState.mockResolvedValueOnce({ status: 'signed_in', email: V.email, userId: V.id })
-    await s.verify('u@example.com', '12345678')
-    expect(app.auth).toMatchObject({ userId: 'user-u' })
-    expect(sdk.getAuthState.mock.calls.length).toBeGreaterThan(1)
-  })
-
-  it('a read that began before an identity change cannot promote the old user', async () => {
-    const sdk = fakeSdk({ user: U })
-    const app = fakeApp(sdk)
-    const releaseRead = sdk.hold('read')
-    createCounterpartSession(app.deps) // first read holds U's snapshot
-    sdk.install(V)
-    await settle()
-    releaseRead()
-    await settle()
-    expect(app.account).toMatchObject({ userId: 'user-v' })
-    expect(app.accounts.some(a => a.userId === 'user-u')).toBe(false)
+    it('re-checks the epoch at the write itself, after the snapshot resolved', async () => {
+      const sdk = fakeSdk({ user: U })
+      const app = fakeApp(sdk)
+      let calls = 0
+      // Epoch read #1 is captured; #2–#4 are the snapshot's own checks; #5 is
+      // the commit's check at publication, which sees a transition.
+      const result = await app.commit({ getEpoch: () => (++calls >= 5 ? 1 : 0), attempts: 1 })
+      expect(result).toBe('failed')
+      expect(app.published).toEqual([])
+      app.unsubscribe()
+    })
   })
 
-  it('clears the account and owner rows at once on sign-out, before any re-read resolves', async () => {
-    const sdk = fakeSdk({ user: U })
-    const app = fakeApp(sdk)
-    createCounterpartSession(app.deps)
-    await settle()
-    expect(app.account).toMatchObject({ userId: 'user-u' })
-    sdk.hold('read')
-    sdk.install(null)
-    expect(app.account).toEqual({ status: 'none', userId: null, email: null })
-    expect(app.epoch).toBe(1)
+  describe('finding 2: Home Retry uses the same guarded commit', () => {
+    it('a Retry read begun as U never puts U\'s rows back after a sign-out', async () => {
+      const sdk = fakeSdk({ user: U })
+      const app = fakeApp(sdk)
+      await settle()
+      const releaseList = sdk.hold('list')
+      const retry = app.commit() // Home Retry
+      await tick()
+      await signOutEarner() // owner signs out (or another tab does)
+      releaseList()
+      expect(await retry).toBe('published')
+      expect(app.published).not.toContain('row-of-user-u')
+      expect(app.auth).toEqual({ status: 'anonymous', email: null, userId: null })
+      app.unsubscribe()
+    })
+
+    it('when identity cannot be confirmed, Retry fails closed instead of loading unguarded', async () => {
+      const sdk = fakeSdk({ user: U })
+      const app = fakeApp(sdk)
+      sdk.readFails = true
+      expect(await app.commit()).toBe('failed')
+      expect(app.contracts).toEqual([])
+      expect(app.published).toEqual([])
+      expect(app.error).toBe('unconfirmed')
+      app.unsubscribe()
+    })
   })
 
-  it('an owner arriving signed in is not cleared by the first observation', async () => {
-    const sdk = fakeSdk({ user: U })
-    const app = fakeApp(sdk)
-    createCounterpartSession(app.deps)
-    sdk.install(U, 'INITIAL_SESSION')
-    await settle()
-    expect(app.epoch).toBe(0)
+  describe('finding 3: one session-write boundary for this browser', () => {
+    it('another tab signs in before the verify response: the older session is removed, never shown', async () => {
+      const sdk = fakeSdk()
+      const app = fakeApp(sdk)
+      const s = createCounterpartSession(app.deps)
+      await settle()
+      const releaseVerify = sdk.hold('verify')
+      const verifying = s.verify('u@example.com', '12345678')
+      await tick()
+      sdk.install(V) // other tab, delivered before this tab's response
+      releaseVerify() // the SDK now saves U over V and emits SIGNED_IN U
+      expect(await verifying).toEqual({ user: null, reason: 'superseded' })
+      expect(sdk.session).toBeNull() // the stale U session was removed
+      await settle()
+      expect(app.accounts.some(a => a.userId === 'user-u')).toBe(false)
+      expect(app.published).not.toContain('row-of-user-u')
+      expect(isQuarantinedUser(U.id)).toBe(false)
+      s.dispose()
+      app.unsubscribe()
+    })
+
+    it('if the stale session cannot be removed it is quarantined, and guarded reads refuse it', async () => {
+      const sdk = fakeSdk()
+      const app = fakeApp(sdk)
+      const releaseVerify = sdk.hold('verify')
+      const verifying = verifySignInCode('u@example.com', '12345678') // e.g. SignInView
+      await tick()
+      sdk.install(V)
+      sdk.signOutError = true
+      releaseVerify()
+      expect(await verifying).toEqual({ user: null, reason: 'superseded' })
+      expect(sdk.session).toMatchObject({ id: 'user-u' })
+      expect(isQuarantinedUser(U.id)).toBe(true)
+      expect(await readLiveUser()).toEqual({ ok: false, user: null })
+      expect(await app.commit()).toBe('failed')
+      expect(app.published).toEqual([])
+      // A later successful sign-out lifts it.
+      sdk.signOutError = false
+      await signOutEarner()
+      expect(isQuarantinedUser(U.id)).toBe(false)
+      app.unsubscribe()
+    })
+
+    it('a re-emit for the user who was already signed in (tab focus) does not overtake a verify', async () => {
+      const anon = { id: 'anon-x', is_anonymous: true, email: null }
+      const sdk = fakeSdk({ user: anon })
+      const releaseVerify = sdk.hold('verify')
+      const verifying = verifySignInCode('u@example.com', '12345678')
+      await settle()
+      sdk.install(anon, 'SIGNED_IN') // the SDK re-announces the unchanged session
+      releaseVerify()
+      expect((await verifying).user.id).toBe('user-u')
+      expect(sdk.session).toMatchObject({ id: 'user-u' })
+      await signOutEarner()
+    })
+
+    it('admits its own SIGNED_IN and publishes that account', async () => {
+      const sdk = fakeSdk()
+      const app = fakeApp(sdk)
+      const s = createCounterpartSession(app.deps)
+      await settle()
+      const result = await s.verify('u@example.com', '12345678')
+      expect(result.user.id).toBe('user-u')
+      expect(app.auth).toMatchObject({ status: 'signed_in', userId: 'user-u' })
+      expect(app.account).toMatchObject({ status: 'verified', userId: 'user-u' })
+      expect(app.contracts).toEqual([{ id: 'row-of-user-u', earner_user_id: 'user-u', invite_token: 'token-of-user-u' }])
+      s.dispose()
+      app.unsubscribe()
+    })
+
+    it('an owner SignInView verify and owner sign-out queue behind a pending counterpart verify', async () => {
+      const sdk = fakeSdk()
+      const app = fakeApp(sdk)
+      const s = createCounterpartSession(app.deps)
+      await settle()
+      const verifyOtp = vi.spyOn(sdk.auth, 'verifyOtp')
+      const releaseVerify = sdk.hold('verify')
+      const counterpart = s.verify('u@example.com', '11111111')
+      expect(isAuthOperationPending()).toBe(true)
+      // A second counterpart operation is refused (the form is disabled too).
+      expect(await s.verify('w@example.com', '22222222')).toEqual({ user: null, reason: 'busy' })
+      expect(await s.switchAccount()).toEqual({ ok: false, reason: 'busy' })
+      // The owner's own sign-in and sign-out are not refused; they wait.
+      const owner = verifySignInCode('w@example.com', '33333333')
+      const ownerOut = signOutEarner()
+      await settle()
+      expect(verifyOtp).toHaveBeenCalledTimes(1)
+      releaseVerify()
+      await counterpart // reports U, or superseded if the owner's sign-in overtook its reconcile
+      expect((await owner).user.id).toBe('user-w') // ran after, as its own operation
+      expect(await ownerOut).toEqual({ ok: true })
+      expect(verifyOtp.mock.calls.map(([a]) => a.email)).toEqual(['u@example.com', 'w@example.com'])
+      s.dispose()
+      app.unsubscribe()
+    })
+
+    it('a thrown SDK sign-out still rejects for the owner, and the queue keeps going', async () => {
+      const sdk = fakeSdk({ user: U })
+      sdk.signOutThrows = true
+      await expect(signOutEarner()).rejects.toThrow('signOut failed')
+      sdk.signOutThrows = false
+      expect(await signOutEarner()).toEqual({ ok: true })
+    })
+
+    it('leaving the invite mid-verify: the next section shows the session only after the write settles', async () => {
+      const sdk = fakeSdk()
+      const oldApp = fakeApp(sdk)
+      const old = createCounterpartSession(oldApp.deps)
+      await settle()
+      const releaseVerify = sdk.hold('verify')
+      const late = old.verify('u@example.com', '11111111')
+      old.dispose()
+
+      const app = fakeApp(sdk)
+      const next = createCounterpartSession(app.deps)
+      await settle()
+      expect(await next.verify('w@example.com', '22222222')).toEqual({ user: null, reason: 'busy' })
+      expect(app.account?.status ?? 'none').toBe('none')
+
+      releaseVerify()
+      await late
+      await settle()
+      expect(oldApp.auth).toBeNull() // the disposed session published nothing
+      expect(oldApp.published).toEqual([])
+      expect(app.account).toMatchObject({ status: 'verified', userId: 'user-u' }) // read after the write ended
+      next.dispose()
+      oldApp.unsubscribe()
+      app.unsubscribe()
+    })
+
+    it('across tabs: with Web Locks, a write waits for another tab that holds the lock', async () => {
+      const sdk = fakeSdk()
+      const queue = []
+      let holder = null
+      const grant = () => { if (!holder && queue.length) { holder = queue.shift(); holder() } }
+      vi.stubGlobal('navigator', { locks: {
+        request: (name, opts, cb) => new Promise((resolve, reject) => {
+          queue.push(() => Promise.resolve().then(cb).then(resolve, reject).finally(() => { holder = null; grant() }))
+          grant()
+        }),
+      } })
+      try {
+        let releaseOtherTab
+        queue.push(() => { releaseOtherTab = () => { holder = null; grant() } })
+        grant() // another tab holds the lock
+        const verifyOtp = vi.spyOn(sdk.auth, 'verifyOtp')
+        const pending = verifySignInCode('u@example.com', '12345678')
+        await settle()
+        expect(verifyOtp).not.toHaveBeenCalled()
+        expect(isAuthOperationPending()).toBe(true)
+        releaseOtherTab()
+        expect((await pending).user.id).toBe('user-u')
+        await signOutEarner()
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    })
   })
-})
 
-describe('auth operations are serialized across form remount and invite change (T221 finding 2)', () => {
-  it('a second verify or a switch is refused while a verify is in flight, then admitted after reconcile', async () => {
-    const sdk = fakeSdk()
-    const app = fakeApp(sdk)
-    const s = createCounterpartSession(app.deps)
-    await settle()
-    const releaseVerify = sdk.hold('verify')
-    const first = s.verify('u@example.com', '11111111') // from the first form
-    // Guest identify → back to review mounts a fresh form; it calls the same session.
-    expect(app.lock.held).toBe(true)
-    expect(await s.verify('w@example.com', '22222222')).toEqual({ user: null, reason: 'busy' })
-    expect(await s.switchAccount()).toEqual({ ok: false, reason: 'busy' })
-    expect(sdk.verifyCode).toHaveBeenCalledTimes(1)
+  describe('counterpart session basics, on the real boundary', () => {
+    it('a read that began before an identity change cannot promote the old user', async () => {
+      const sdk = fakeSdk({ user: U })
+      const app = fakeApp(sdk)
+      const releaseRead = sdk.hold('read')
+      const s = createCounterpartSession(app.deps)
+      sdk.install(V)
+      await settle()
+      releaseRead()
+      await settle()
+      expect(app.account).toMatchObject({ userId: 'user-v' })
+      expect(app.accounts.some(a => a.userId === 'user-u')).toBe(false)
+      s.dispose()
+      app.unsubscribe()
+    })
 
-    releaseVerify()
-    expect((await first).user.id).toBe('user-u')
-    expect(app.lock.held).toBe(false)
-    expect(app.auth).toMatchObject({ userId: 'user-u' }) // reconciled before release
-    expect(await s.switchAccount()).toEqual({ ok: true })
-  })
+    it('clears the account and owner rows at once on sign-out', async () => {
+      const sdk = fakeSdk({ user: U })
+      const app = fakeApp(sdk)
+      const s = createCounterpartSession(app.deps)
+      await settle()
+      expect(app.account).toMatchObject({ userId: 'user-u' })
+      sdk.install(null)
+      expect(app.account).toEqual({ status: 'none', userId: null, email: null })
+      expect(app.contracts).toEqual([])
+      s.dispose()
+      app.unsubscribe()
+    })
 
-  it('a session disposed mid-verify hands the installed SDK session to the next one to reconcile', async () => {
-    const sdk = fakeSdk()
-    const lock = createAuthOperationLock()
-    const oldApp = fakeApp(sdk, lock)
-    const old = createCounterpartSession(oldApp.deps)
-    await settle()
-    const releaseVerify = sdk.hold('verify')
-    const late = old.verify('u@example.com', '11111111')
-    old.dispose()
+    it('an owner arriving signed in is not cleared by the first observation', async () => {
+      const sdk = fakeSdk({ user: U })
+      const app = fakeApp(sdk)
+      const cleared = vi.fn()
+      const s = createCounterpartSession({ ...app.deps, onOwnerCleared: cleared })
+      await settle()
+      expect(cleared).not.toHaveBeenCalled()
+      s.dispose()
+      app.unsubscribe()
+    })
 
-    const app = fakeApp(sdk, lock)
-    const next = createCounterpartSession(app.deps)
-    await settle()
-    expect(await next.verify('w@example.com', '22222222')).toEqual({ user: null, reason: 'busy' })
+    it('switch account: success, a thrown sign-out, a failed read, and a competing sign-in', async () => {
+      const ok = fakeSdk({ user: U })
+      let app = fakeApp(ok)
+      let s = createCounterpartSession(app.deps)
+      await settle()
+      expect(await s.switchAccount()).toEqual({ ok: true })
+      expect(app.auth).toEqual({ status: 'anonymous', email: null, userId: null })
+      s.dispose(); app.unsubscribe()
 
-    releaseVerify() // the SDK installs U under the newer session
-    await late
-    await settle()
-    expect(oldApp.auth).toBeNull() // the disposed session published nothing
-    expect(app.auth).toMatchObject({ userId: 'user-u' })
-    expect(app.account).toMatchObject({ status: 'verified', userId: 'user-u' })
-    expect(lock.held).toBe(false)
-  })
+      const thrown = fakeSdk({ user: U })
+      thrown.signOutThrows = true
+      app = fakeApp(thrown)
+      s = createCounterpartSession(app.deps)
+      await settle()
+      expect(await s.switchAccount()).toEqual({ ok: false })
+      expect(app.account).toMatchObject({ status: 'verified', userId: 'user-u' })
+      s.dispose(); app.unsubscribe()
 
-  it('switch account holds the lock, so the OTP form it exposes cannot start a verify', async () => {
-    const sdk = fakeSdk({ user: U })
-    const app = fakeApp(sdk)
-    const s = createCounterpartSession(app.deps)
-    await settle()
-    const releaseSignOut = sdk.hold('signOut')
-    const switching = s.switchAccount()
-    expect(app.account.status).toBe('none') // form now shows the email step...
-    expect(await s.verify('w@example.com', '22222222')).toEqual({ user: null, reason: 'busy' }) // ...but cannot verify
-    releaseSignOut()
-    expect(await switching).toEqual({ ok: true })
-    expect(app.auth).toEqual({ status: 'anonymous', email: null, userId: null })
-  })
-})
+      const failedRead = fakeSdk({ user: U })
+      app = fakeApp(failedRead)
+      s = createCounterpartSession(app.deps)
+      await settle()
+      failedRead.readFails = true
+      expect(await s.switchAccount()).toEqual({ ok: false })
+      s.dispose(); app.unsubscribe()
 
-describe('switch account reconciles with the live session (T221 finding 3)', () => {
-  it('a thrown sign-out is caught here, reported, and the live account restored', async () => {
-    const sdk = fakeSdk({ user: U })
-    sdk.signOutThrows = true
-    const app = fakeApp(sdk)
-    const s = createCounterpartSession(app.deps)
-    await settle()
-    expect(await s.switchAccount()).toEqual({ ok: false })
-    expect(app.account).toMatchObject({ status: 'verified', userId: 'user-u' })
-    expect(app.auth).toMatchObject({ userId: 'user-u' })
-  })
+      const competing = fakeSdk({ user: U })
+      app = fakeApp(competing)
+      s = createCounterpartSession(app.deps)
+      await settle()
+      const releaseAuth = competing.hold('auth')
+      const switching = s.switchAccount()
+      await settle()
+      competing.install(V) // another tab, mid-reconcile
+      releaseAuth()
+      expect(await switching).toEqual({ ok: false })
+      expect(app.account).toMatchObject({ userId: 'user-v' })
+      expect(app.published).not.toContain('row-of-user-u')
+      s.dispose(); app.unsubscribe()
+    })
 
-  it('a failed live read is not taken as signed out', async () => {
-    const sdk = fakeSdk({ user: U })
-    const app = fakeApp(sdk)
-    const s = createCounterpartSession(app.deps)
-    await settle()
-    sdk.readFails = true
-    expect(await s.switchAccount()).toEqual({ ok: false })
-  })
-
-  it('a competing sign-in during the switch is reported, and only the live account is shown', async () => {
-    const sdk = fakeSdk({ user: U })
-    const app = fakeApp(sdk)
-    const s = createCounterpartSession(app.deps)
-    await settle()
-    const releaseAuth = sdk.hold('auth') // the switch's reconcile waits here
-    const switching = s.switchAccount()
-    await settle()
-    expect(sdk.signOut).toHaveBeenCalledTimes(1)
-    sdk.install(V) // another tab signs in after the sign-out, mid-reconcile
-    releaseAuth()
-    expect(await switching).toEqual({ ok: false })
-    expect(app.account).toMatchObject({ userId: 'user-v' })
-    expect(app.published).not.toContain('row-of-user-u')
-  })
-
-  it('dispose drops in-flight results and unsubscribes', async () => {
-    const sdk = fakeSdk()
-    const app = fakeApp(sdk)
-    const releaseRead = sdk.hold('read')
-    const s = createCounterpartSession(app.deps)
-    s.dispose()
-    sdk.install(U)
-    releaseRead()
-    await settle()
-    expect(app.accounts.every(a => a.status === 'none')).toBe(true)
-    expect(sdk.listenerCount()).toBe(0)
+    it('dispose drops in-flight results and unsubscribes', async () => {
+      const sdk = fakeSdk()
+      const app = fakeApp(sdk)
+      const before = sdk.listenerCount()
+      const releaseRead = sdk.hold('read')
+      const s = createCounterpartSession(app.deps)
+      s.dispose()
+      sdk.install(U)
+      releaseRead()
+      await settle()
+      expect(app.accounts).toEqual([])
+      expect(sdk.listenerCount()).toBe(before)
+      app.unsubscribe()
+    })
   })
 })
 
