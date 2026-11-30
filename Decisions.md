@@ -25,6 +25,7 @@ _Last updated: 2026-11-30_
 - **K2 yes:** the counterpart always re-proves the mailbox in the section, even if the owner client holds that account.
 - **K3 yes:** owner-only multi-tab verify/claim races are pre-existing and tracked separately.
 - **Consequences:** Slice 3 must pass the section's client into issue, list and revoke, with no fallback to the shared client (design §2.2).
+- **Slice 3 prerequisite** (Codex T228 should-fix, recorded in T300): because the private client buffers whole response bodies, Slice 3 must first add a response body size cap and define cleanup on rejection (cancel the body, discard the result, never reveal; for issue, report an unknown outcome instead of retrying). Design §2.2.
 
 ### [2026-11-28] — Phase 1 browser v5 owner exports accept `INDETERMINATE_INCOMPLETE_EVIDENCE` (Option A)
 

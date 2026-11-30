@@ -93,7 +93,7 @@ T2–T6 exist only because Row 10 made a second, concurrent writer of the shared
 3. the live user has the OTP result's id, is not anonymous, has a confirmed email (`counterpartAccountFromUser` → `verified`), and that email is the address the code was sent to;
 4. the slot is still current.
 
-Otherwise nothing is shown, and a slot whose session may exist (a verify that returned a user, or one that failed other than by the server refusing the code: a timeout, a network failure, a 5xx or a throw) is retired, so its session is asked to be revoked. When the code may already be used up (an unknown verify outcome, or any failure after the server accepted it), the form returns to the address step, keeping the address, and asks for a new code (`needs_new_code`, Codex T227).
+Otherwise nothing is shown, and a slot whose session may exist (a verify that returned a user, or one that failed other than by the server refusing the code: a timeout, a network failure, a 5xx or a throw) is retired, so its session is asked to be revoked. When the outcome is unknown or the code was accepted but the account check then failed (a timeout, network failure, 5xx or throw on verify; no user returned; a failed live read; a different user id), the form returns to the address step, keeping the address, and asks for a new code (`needs_new_code`, Codex T227). An `unconfirmed` account (anonymous, unconfirmed, or at another address) stays on the code step, whose message already asks for a new code.
 
 **No event publishing:** the controller subscribes to no auth events. The account comes only from step 3 above.
 
@@ -105,7 +105,7 @@ Otherwise nothing is shown, and a slot whose session may exist (a verify that re
 - then calls `signOut({ scope: 'local' })` on that client, also bounded, treating an error return and a throw alike, and drops the client;
 - reports `signOutOk: true|false`, for tests and logs only: true means only that the SDK returned no error.
 
-**What logout is and is not:** a local-scope logout is a *request* to revoke that session. A network failure, a timeout, a closed tab or a reload before it is sent leaves the server session usable for as long as the project's session settings allow, which can outlast the issued access token (about 1 h). A verify that timed out may also have created a session this client never received. After a logout that failed on the network or timed out, whether the server revoked the session is unknown. A logout is never proof that the server revoked the session, or that an already-dispatched write was undone. Nothing in this browser can use the session afterwards, because the client and its memory storage are dropped.
+**What logout is and is not:** a local-scope logout is a *request* to revoke that session. If the logout is never sent (a closed tab, or a reload first), the server session stays usable for as long as the project's session settings allow, which can outlast the issued access token (about 1 h). If it failed on the network or timed out, whether the server revoked the session is unknown; if not, the same lifetime applies. A verify that timed out may also have created a session this client never received. A logout is never proof that the server revoked the session, or that an already-dispatched write was undone. Nothing in this browser can use the session afterwards, because the client and its memory storage are dropped.
 
 **Same-origin script** can still read the private client while it lives. That is no worse than the shared session, which is in localStorage.
 
@@ -116,6 +116,7 @@ Otherwise nothing is shown, and a slot whose session may exist (a verify that re
 - **List and revoke:** carry no issuer-kind selector on the wire, so the client must be the counterpart slot's; results are shown only while the slot is current.
 - **Late results:** a result that arrives after the slot changed is discarded, and a reveal is cleared on any context loss (switch, unmount, invite change), even if the request already took effect on the server.
 - **Authority:** the server's authenticated user, C3, the distinct-owner check and the invite checks stay authoritative (`manage-entry-agent-credential`, `issue_entry_agent_credential`).
+- **Prerequisite before wiring (Codex T228):** the private client buffers every response body in full (§2.1 request timeout), so the 20 s deadline bounds time, not memory. Before Slice 3 connects any call, decide and build a response body size cap, and what happens when a response is rejected for size or deadline: the body stream is cancelled, the result is discarded as a failure (never revealed), and, for issue, the form says the outcome is unknown and offers the credential list rather than a retry that could issue twice.
 
 ### Option B — shared session, reload into a clean state after verify or switch
 **What it is:** revert the boundary. The counterpart verify runs on the shared client, as SignInView does, then `location.reload()` keeps `?token=`.
