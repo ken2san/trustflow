@@ -1,0 +1,326 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+
+// Row 10 Slice 2: the counterpart's private, in-memory auth client
+// (docs/row10-auth-design-v2.md §2.1). These run the real supabase-js
+// against a fake GoTrue behind a mocked fetch, so storage isolation, bearers
+// and logout are observed on the wire, not assumed from source.
+
+import {
+  COUNTERPART_AUTH_OPTIONS, createCounterpartAuthClient, createCounterpartAuth,
+} from '../../src/lib/counterpartAuth.js'
+
+const BASE = 'https://counterpart.test'
+const KEY = 'anon-key'
+const makeClient = () => createCounterpartAuthClient({ url: BASE, anonKey: KEY })
+
+const json = (status, body) => new Response(JSON.stringify(body), {
+  status, headers: { 'content-type': 'application/json' },
+})
+
+const userFor = (email, over = {}) => ({
+  id: `user-${email}`, aud: 'authenticated', role: 'authenticated', email,
+  email_confirmed_at: '2026-11-30T00:00:00Z', is_anonymous: false, ...over,
+})
+
+// A fake GoTrue. Each verify issues a new access token; `/user` answers for
+// the bearer it is given. `hold.verify` / `hold.logout` park the next such
+// request until the test releases it.
+function fakeGoTrue() {
+  const calls = []
+  const sessions = new Map() // access token -> user
+  const hold = {}
+  const override = {}
+  let n = 0
+
+  const handle = async ({ path, method, auth, body }) => {
+    if (path === '/auth/v1/otp') return override.otp?.() ?? json(200, {})
+    if (path === '/auth/v1/verify') {
+      if (override.verify) return override.verify(body)
+      const user = userFor(body.email)
+      const token = `at-${++n}`
+      sessions.set(token, override.liveUser?.(user) ?? user)
+      return json(200, {
+        access_token: token, token_type: 'bearer', expires_in: 3600,
+        expires_at: Math.floor(Date.now() / 1000) + 3600, refresh_token: `rt-${n}`, user,
+      })
+    }
+    if (path === '/auth/v1/user' && method === 'GET') {
+      if (override.user) return override.user()
+      const user = sessions.get(auth?.replace(/^Bearer /, ''))
+      return user ? json(200, user) : json(401, { error_code: 'bad_jwt', msg: 'invalid JWT' })
+    }
+    if (path === '/auth/v1/logout') {
+      if (override.logout) return override.logout()
+      sessions.delete(auth?.replace(/^Bearer /, ''))
+      return new Response(null, { status: 204 })
+    }
+    return json(404, { msg: `unexpected ${method} ${path}` })
+  }
+
+  const fetch = vi.fn(async (input, init = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url)
+    const headers = new Headers(init.headers)
+    const call = {
+      path: url.pathname, method: init.method ?? 'GET', search: url.search,
+      auth: headers.get('Authorization'), body: init.body ? JSON.parse(init.body) : null,
+    }
+    calls.push(call)
+    const gate = hold[call.path.split('/').pop()]
+    if (gate) { delete hold[call.path.split('/').pop()]; await gate.promise }
+    return handle(call)
+  })
+
+  const park = (name) => {
+    let release
+    const promise = new Promise((r) => { release = r })
+    hold[name] = { promise }
+    return release
+  }
+
+  return { fetch, calls, sessions, override, park, of: path => calls.filter(c => c.path === path) }
+}
+
+const flush = () => new Promise(r => setTimeout(r, 0))
+
+let server
+let storageWrites
+beforeEach(() => {
+  server = fakeGoTrue()
+  vi.stubGlobal('fetch', server.fetch)
+  storageWrites = []
+  vi.stubGlobal('localStorage', {
+    getItem: () => null,
+    setItem: (k) => storageWrites.push(k),
+    removeItem: (k) => storageWrites.push(k),
+  })
+})
+afterEach(() => { vi.unstubAllGlobals() })
+
+describe('createCounterpartAuthClient', () => {
+  it('builds an in-memory client with its own storage key, or null without a connection', () => {
+    expect(COUNTERPART_AUTH_OPTIONS).toEqual({ persistSession: false, autoRefreshToken: false, detectSessionInUrl: false })
+    const a = makeClient()
+    const b = makeClient()
+    for (const c of [a, b]) {
+      expect(c.auth.persistSession).toBe(false)
+      expect(c.auth.autoRefreshToken).toBe(false)
+      expect(c.auth.detectSessionInUrl).toBe(false)
+      expect(c.auth.storageKey).toMatch(/^tf-counterpart-/)
+      expect(c.auth.broadcastChannel ?? null).toBeNull()
+    }
+    expect(a.auth.storageKey).not.toBe(b.auth.storageKey)
+    expect(createCounterpartAuthClient({ url: '', anonKey: KEY })).toBeNull()
+    expect(createCounterpartAuthClient({ url: BASE, anonKey: '' })).toBeNull()
+  })
+
+  it('never touches the shared client module', () => {
+    const src = readFileSync(new URL('../../src/lib/counterpartAuth.js', import.meta.url), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '')
+    expect(src).not.toMatch(/from '\.\/supabase\.js'/)
+    expect(src).not.toMatch(/onAuthStateChange|localStorage|navigator\.locks/)
+  })
+})
+
+describe('createCounterpartAuth', () => {
+  it('sends, verifies and confirms on its own client, and writes nothing to storage', async () => {
+    const onAccount = vi.fn()
+    const auth = createCounterpartAuth({ onAccount, makeClient })
+    expect(server.fetch).not.toHaveBeenCalled() // lazy: no client until used
+
+    expect(await auth.requestCode(' a@example.com ', 'cap-1')).toEqual({ ok: true, reason: null })
+    const [otp] = server.of('/auth/v1/otp')
+    expect(otp.body).toMatchObject({ email: 'a@example.com', create_user: true, gotrue_meta_security: { captcha_token: 'cap-1' } })
+
+    const result = await auth.verify('a@example.com', ' 12345678 ')
+    expect(result).toMatchObject({ reason: null, user: { id: 'user-a@example.com' } })
+    expect(server.of('/auth/v1/verify')[0].body).toMatchObject({ email: 'a@example.com', token: '12345678', type: 'email' })
+    // The live read carries this client's own session bearer.
+    expect(server.of('/auth/v1/user')[0].auth).toBe('Bearer at-1')
+    expect(onAccount).toHaveBeenCalledTimes(1)
+    expect(onAccount).toHaveBeenCalledWith({ status: 'verified', userId: 'user-a@example.com', email: 'a@example.com' })
+    expect(auth.account.status).toBe('verified')
+    expect(storageWrites).toEqual([])
+  })
+
+  it('maps request errors, and refuses an empty address or a missing connection without a request', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    expect(await auth.requestCode('  ')).toEqual({ ok: false, reason: 'invalid_email' })
+    expect(server.fetch).not.toHaveBeenCalled()
+    for (const [code, reason] of [
+      ['captcha_failed', 'captcha_failed'],
+      ['over_email_send_rate_limit', 'rate_limited'],
+      ['email_address_invalid', 'invalid_email'],
+      ['something_else', 'error'],
+    ]) {
+      server.override.otp = () => json(code === 'over_email_send_rate_limit' ? 429 : 400, { error_code: code, msg: code })
+      expect(await auth.requestCode('a@b.c'), code).toEqual({ ok: false, reason })
+    }
+    const none = createCounterpartAuth({ makeClient: () => null })
+    expect(await none.requestCode('a@b.c')).toEqual({ ok: false, reason: 'not_configured' })
+    expect(await none.verify('a@b.c', '1')).toEqual({ user: null, reason: 'not_configured' })
+  })
+
+  it('maps verify errors without exposing an account', async () => {
+    const onAccount = vi.fn()
+    const auth = createCounterpartAuth({ onAccount, makeClient })
+    server.override.verify = () => json(403, { error_code: 'otp_expired', msg: 'Token has expired or is invalid' })
+    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'expired_code' })
+    server.override.verify = () => json(403, { error_code: 'bad', msg: 'Invalid token' })
+    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'invalid_code' })
+    server.override.verify = () => json(400, { error_code: 'x', msg: 'nope' })
+    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'error' })
+    expect(onAccount).not.toHaveBeenCalled()
+  })
+
+  it('exposes nothing unless the live user is the OTP user, confirmed, non-anonymous, at the sent address; and revokes', async () => {
+    for (const [name, setup, reason] of [
+      ['unconfirmed', () => { server.override.liveUser = u => ({ ...u, email_confirmed_at: null }) }, 'unconfirmed'],
+      ['anonymous', () => { server.override.liveUser = u => ({ ...u, is_anonymous: true }) }, 'unconfirmed'],
+      ['other address', () => { server.override.liveUser = u => ({ ...u, email: 'other@b.c' }) }, 'unconfirmed'],
+      ['other id', () => { server.override.liveUser = u => ({ ...u, id: 'someone-else' }) }, 'error'],
+      ['failed live read', () => { server.override.user = () => json(401, { error_code: 'bad_jwt', msg: 'no' }) }, 'error'],
+      ['thrown live read', () => { server.override.user = () => { throw new TypeError('network down') } }, 'error'],
+    ]) {
+      server = fakeGoTrue()
+      vi.stubGlobal('fetch', server.fetch)
+      setup()
+      const onAccount = vi.fn()
+      const auth = createCounterpartAuth({ onAccount, makeClient })
+      expect(await auth.verify('a@b.c', '1'), name).toEqual({ user: null, reason })
+      expect(onAccount, name).not.toHaveBeenCalled()
+      expect(auth.account.status, name).toBe('none')
+      await flush()
+      // The session the verify saved is asked to be revoked, with its own bearer.
+      expect(server.of('/auth/v1/logout').map(c => [c.auth, c.search]), name).toEqual([['Bearer at-1', '?scope=local']])
+    }
+  })
+
+  it('discards a verify that lands after switchAccount, then revokes that session; the next verify is a new client', async () => {
+    const onAccount = vi.fn()
+    const auth = createCounterpartAuth({ onAccount, makeClient })
+    const release = server.park('verify')
+    const late = auth.verify('a@b.c', '1')
+    await flush()
+
+    const switched = auth.switchAccount()
+    expect(onAccount).toHaveBeenLastCalledWith({ status: 'none', userId: null, email: null })
+    await flush()
+    // Logout waits for the in-flight verify: nothing to revoke yet.
+    expect(server.of('/auth/v1/logout')).toEqual([])
+
+    release()
+    expect(await late).toEqual({ user: null, reason: 'superseded' })
+    expect(await switched).toEqual({ revoked: true })
+    expect(server.of('/auth/v1/logout').map(c => c.auth)).toEqual(['Bearer at-1'])
+    expect(server.sessions.has('at-1')).toBe(false)
+    expect(onAccount.mock.calls.some(([a]) => a.status === 'verified')).toBe(false)
+
+    expect((await auth.verify('b@b.c', '2')).user).toMatchObject({ id: 'user-b@b.c' })
+    expect(server.of('/auth/v1/user').map(c => c.auth)).toEqual(['Bearer at-2'])
+    expect(auth.account).toMatchObject({ status: 'verified', email: 'b@b.c' })
+  })
+
+  it('discards a verify whose live read lands after switchAccount, and a send that lands after it', async () => {
+    const onAccount = vi.fn()
+    const auth = createCounterpartAuth({ onAccount, makeClient })
+    const releaseUser = server.park('user')
+    const late = auth.verify('a@b.c', '1')
+    while (!server.of('/auth/v1/user').length) await flush()
+    const switched = auth.switchAccount()
+    releaseUser()
+    expect(await late).toEqual({ user: null, reason: 'superseded' })
+    await switched
+    expect(server.of('/auth/v1/logout').map(c => c.auth)).toEqual(['Bearer at-1'])
+    expect(onAccount.mock.calls.map(([a]) => a.status)).toEqual(['none'])
+
+    const releaseOtp = server.park('otp')
+    const send = auth.requestCode('b@b.c')
+    await flush()
+    auth.switchAccount()
+    releaseOtp()
+    expect(await send).toEqual({ ok: false, reason: 'superseded' })
+  })
+
+  it('discards a verify that lands after dispose, revokes it, and refuses everything after', async () => {
+    const onAccount = vi.fn()
+    const auth = createCounterpartAuth({ onAccount, makeClient })
+    const release = server.park('verify')
+    const late = auth.verify('a@b.c', '1')
+    await flush()
+    const disposed = auth.dispose()
+    release()
+    expect(await late).toEqual({ user: null, reason: 'superseded' })
+    expect(await disposed).toEqual({ revoked: true })
+    expect(server.of('/auth/v1/logout').map(c => c.auth)).toEqual(['Bearer at-1'])
+    expect(onAccount).not.toHaveBeenCalled()
+
+    const before = server.fetch.mock.calls.length
+    expect(await auth.requestCode('a@b.c')).toEqual({ ok: false, reason: 'superseded' })
+    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'superseded' })
+    expect(server.fetch.mock.calls.length).toBe(before)
+  })
+
+  it('a failed or thrown logout still retires the slot', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    await auth.verify('a@b.c', '1')
+    server.override.logout = () => json(500, { msg: 'down' })
+    expect(await auth.switchAccount()).toEqual({ revoked: false })
+    expect(auth.account.status).toBe('none')
+    // A new client: the old session is not reused.
+    await auth.verify('a@b.c', '2')
+    expect(server.of('/auth/v1/user').map(c => c.auth)).toEqual(['Bearer at-1', 'Bearer at-2'])
+
+    const throwing = {
+      auth: {
+        verifyOtp: async () => ({ data: { user: userFor('t@b.c') }, error: null }),
+        getUser: async () => ({ data: { user: userFor('t@b.c') }, error: null }),
+        signOut: async () => { throw new Error('boom') },
+        stopAutoRefresh: async () => { throw new Error('boom') },
+      },
+    }
+    const other = createCounterpartAuth({ makeClient: () => throwing })
+    expect((await other.verify('t@b.c', '1')).user).toBeTruthy()
+    expect(await other.dispose()).toEqual({ revoked: false })
+  })
+
+  it('an SDK call that throws is an error, not a crash', async () => {
+    const client = { auth: {
+      signInWithOtp: async () => { throw new Error('x') },
+      verifyOtp: async () => { throw new Error('x') },
+      signOut: async () => ({ error: null }),
+    } }
+    const auth = createCounterpartAuth({ makeClient: () => client })
+    expect(await auth.requestCode('a@b.c')).toEqual({ ok: false, reason: 'error' })
+    expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'error' })
+  })
+
+  it('two forms at once hold independent sessions', async () => {
+    const one = createCounterpartAuth({ makeClient })
+    const two = createCounterpartAuth({ makeClient })
+    await one.verify('a@b.c', '1')
+    await two.verify('b@b.c', '2')
+    expect(one.account.email).toBe('a@b.c')
+    expect(two.account.email).toBe('b@b.c')
+    await one.switchAccount()
+    expect(server.of('/auth/v1/logout').map(c => c.auth)).toEqual(['Bearer at-1'])
+    expect(server.sessions.has('at-2')).toBe(true)
+    expect(two.account.email).toBe('b@b.c')
+    expect(storageWrites).toEqual([])
+  })
+
+  it('retiring removes the SDK visibility listener it registers in a browser', async () => {
+    const listeners = new Map()
+    vi.stubGlobal('window', {
+      addEventListener: (type, fn) => listeners.set(fn, type),
+      removeEventListener: (type, fn) => listeners.delete(fn),
+      location: { href: 'https://app.test/?token=t' },
+    })
+    vi.stubGlobal('document', { visibilityState: 'visible' })
+    const auth = createCounterpartAuth({ makeClient })
+    await auth.verify('a@b.c', '1')
+    expect([...listeners.values()]).toContain('visibilitychange')
+    await auth.dispose()
+    expect([...listeners.values()]).not.toContain('visibilitychange')
+  })
+})
