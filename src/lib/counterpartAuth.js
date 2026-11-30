@@ -29,21 +29,42 @@ export const COUNTERPART_AUTH_OPTIONS = Object.freeze({
 
 export const COUNTERPART_REQUEST_TIMEOUT_MS = 20_000
 
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+
 /**
  * A fetch that aborts after `ms`, and also when the caller's own signal does.
+ * The limit covers the whole exchange: the body is read in full under the
+ * same deadline and handed back as a buffered Response, so a body that stalls
+ * after the headers (the SDK reads it with `json()`) also ends (Codex T227).
+ * Buffering means no streamed responses; nothing here streams.
+ *
  * The global fetch is read per request, not captured. An abort reaches
  * supabase-js as a failed request; it says nothing about what the server did.
  */
 export function fetchWithTimeout(ms, fetchImpl = (...args) => globalThis.fetch(...args)) {
   return async (input, init = {}) => {
     const controller = new AbortController()
+    const { signal } = controller
     const timer = setTimeout(() => controller.abort(new Error('counterpart request timed out')), ms)
     const outer = init.signal
     const follow = () => controller.abort(outer.reason)
     if (outer?.aborted) follow()
     else outer?.addEventListener?.('abort', follow, { once: true })
+    // Settles only by rejecting, when the deadline or the caller aborts.
+    const aborted = new Promise((_, reject) => {
+      if (signal.aborted) reject(signal.reason)
+      else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+    let response = null
     try {
-      return await fetchImpl(input, { ...init, signal: controller.signal })
+      response = await Promise.race([fetchImpl(input, { ...init, signal }), aborted])
+      const body = await Promise.race([response.arrayBuffer(), aborted])
+      return new Response(NULL_BODY_STATUSES.has(response.status) ? null : body, {
+        status: response.status, statusText: response.statusText, headers: response.headers,
+      })
+    } catch (error) {
+      try { response?.body?.cancel?.().catch?.(() => {}) } catch { /* best effort */ }
+      throw error
     } finally {
       clearTimeout(timer)
       outer?.removeEventListener?.('abort', follow)

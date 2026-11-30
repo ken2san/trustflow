@@ -97,7 +97,7 @@ Otherwise nothing is shown, and a slot whose session may exist (a verify that re
 
 **No event publishing:** the controller subscribes to no auth events. The account comes only from step 3 above.
 
-**Request timeout (Codex T226):** every request on the private client, auth and functions alike, is aborted after `COUNTERPART_REQUEST_TIMEOUT_MS` (20 s). An abort is a failed request; it says nothing about what the server did.
+**Request timeout (Codex T226):** every request on the private client, auth and functions alike, is aborted after `COUNTERPART_REQUEST_TIMEOUT_MS` (20 s, provisional until the browser checks). The deadline runs until the body is fully read, so a response that stalls after its headers also ends (Codex T227); responses are buffered, so nothing on this client streams. An abort is a failed request; it says nothing about what the server did.
 
 **Retirement:**
 - first, without waiting on the network, `stopAutoRefresh()` (after the client's local initialization), which removes the SDK's browser `visibilitychange` listener (registered even with `autoRefreshToken: false`);

@@ -356,6 +356,40 @@ describe('createCounterpartAuth', () => {
     expect(server.sessions.size).toBeGreaterThan(0) // the server never acted
   })
 
+  it('a body that stalls after the headers is aborted too, so retirement finishes (Codex T227)', async () => {
+    // Headers arrive at once; the body sends part of the JSON and then hangs.
+    const stalled = (status) => new Response(new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode('{"id"')) },
+    }), { status, headers: { 'content-type': 'application/json' } })
+    const quick = () => createCounterpartAuthClient({ url: BASE, anonKey: KEY, timeoutMs: 30 })
+
+    // The live read after a successful verify stalls mid-body.
+    const auth = createCounterpartAuth({ makeClient: quick })
+    server.override.user = () => stalled(200)
+    expect(await auth.verify('a@b.c', '1')).toMatchObject({ user: null })
+    delete server.override.user
+    for (let i = 0; i < 20 && !server.of('/auth/v1/logout').length; i += 1) await new Promise(r => setTimeout(r, 10))
+    // The retired slot still reached its logout, with that session's bearer.
+    expect(server.of('/auth/v1/logout').map(c => c.auth)).toEqual(['Bearer at-1'])
+
+    // A failed logout whose error body stalls: the switch still settles.
+    const other = createCounterpartAuth({ makeClient: quick })
+    await other.verify('b@b.c', '2')
+    server.override.logout = () => stalled(500)
+    expect(await other.switchAccount()).toEqual({ signOutOk: false })
+  })
+
+  it('passes a complete body through, and keeps a null-body status bodiless', async () => {
+    const ok = fetchWithTimeout(1000, async () => json(200, { a: 1 }))
+    const res = await ok('https://x.test')
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type')).toBe('application/json')
+    expect(await res.json()).toEqual({ a: 1 })
+    const empty = await fetchWithTimeout(1000, async () => new Response(null, { status: 204 }))('https://x.test')
+    expect(empty.status).toBe(204)
+    expect(empty.body).toBeNull()
+  })
+
   it('the timed fetch also follows the caller\'s own abort', async () => {
     const seen = []
     const inner = vi.fn((input, init) => new Promise((resolve, reject) => {
