@@ -393,7 +393,7 @@ describe('Home row guard (K1)', () => {
       const sdk = fakeSdk({ user: U })
       const always = () => true
       expect(await loadSessionSnapshot({ ...sdk, readLiveUser, isCurrent: always }))
-        .toMatchObject({ state: { userId: 'user-u' }, contracts: [{ earner_user_id: 'user-u' }], liveOk: true })
+        .toMatchObject({ state: { userId: 'user-u' }, contracts: [{ earner_user_id: 'user-u' }], user: { id: 'user-u' } })
       // The session went to V and came back to U around the list request,
       // with no event observed.
       sdk.listContracts.mockResolvedValueOnce({ contracts: [{ id: 'row-of-user-v', earner_user_id: V.id }], error: null })
@@ -408,9 +408,30 @@ describe('Home row guard (K1)', () => {
       expect(await loadSessionSnapshot({ ...sdk, readLiveUser, isCurrent: always })).toBeNull()
       sdk.readFails = true
       expect(await loadSessionSnapshot({ ...sdk, readLiveUser, isCurrent: always })).toBeNull()
+      // A failed live read is not "nobody", even with an anonymous state and
+      // no rows (Codex T226 must-fix 1).
       sdk.install(null)
+      expect(await loadSessionSnapshot({ ...sdk, readLiveUser, isCurrent: always })).toBeNull()
+      sdk.readFails = false
       expect(await loadSessionSnapshot({ ...sdk, readLiveUser, isCurrent: always }))
-        .toMatchObject({ state: { status: 'anonymous' }, contracts: [], liveOk: false })
+        .toMatchObject({ state: { status: 'anonymous' }, contracts: [], user: null })
+    })
+
+    it('a failed live check never changes the auth display: rows empty, confirmation error (Codex T226)', async () => {
+      const sdk = fakeSdk({ user: U })
+      const app = fakeApp(sdk)
+      app.auth = { status: 'signed_in', email: U.email, userId: U.id }
+      app.contracts = [{ id: 'row-of-user-u', earner_user_id: U.id }]
+      // getAuthState's own getUser failed too, so it reports 'expired' with
+      // the remembered address, and RLS returned nothing.
+      sdk.getAuthState.mockResolvedValue({ status: 'expired', email: U.email, userId: null })
+      sdk.listContracts.mockResolvedValue({ contracts: [], error: null })
+      sdk.readFails = true
+      expect(await app.commit()).toBe('failed')
+      expect(app.auth).toEqual({ status: 'signed_in', email: U.email, userId: U.id })
+      expect(app.contracts).toEqual([])
+      expect(app.error).toBe('unconfirmed')
+      app.unsubscribe()
     })
 
     it('the identity epoch records a sign-in while App is still anonymous, but not a re-emit', () => {

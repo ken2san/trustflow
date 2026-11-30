@@ -66,8 +66,10 @@ export function c3Advisory(account, invitedEmail) {
  *
  * `isCurrent` must be captured by the caller before calling, so a snapshot
  * that began before a sign-out or account change can never be published.
- * A signed-in state, or any rows, must match a successful live read of the
- * same user id; a read that failed is never taken as "nobody". Matching ids
+ * Every snapshot needs a successful live read: a failed one is never taken
+ * as "nobody", so it publishes nothing, not even an anonymous state (a real
+ * no-session reads as ok with no user). A signed-in state, or any rows, must
+ * match that live read's user id. Matching ids
  * at both ends do not prove who the rows in between belong to, so every row
  * must also be owned (`earner_user_id`) by that confirmed user. RLS lets a
  * user read only rows where they are the earner (`hirer_user_id` is never
@@ -75,7 +77,7 @@ export function c3Advisory(account, invitedEmail) {
  *
  * The caller must check `isCurrent()` again at the moment it publishes.
  *
- * @returns {Promise<null|{ state, contracts, error, user, liveOk }>}
+ * @returns {Promise<null|{ state, contracts, error, user }>}
  */
 export async function loadSessionSnapshot({ getAuthState, listContracts, readLiveUser, isCurrent }) {
   const state = await getAuthState()
@@ -84,12 +86,11 @@ export async function loadSessionSnapshot({ getAuthState, listContracts, readLiv
   if (!isCurrent()) return null
   const live = await readLiveUser()
   if (!isCurrent()) return null
-  const liveId = live?.ok ? (live.user?.id ?? null) : undefined
-  const needsIdentity = state?.status === 'signed_in' || contracts.length > 0
-  if (needsIdentity && (liveId === undefined || liveId !== (state?.userId ?? null))) return null
-  if (live?.ok && liveId !== (state?.userId ?? null)) return null
+  if (live?.ok !== true) return null
+  const liveId = live.user?.id ?? null
+  if (liveId !== (state?.userId ?? null)) return null
   if (contracts.some(row => row?.earner_user_id !== liveId)) return null
-  return { state, contracts, error, user: live?.ok ? (live.user ?? null) : null, liveOk: live?.ok === true }
+  return { state, contracts, error, user: live.user ?? null }
 }
 
 /**
