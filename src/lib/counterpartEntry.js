@@ -4,6 +4,11 @@
 // the invite screen. Nothing here authorizes anything. The server's
 // `issue_entry_agent_credential` decides C3, the invite, the distinct owner
 // and a confirmed email, and refuses all of them with one `403 not_authorized`.
+//
+// It also holds App's Home row guard (loadSessionSnapshot, commitGuardedSession,
+// createIdentityEpochTracker; design v2 K1), which reads the shared session.
+// The counterpart's own session never reaches it: it lives on a private client
+// (counterpartAuth.js).
 
 import { isCounterpartCredentialsUiEnabled, emailsMatchC3 } from './entryCredentials.js'
 
@@ -88,23 +93,21 @@ export async function loadSessionSnapshot({ getAuthState, listContracts, readLiv
 }
 
 /**
- * App's guarded commit of session state into shared Home state. Every writer
- * of the Home rows uses it: the initial load, Retry, the refresh after sign-in
- * or a draft delete, and the agreement follow-up. A snapshot is published only
- * if the identity epoch (`getEpoch`, advanced on every sign-in, sign-out and
- * owner clear) did not move from before its first await to the write itself.
- * Each attempt first waits for any pending session write to be decided
- * (`waitSettled`), so it never reads a tentative session; readLiveUser refuses
- * one anyway. After `attempts` stale or unconfirmable snapshots it fails closed.
+ * App's guarded commit of session state into shared Home state (Row 10 design
+ * v2, K1). Every writer of the Home rows uses it: the initial load, Retry, the
+ * refresh after sign-in or a draft delete, and the agreement follow-up. A
+ * snapshot is published only if the identity epoch (`getEpoch`, advanced on
+ * every sign-in, sign-out and owner clear) did not move from before its first
+ * await to the write itself. After `attempts` stale or unconfirmable snapshots
+ * it fails closed. It needs no lock or storage, so it works in every browser.
  *
  * @returns {Promise<'published'|'failed'|'abandoned'>}
  */
 export async function commitGuardedSession({
-  getEpoch, isAlive = () => true, waitSettled = async () => true,
+  getEpoch, isAlive = () => true,
   getAuthState, listContracts, readLiveUser, publish, failClosed, attempts = 3,
 }) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    await waitSettled()
     if (!isAlive()) return 'abandoned'
     const epoch = getEpoch()
     const isCurrent = () => isAlive() && epoch === getEpoch()
@@ -122,9 +125,10 @@ export async function commitGuardedSession({
 /**
  * Records every identity transition App's own guarded loads must not outlive,
  * including a sign-in while App still shows anonymous (which the owner auth
- * boundary deliberately ignores). `bump` is called when the user id changes;
- * INITIAL_SESSION only records who is there, and a re-emitted event for the
- * same user (a token refresh, a tab regaining focus) is not a change.
+ * boundary deliberately ignores), here or in another tab. `bump` is called
+ * when the user id changes; INITIAL_SESSION only records who is there, and a
+ * re-emitted event for the same user (a token refresh, a tab regaining focus)
+ * is not a change.
  */
 export function createIdentityEpochTracker(bump) {
   // undefined = not yet known; null = known to have no session.

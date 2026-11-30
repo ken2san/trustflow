@@ -301,23 +301,17 @@ const tick = () => new Promise(r => setTimeout(r, 0))
 const U = { id: 'user-u', is_anonymous: false, email: 'u@example.com', email_confirmed_at: 't' }
 const V = { id: 'user-v', is_anonymous: false, email: 'v@example.com', email_confirmed_at: 't' }
 
-// A fake shared auth client that behaves like supabase-js where it matters,
-// driven through the real earnerAuth helpers (signOutEarner, readLiveUser):
-// - every sign-in creates a new session with its own `session_id` claim in
-//   the access token; a token refresh keeps it;
-// - verifyOtp waits for the network, then saves its session over whatever is
-//   there and emits SIGNED_IN *before* it resolves;
-// - updateUser saves the session it started with (as supabase-js does) and
-//   emits USER_UPDATED; signInAnonymously saves a new anonymous session;
+// A fake shared auth client that behaves like supabase-js where the Home
+// guard needs it, driven through the real earnerAuth helpers (signOutEarner,
+// readLiveUser):
 // - signOut removes the session and emits SIGNED_OUT;
 // - subscribing emits INITIAL_SESSION asynchronously;
-// - `sdk.install(V)` is another tab's sign-in, delivered to this tab's
-//   listeners and written to the shared session; `sdk.reemit()` replays the
-//   current session (tab focus, token refresh);
-// - any call can be held open with `sdk.hold(name)` to force an ordering.
-let nextSessionId = 1
-const jwt = (claims) => `h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.s`
-const newSession = (u) => (u ? { user: u, access_token: jwt({ sub: u.id, session_id: `s${nextSessionId++}` }) } : null)
+// - `sdk.install(V)` is a sign-in here or in another tab, delivered to this
+//   tab's listeners and written to the shared session;
+// - getUser, getAuthState and listContracts answer for whoever holds the
+//   session when they are called, and any of them can be held open with
+//   `sdk.hold(name)` to force an ordering.
+const newSession = (u) => (u ? { user: u } : null)
 
 function fakeSdk({ user = null } = {}) {
   let current = newSession(user)
@@ -327,59 +321,27 @@ function fakeSdk({ user = null } = {}) {
   const notify = (event, s) => { for (const cb of [...listeners]) cb(event, s) }
   const missing = () => Object.assign(new Error('Auth session missing!'), { name: 'AuthSessionMissingError' })
   const sdk = {
-    get session() { return current?.user ?? null },
-    get current() { return current },
     install(u, event = u ? 'SIGNED_IN' : 'SIGNED_OUT') { current = newSession(u); notify(event, current) },
-    reemit(event = 'SIGNED_IN') { current = current && { ...current }; notify(event, current) },
     hold(name) {
       const d = deferred()
       ;(held[name] ??= []).push(d)
       return d.resolve
     },
     readFails: false,
-    signOutThrows: false,
-    signOutError: false,
-    listenerCount: () => listeners.size,
     auth: {
       onAuthStateChange(cb) {
         listeners.add(cb)
         queueMicrotask(() => { if (listeners.has(cb)) cb('INITIAL_SESSION', current) })
         return { data: { subscription: { unsubscribe: () => listeners.delete(cb) } } }
       },
-      async getSession() { await gate('session'); return { data: { session: current }, error: null } },
       async getUser() {
         const u = current?.user ?? null
         await gate('read')
         if (sdk.readFails) return { data: { user: null }, error: new Error('network') }
         return u ? { data: { user: u }, error: null } : { data: { user: null }, error: missing() }
       },
-      async verifyOtp({ email, type }) {
-        const name = email.split('@')[0]
-        const u = type === 'email_change'
-          ? { ...(current?.user ?? { id: `user-${name}` }), is_anonymous: false, email, email_confirmed_at: 't' }
-          : { id: `user-${name}`, is_anonymous: false, email, email_confirmed_at: 't' }
-        await gate('verify')
-        current = newSession(u)
-        notify('SIGNED_IN', current)
-        return { data: { user: u, session: current }, error: null }
-      },
-      async updateUser({ email }) {
-        const mine = current
-        await gate('update')
-        current = { ...mine, user: { ...mine.user, new_email: email } }
-        notify('USER_UPDATED', current)
-        return { data: { user: current.user }, error: null }
-      },
-      async signInAnonymously() {
-        await gate('anon')
-        current = newSession({ id: `anon-${nextSessionId}`, is_anonymous: true, email: null })
-        notify('SIGNED_IN', current)
-        return { data: { user: current.user, session: current }, error: null }
-      },
       async signOut() {
         await gate('signOut')
-        if (sdk.signOutThrows) throw new Error('signOut failed')
-        if (sdk.signOutError) return { error: { message: 'could not sign out' } }
         current = null
         notify('SIGNED_OUT', null)
         return { error: null }
@@ -422,9 +384,11 @@ function fakeApp(sdk) {
 
 const settle = async () => { for (let i = 0; i < 20; i += 1) await tick() }
 
-describe('T222 fake-SDK orderings', () => {
+// Home row guard (design v2 K1; first built for Codex T222/T223). Owner-only
+// triggers: a sign-out, or a sign-in here or in another tab, during a Home read.
+describe('Home row guard (K1)', () => {
 
-  describe('finding 1: rows and their publication are bound to the confirmed user', () => {
+  describe('rows and their publication are bound to the confirmed user', () => {
     it('rejects rows owned by someone else even when both auth reads name the same user', async () => {
       const sdk = fakeSdk({ user: U })
       const always = () => true
@@ -491,7 +455,7 @@ describe('T222 fake-SDK orderings', () => {
     })
   })
 
-  describe('finding 2: Home Retry uses the same guarded commit', () => {
+  describe('Home Retry uses the same guarded commit', () => {
     it('a Retry read begun as U never puts U\'s rows back after a sign-out', async () => {
       const sdk = fakeSdk({ user: U })
       const app = fakeApp(sdk)
@@ -519,11 +483,7 @@ describe('T222 fake-SDK orderings', () => {
     })
   })
 
-})
-
-describe('T223 orderings', () => {
-
-  describe('finding 1: every Home writer is guarded', () => {
+  describe('every Home writer is guarded', () => {
     it('an owner refresh or agreement follow-up begun before a switch never restores the old rows', async () => {
       const sdk = fakeSdk({ user: U })
       const app = fakeApp(sdk)
@@ -546,8 +506,24 @@ describe('T223 orderings', () => {
       expect(app.contracts).toEqual([])
       app.unsubscribe()
     })
-  })
 
+    it('works with no Web Locks or coordination storage, and tells no session from a failed read', async () => {
+      expect(globalThis.navigator?.locks).toBeUndefined()
+      const sdk = fakeSdk()
+      const app = fakeApp(sdk)
+      // No session: an ok live read, so the empty anonymous state publishes.
+      expect(await app.commit()).toBe('published')
+      expect(app.auth).toEqual({ status: 'anonymous', email: null, userId: null })
+      expect(app.error).toBeNull()
+      // A signed-in owner whose live read fails is not taken as "nobody".
+      sdk.install(U)
+      sdk.readFails = true
+      expect(await app.commit()).toBe('failed')
+      expect(app.published).toEqual([])
+      expect([...storage.keys()]).toEqual([])
+      app.unsubscribe()
+    })
+  })
 })
 
 describe('createCounterpartOtpFlow: the code stays on the address it was sent to (T220 must-fix 2)', () => {
