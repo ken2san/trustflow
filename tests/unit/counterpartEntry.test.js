@@ -256,6 +256,11 @@ describe('App wiring (source checks)', () => {
     expect(signedIn).toMatch(/const state = await getAuthState\(\);\s+setAuth\(state\);\s+setView\('home'\);\s+await refreshContracts\(\);/)
   })
 
+  it('owner sign-out shows a failure and clears nothing; success advances the epoch (Codex T226)', () => {
+    const signOut = block('const handleSignOut = useCallback', '}, [addToast]);')
+    expect(signOut).toMatch(/const \{ error \} = await signOutEarner\(\);\s+if \(error\) \{\s+addToast\('Could not sign out'[^;]*;\s+return;\s+\}\s+ownerEpochRef\.current \+= 1;\s+setAuth\(\{ status: 'anonymous'/)
+  })
+
   it('owner auth is back to its pre-Row-10 code: no lock, marker or gate', () => {
     const boundary = block('useEffect(() => subscribeAppAuthBoundary({', '}), []);')
     expect(boundary).toMatch(/getRememberedEmail: recallEarnerEmail,\s+setAuth,\s+clearOwnerState: \(\) => \{/)
@@ -275,11 +280,6 @@ describe('App wiring (source checks)', () => {
     expect(app).not.toMatch(/counterpartAccount|counterpartAuthBusy|counterpartSessionRef|subscribeAuthOperations/)
     // SignInView still verifies through verifySignInCode on the shared client.
     expect(app).toMatch(/const result = await verifySignInCode\(email, code\);\s+if \(result\.user\) await handleSignedIn\(\);/)
-  })
-
-  it('leaves the owner sign-out handler as it was', () => {
-    expect(block('const handleSignOut = useCallback', '}, [addToast]);'))
-      .toMatch(/^const handleSignOut = useCallback\(async \(\) => \{\s+await signOutEarner\(\);\s+setAuth\(\{ status: 'anonymous'/)
   })
 
   it('does not mount the issuance panel or bind the invite into an issue call', () => {

@@ -483,8 +483,16 @@ const App = () => {
     addToast('Signed in', 'Your contracts are back.', 'success');
   }, [refreshContracts, addToast]);
 
+  // A resolved SDK error means the session is still held: say so, and clear
+  // nothing. On success the epoch advances here too, so a Retry or refresh
+  // begun before the sign-out can never republish the old rows.
   const handleSignOut = useCallback(async () => {
-    await signOutEarner();
+    const { error } = await signOutEarner();
+    if (error) {
+      addToast('Could not sign out', 'This browser still holds your session. Try again in a moment.', 'error');
+      return;
+    }
+    ownerEpochRef.current += 1;
     setAuth({ status: 'anonymous', email: null, userId: null });
     setMyContracts([]);
     setAgreement(prev => (prev?.source === 'owner' ? null : prev));

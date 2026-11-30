@@ -247,6 +247,14 @@ describe('owner flows without Web Locks', () => {
     expect([...store.keys()].filter(k => k.startsWith('tf_auth_'))).toEqual([])
   })
 
+  it('returns a resolved SDK sign-out error, which keeps the session (Codex T226)', async () => {
+    const error = Object.assign(new Error('server error'), { status: 500 })
+    auth.signOut.mockResolvedValueOnce({ error })
+    expect(await signOutEarner()).toEqual({ error })
+    auth.signOut.mockResolvedValueOnce({ error: null })
+    expect(await signOutEarner()).toEqual({ error: null })
+  })
+
   it('a thrown SDK sign-out still propagates, so the owner sign-out stops at it', async () => {
     auth.signOut.mockRejectedValueOnce(new Error('boom'))
     await expect(signOutEarner()).rejects.toThrow('boom')

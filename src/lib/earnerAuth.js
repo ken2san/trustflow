@@ -267,11 +267,18 @@ export async function getAuthState() {
  * revokes every refresh token the account holds — signing out of a borrowed
  * laptop would also sign the Earner out of their own phone, mid-contract, with
  * no explanation. Signing out here means this browser.
+ *
+ * supabase-js reports most failures as a resolved `{ error }` and then keeps
+ * the session (and emits no SIGNED_OUT), so the error is returned for the
+ * caller to show. A throw still propagates.
+ *
+ * @returns {Promise<{ error: Error|null }>}
  */
 export async function signOutEarner() {
   forgetEarnerEmail()
-  if (!supabase) return
-  await supabase.auth.signOut({ scope: 'local' })
+  if (!supabase) return { error: null }
+  const { error } = (await supabase.auth.signOut({ scope: 'local' })) ?? {}
+  return { error: error ?? null }
 }
 
 // ── Turning a raw Auth error into something that says what to do ───────────
