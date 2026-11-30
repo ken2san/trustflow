@@ -7,6 +7,7 @@ const auth = {
   getUser: vi.fn(),
   refreshSession: vi.fn(),
   signOut: vi.fn(),
+  updateUser: vi.fn(),
 }
 vi.mock('../../src/lib/supabase.js', () => ({ supabase: { auth } }))
 
@@ -21,16 +22,12 @@ globalThis.localStorage = {
 const {
   requestSignInCode, verifySignInCode, getAuthState, signOutEarner,
   rememberEarnerEmail, recallEarnerEmail, isEarnerVerified,
+  requestEarnerVerification, verifyEarnerOtp, readLiveUser,
 } = await import('../../src/lib/earnerAuth.js')
-
-// A sign-in runs only under the browser-wide Web Lock (earnerAuth's session
-// write boundary), so the tests provide one that is always granted.
-const grantedLocks = { request: (_name, _opts, cb) => Promise.resolve().then(cb) }
 
 beforeEach(() => {
   store.clear()
   for (const fn of Object.values(auth)) fn.mockReset()
-  vi.stubGlobal('navigator', { locks: grantedLocks })
 })
 
 // ── Requesting a code ───────────────────────────────────────────────────────
@@ -134,12 +131,6 @@ describe('verifySignInCode', () => {
     expect((await verifySignInCode('me@example.com', '000000')).reason).toBe('invalid_code')
   })
 
-  it('is refused, and sends nothing, when this browser cannot take the session-write lock', async () => {
-    vi.stubGlobal('navigator', {})
-    expect(await verifySignInCode('me@example.com', '123456')).toEqual({ user: null, reason: 'busy' })
-    expect(auth.verifyOtp).not.toHaveBeenCalled()
-  })
-
   it('does not remember an address that failed to sign in', async () => {
     auth.verifyOtp.mockResolvedValue({ data: null, error: { status: 403, message: 'Invalid token' } })
     await verifySignInCode('typo@example.com', '000000')
@@ -226,17 +217,52 @@ describe('signOutEarner', () => {
     expect(auth.signOut).toHaveBeenCalled()
     expect(recallEarnerEmail()).toBeNull()
   })
+})
 
-  it('reports whether the SDK signed out, instead of dropping its error', async () => {
-    auth.signOut.mockResolvedValueOnce({ error: null })
-    expect(await signOutEarner()).toEqual({ ok: true })
-    auth.signOut.mockResolvedValueOnce({ error: { message: 'network' } })
-    expect(await signOutEarner()).toEqual({ ok: false })
-    expect(auth.signOut).toHaveBeenLastCalledWith({ scope: 'local' })
+// Row 10 design v2 (T297): owner sign-in, sign-out and the email claim are
+// back to their pre-Row-10 code, so they need no Web Locks or coordination
+// storage. vitest's node environment has no navigator.locks, as some
+// browsers do not.
+describe('owner flows without Web Locks', () => {
+  it('runs in an environment with no navigator.locks', () => {
+    expect(globalThis.navigator?.locks).toBeUndefined()
   })
 
-  it('still lets a thrown SDK sign-out propagate, so the owner sign-out stops at it', async () => {
+  it('signs in, claims an email and signs out, each straight to the SDK', async () => {
+    auth.verifyOtp.mockResolvedValueOnce({ data: { user: { id: 'u', email: 'me@example.com' } }, error: null })
+    expect(await verifySignInCode('me@example.com', '123456')).toEqual({ user: { id: 'u', email: 'me@example.com' }, reason: null })
+
+    auth.updateUser.mockResolvedValueOnce({ error: null })
+    expect(await requestEarnerVerification('me@example.com')).toEqual({ error: null })
+    expect(auth.updateUser).toHaveBeenCalledWith({ email: 'me@example.com' })
+
+    auth.verifyOtp.mockResolvedValueOnce({ data: { user: { id: 'u' } }, error: null })
+    expect(await verifyEarnerOtp('me@example.com', ' 654321 ')).toEqual({ user: { id: 'u' }, error: null })
+    expect(auth.verifyOtp).toHaveBeenLastCalledWith({ email: 'me@example.com', token: '654321', type: 'email_change' })
+
+    auth.signOut.mockResolvedValueOnce({ error: null })
+    await signOutEarner()
+    expect(auth.signOut).toHaveBeenCalledWith({ scope: 'local' })
+    // Nothing but the remembered address is kept in storage.
+    expect([...store.keys()].filter(k => k.startsWith('tf_auth_'))).toEqual([])
+  })
+
+  it('a thrown SDK sign-out still propagates, so the owner sign-out stops at it', async () => {
     auth.signOut.mockRejectedValueOnce(new Error('boom'))
     await expect(signOutEarner()).rejects.toThrow('boom')
+  })
+})
+
+describe('readLiveUser', () => {
+  it('reads the live user, and tells "no session" from a failed read', async () => {
+    auth.getUser.mockResolvedValueOnce({ data: { user: { id: 'u' } }, error: null })
+    expect(await readLiveUser()).toEqual({ ok: true, user: { id: 'u' } })
+    const missing = Object.assign(new Error('Auth session missing!'), { name: 'AuthSessionMissingError' })
+    auth.getUser.mockResolvedValueOnce({ data: { user: null }, error: missing })
+    expect(await readLiveUser()).toEqual({ ok: true, user: null })
+    auth.getUser.mockResolvedValueOnce({ data: null, error: new Error('network') })
+    expect(await readLiveUser()).toEqual({ ok: false, user: null })
+    auth.getUser.mockRejectedValueOnce(new Error('boom'))
+    expect(await readLiveUser()).toEqual({ ok: false, user: null })
   })
 })

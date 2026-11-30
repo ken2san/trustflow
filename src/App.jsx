@@ -64,11 +64,11 @@ import { logEvent, EVENT_TYPES, fetchContractEvents } from './lib/eventLog.js';
 import { downloadAuditTrail } from './lib/auditExport.js';
 import { downloadGuestRecord } from './lib/guestRecordExport.js';
 import { loadRuntimeSnapshot, restorableView, saveRuntimeSnapshot } from './lib/runtimeState.js';
-import { currentActorIdentity } from './lib/identity.js';
+import { currentActorIdentity, ensureActorIdentity } from './lib/identity.js';
 import { createContract, listContracts, inviteUrlFor, fetchInvite, acceptInvite, fetchGuestEvidence, deleteDraftContract, reissueGuestAccess, guestAccessUrlFor, shownTermsDigest } from './lib/contracts.js';
 import { canShowOwnerCredentials, subscribeAppAuthBoundary } from './lib/entryCredentials.js';
 import {
-  canShowCounterpartEntry, createIdentityEpochTracker, commitGuardedSession, gateAppAuthPublish,
+  canShowCounterpartEntry, createIdentityEpochTracker, commitGuardedSession,
 } from './lib/counterpartEntry.js';
 import { supabase } from './lib/supabase.js';
 import { storeGuestAccessToken, listGuestAgreementIds, getGuestAgreementLabel } from './lib/guestSession.js';
@@ -79,7 +79,7 @@ import {
 import {
   requestEarnerVerification, verifyEarnerOtp, isEarnerVerified,
   requestSignInCode, verifySignInCode, getAuthState, signOutEarner,
-  recallEarnerEmail, describeAuthError, readLiveUser, whenAuthSettled, ensureClaimSession,
+  recallEarnerEmail, describeAuthError, readLiveUser,
 } from './lib/earnerAuth.js';
 
 
@@ -212,8 +212,8 @@ const App = () => {
   const [myContracts, setMyContracts] = useState([]);
   const [contractsLoading, setContractsLoading] = useState(true);
   const [contractsError, setContractsError] = useState(null);
-  // Advances whenever owner rows are cleared for a sign-out or account change
-  // (the App auth boundary clears them). A
+  // Advances on every sign-in, sign-out or account change (the identity
+  // tracker below, and the App auth boundary when it clears owner rows). A
   // session snapshot that began under an older epoch must not publish, or it
   // could restore the previous account's rows, invite tokens included.
   const ownerEpochRef = useRef(0);
@@ -276,7 +276,7 @@ const App = () => {
   // epoch is checked again at the write. Otherwise it reads again; after three
   // tries it fails closed with no rows. Every other writer of the Home rows
   // (Retry, refresh after sign-in or delete, the agreement follow-up) uses the
-  // same commit, which also waits for any pending session write to be decided.
+  // same commit. It needs no lock or storage, so it works in every browser.
   useEffect(() => {
     const tracker = createIdentityEpochTracker(() => { ownerEpochRef.current += 1; });
     const { data } = supabase?.auth?.onAuthStateChange?.((event, session) => tracker.observe(event, session)) ?? {};
@@ -286,7 +286,6 @@ const App = () => {
   const commitGuarded = useCallback((isAlive, onPublished) => commitGuardedSession({
     getEpoch: () => ownerEpochRef.current,
     isAlive,
-    waitSettled: whenAuthSettled,
     getAuthState,
     listContracts,
     readLiveUser,
@@ -476,8 +475,9 @@ const App = () => {
   }, []);
 
   // Signing in or out swaps which rows RLS will return, so both re-read.
-  // The account is published by the guarded commit, once its session is decided.
   const handleSignedIn = useCallback(async () => {
+    const state = await getAuthState();
+    setAuth(state);
     setView('home');
     await refreshContracts();
     addToast('Signed in', 'Your contracts are back.', 'success');
@@ -516,13 +516,7 @@ const App = () => {
     authClient: supabase?.auth,
     getAuth: () => authRef.current,
     getRememberedEmail: recallEarnerEmail,
-    // A new signed-in identity is never published straight from the event:
-    // it may be a tentative session. Show no account and re-read (guarded).
-    setAuth: (next) => {
-      const { auth: shown, recommit } = gateAppAuthPublish(next);
-      setAuth(shown);
-      if (recommit) Promise.resolve().then(refreshContracts);
-    },
+    setAuth,
     clearOwnerState: () => {
       ownerEpochRef.current += 1;
       setMyContracts([]);
@@ -531,7 +525,7 @@ const App = () => {
         setView(v => (v === 'agreement' ? 'home' : v));
       }
     },
-  }), [refreshContracts]);
+  }), []);
 
   const handleBYOCStart = useCallback(() => {
     // It used to reserve a client-side UUID here. Nothing reads it: the
@@ -894,12 +888,7 @@ const App = () => {
       // account, so there has to be one. It is created here rather than on
       // load, which is the only place a captcha challenge can honestly appear:
       // the person is in front of a form they chose to fill in.
-      const identity = await ensureClaimSession(captchaToken);
-      if (identity.source === 'busy') {
-        setOtpError('Another sign-in step is running in this browser. Try again in a moment.');
-        setOtpStage('idle');
-        return;
-      }
+      const identity = await ensureActorIdentity(captchaToken);
       if (identity.source !== 'supabase-auth') {
         // Three different causes, and they must not share a sentence: no
         // challenge was shown because this build has none, a challenge was

@@ -14,7 +14,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 const signInWithOtp = vi.fn()
 const getUser = vi.fn()
 // A fake SDK (fakeSdk below) installs its own auth client here, so the real
-// earnerAuth session-write boundary runs against it.
+// earnerAuth helpers (readLiveUser, signOutEarner) run against it.
 let activeAuth = null
 
 vi.mock('../../src/lib/supabase.js', () => {
@@ -32,8 +32,8 @@ vi.mock('../../src/lib/supabase.js', () => {
   }
 })
 
-// localStorage shared by every "tab" (module instance) in this file, so a
-// reload or another tab sees the same pending-write marker and blocked sessions.
+// vitest runs in the node environment, so localStorage has to be provided
+// (earnerAuth remembers the owner's address there).
 const storage = new Map()
 globalThis.localStorage = {
   getItem: k => (storage.has(k) ? storage.get(k) : null),
@@ -41,49 +41,12 @@ globalThis.localStorage = {
   removeItem: k => storage.delete(k),
 }
 
-// A fake Web Locks API shared by every "tab": FIFO, with query(). `deny`
-// makes request() fail as a refused or timed-out lock does.
-const LOCK = 'trustflow-auth-session-write'
-const lockState = { queue: [], holder: null, deny: false }
-const grantLock = () => {
-  if (!lockState.holder && lockState.queue.length) { lockState.holder = lockState.queue.shift(); lockState.holder.run() }
-}
-const fakeLocks = {
-  request: (name, opts, cb) => {
-    if (lockState.deny) return Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
-    return new Promise((resolve, reject) => {
-      const entry = { run: () => Promise.resolve().then(cb).then(resolve, reject).finally(() => { lockState.holder = null; grantLock() }) }
-      lockState.queue.push(entry)
-      grantLock()
-    })
-  },
-  query: async () => ({ held: lockState.holder ? [{ name: LOCK }] : [], pending: [] }),
-}
-// Another tab takes the lock; returns its release.
-const otherTabHoldsLock = () => {
-  const entry = { run: () => {} }
-  lockState.queue.push(entry)
-  grantLock()
-  return () => { if (lockState.holder === entry) { lockState.holder = null; grantLock() } }
-}
-
 const {
   canShowCounterpartEntry, counterpartAccountFromUser, c3Advisory,
   createCounterpartOtpFlow, loadSessionSnapshot,
-  commitGuardedSession, createIdentityEpochTracker, gateAppAuthPublish,
+  commitGuardedSession, createIdentityEpochTracker,
 } = await import('../../src/lib/counterpartEntry.js')
-const {
-  readLiveUser, verifySignInCode, signOutEarner,
-  isAuthOperationPending, isBlockedSession, sessionKeyOf, whenAuthSettled,
-  ensureClaimSession, requestEarnerVerification, verifyEarnerOtp,
-} = await import('../../src/lib/earnerAuth.js')
-
-// A second module instance of earnerAuth: another tab, or this tab after a
-// reload. It shares localStorage and the Web Locks, nothing in memory.
-async function anotherTab() {
-  vi.resetModules()
-  return import('../../src/lib/earnerAuth.js')
-}
+const { readLiveUser, signOutEarner } = await import('../../src/lib/earnerAuth.js')
 const { default: InviteView } = await import('../../src/views/InviteView.jsx')
 const { default: CounterpartEntrySection, CounterpartEntryForm } = await import('../../src/components/CounterpartEntrySection.jsx')
 
@@ -108,10 +71,6 @@ beforeEach(() => {
   getUser.mockReset()
   activeAuth = null
   storage.clear()
-  lockState.queue = []
-  lockState.holder = null
-  lockState.deny = false
-  vi.stubGlobal('navigator', { locks: fakeLocks })
 })
 
 afterEach(() => {
@@ -153,20 +112,6 @@ describe('counterpartAccountFromUser and c3Advisory', () => {
     expect(c3Advisory({ ...verified, email: 'other@example.com' }, PREVIEW.invited_hirer_email)).toBe('mismatch')
     expect(c3Advisory({ ...verified, status: 'unconfirmed' }, PREVIEW.invited_hirer_email)).toBe('unknown')
     expect(c3Advisory(verified, null)).toBe('unknown')
-  })
-})
-
-describe('readLiveUser', () => {
-  it('readLiveUser reads the live user, and tells "no session" from a failed read', async () => {
-    getUser.mockResolvedValue({ data: { user: { id: USER } }, error: null })
-    expect(await readLiveUser()).toEqual({ ok: true, user: { id: USER } })
-    const missing = Object.assign(new Error('Auth session missing!'), { name: 'AuthSessionMissingError' })
-    getUser.mockResolvedValue({ data: { user: null }, error: missing })
-    expect(await readLiveUser()).toEqual({ ok: true, user: null })
-    getUser.mockResolvedValue({ data: null, error: new Error('network') })
-    expect(await readLiveUser()).toEqual({ ok: false, user: null })
-    getUser.mockRejectedValue(new Error('boom'))
-    expect(await readLiveUser()).toEqual({ ok: false, user: null })
   })
 })
 
@@ -291,7 +236,6 @@ describe('App wiring (source checks)', () => {
     expect(boot.indexOf('tracker.observe')).toBeLessThan(boot.indexOf('commitGuarded(() => alive)'))
     expect(app).toMatch(/onRetry=\{refreshContracts\}/)
     expect(block('const refreshContracts', '}, [commitGuarded]);')).toMatch(/return commitGuarded\(\(\) => true\);/)
-    expect(boot).toMatch(/waitSettled: whenAuthSettled,/)
     expect(app).toMatch(/clearOwnerState: \(\) => \{\s+ownerEpochRef\.current \+= 1;/)
   })
 
@@ -307,33 +251,29 @@ describe('App wiring (source checks)', () => {
     expect(follow).toMatch(/await commitGuarded\(\(\) => true, \(published\) => \{ snap = published; \}\);/)
     expect(follow).toMatch(/const fresh = snap\?\.contracts\.find/)
     expect(follow).toMatch(/if \(ownerEpochRef\.current !== epoch\) return;[\s\S]*setAgreement\(prev =>/)
-    // Sign-in publishes through the commit, not from an unguarded read.
+    // Sign-in sets the account as before Row 10; its rows come from the commit.
     const signedIn = block('const handleSignedIn = useCallback', '}, [refreshContracts, addToast]);')
-    expect(signedIn).toMatch(/await refreshContracts\(\);/)
-    expect(signedIn).not.toMatch(/getAuthState|setAuth/)
+    expect(signedIn).toMatch(/const state = await getAuthState\(\);\s+setAuth\(state\);\s+setView\('home'\);\s+await refreshContracts\(\);/)
   })
 
-  it('T223: App never publishes a new signed-in identity straight from an auth event', () => {
-    const boundary = block('useEffect(() => subscribeAppAuthBoundary({', '}), [refreshContracts]);')
-    expect(boundary).toMatch(/const \{ auth: shown, recommit \} = gateAppAuthPublish\(next\);\s+setAuth\(shown\);\s+if \(recommit\) Promise\.resolve\(\)\.then\(refreshContracts\);/)
-    expect(gateAppAuthPublish({ status: 'signed_in', email: 'v@example.com', userId: 'user-v' }))
-      .toEqual({ auth: { status: 'anonymous', email: null, userId: null }, recommit: true })
-    const expired = { status: 'expired', email: 'u@example.com', userId: null }
-    expect(gateAppAuthPublish(expired)).toEqual({ auth: expired, recommit: false })
-  })
-
-  it('T223: the email claim creates its session inside the session-write boundary', () => {
-    expect(app).not.toMatch(/ensureActorIdentity\(captchaToken|import \{[^}]*ensureActorIdentity/)
-    expect(app).toMatch(/const identity = await ensureClaimSession\(captchaToken\);\s+if \(identity\.source === 'busy'\)/)
+  it('owner auth is back to its pre-Row-10 code: no lock, marker or gate', () => {
+    const boundary = block('useEffect(() => subscribeAppAuthBoundary({', '}), []);')
+    expect(boundary).toMatch(/getRememberedEmail: recallEarnerEmail,\s+setAuth,\s+clearOwnerState: \(\) => \{/)
+    expect(app).toMatch(/const identity = await ensureActorIdentity\(captchaToken\);\s+if \(identity\.source !== 'supabase-auth'\)/)
     expect(app).toMatch(/await requestEarnerVerification\(/)
     expect(app).toMatch(/await verifyEarnerOtp\(/)
+    expect(app).not.toMatch(/ensureClaimSession|gateAppAuthPublish|whenAuthSettled|isAuthOperationPending/)
+    for (const file of ['src/App.jsx', 'src/lib/earnerAuth.js', 'src/lib/counterpartEntry.js', 'src/lib/counterpartAuth.js', 'src/components/CounterpartEntrySection.jsx']) {
+      const src = readFileSync(file, 'utf8')
+      expect(src, file).not.toMatch(/navigator\.locks|tf_auth_write_pending|tf_auth_blocked_sessions|runAuthOperation/)
+    }
   })
 
   it('keys the section, and so its private client, to the invite', () => {
     expect(app).toMatch(/const counterpartInviteKey = showCounterpartEntry \? inviteData\.contract_id : null;/)
     expect(app).toMatch(/<CounterpartEntrySection\s+key=\{counterpartInviteKey\}\s+invitedEmail=\{inviteData\?\.invited_hirer_email \?\? null\}\s+captchaToken=\{captchaToken\}/)
     expect(app).not.toMatch(/counterpartAccount|counterpartAuthBusy|counterpartSessionRef|subscribeAuthOperations/)
-    // SignInView still verifies through verifySignInCode, now inside the boundary.
+    // SignInView still verifies through verifySignInCode on the shared client.
     expect(app).toMatch(/const result = await verifySignInCode\(email, code\);\s+if \(result\.user\) await handleSignedIn\(\);/)
   })
 
@@ -361,9 +301,8 @@ const tick = () => new Promise(r => setTimeout(r, 0))
 const U = { id: 'user-u', is_anonymous: false, email: 'u@example.com', email_confirmed_at: 't' }
 const V = { id: 'user-v', is_anonymous: false, email: 'v@example.com', email_confirmed_at: 't' }
 
-// A fake auth client that behaves like supabase-js where it matters, driven
-// through the real earnerAuth boundary (verifySignInCode, signOutEarner,
-// readLiveUser, the email claim):
+// A fake shared auth client that behaves like supabase-js where it matters,
+// driven through the real earnerAuth helpers (signOutEarner, readLiveUser):
 // - every sign-in creates a new session with its own `session_id` claim in
 //   the access token; a token refresh keeps it;
 // - verifyOtp waits for the network, then saves its session over whatever is
@@ -471,7 +410,6 @@ function fakeApp(sdk) {
   const publishRows = (contracts) => { app.contracts = contracts; app.published.push(...contracts.map(c => c.id)) }
   app.commit = (opts = {}) => commitGuardedSession({
     getEpoch: () => app.epoch,
-    waitSettled: whenAuthSettled,
     getAuthState: sdk.getAuthState,
     listContracts: sdk.listContracts,
     readLiveUser,
@@ -485,11 +423,6 @@ function fakeApp(sdk) {
 const settle = async () => { for (let i = 0; i < 20; i += 1) await tick() }
 
 describe('T222 fake-SDK orderings', () => {
-  afterEach(async () => {
-    await settle()
-    // No test may leave a session write pending: the boundary is module state.
-    expect(isAuthOperationPending()).toBe(false)
-  })
 
   describe('finding 1: rows and their publication are bound to the confirmed user', () => {
     it('rejects rows owned by someone else even when both auth reads name the same user', async () => {
@@ -586,98 +519,9 @@ describe('T222 fake-SDK orderings', () => {
     })
   })
 
-  describe('finding 3: one session-write boundary for this browser', () => {
-    it('if the stale session cannot be removed it is blocked by its exact key, and guarded reads refuse it', async () => {
-      const sdk = fakeSdk()
-      const app = fakeApp(sdk)
-      const releaseVerify = sdk.hold('verify')
-      const verifying = verifySignInCode('u@example.com', '12345678') // e.g. SignInView
-      await tick()
-      sdk.install(V)
-      sdk.signOutError = true
-      releaseVerify()
-      expect(await verifying).toEqual({ user: null, reason: 'superseded' })
-      expect(sdk.session).toMatchObject({ id: 'user-u' })
-      const stale = sessionKeyOf(sdk.current)
-      expect(isBlockedSession(stale)).toBe(true)
-      expect(await readLiveUser()).toEqual({ ok: false, user: null })
-      expect(await app.commit()).toBe('failed')
-      expect(app.published).toEqual([])
-      // A new sign-in for the same account is a different session: not blocked.
-      sdk.install(U)
-      expect(isBlockedSession(sessionKeyOf(sdk.current))).toBe(false)
-      expect((await readLiveUser()).user).toMatchObject({ id: 'user-u' })
-      // A successful sign-out leaves nothing to block.
-      sdk.signOutError = false
-      await signOutEarner()
-      expect(isBlockedSession(stale)).toBe(false)
-      app.unsubscribe()
-    })
-
-    it('a replay of the session that was already there (tab focus, refresh) does not overtake a verify', async () => {
-      const anon = { id: 'anon-x', is_anonymous: true, email: null }
-      const sdk = fakeSdk({ user: anon })
-      const releaseVerify = sdk.hold('verify')
-      const verifying = verifySignInCode('u@example.com', '12345678')
-      await settle()
-      sdk.reemit('SIGNED_IN') // the SDK re-announces the unchanged session
-      sdk.reemit('TOKEN_REFRESHED')
-      releaseVerify()
-      expect((await verifying).user.id).toBe('user-u')
-      expect(sdk.session).toMatchObject({ id: 'user-u' })
-      await signOutEarner()
-    })
-
-    it('a new session for the start account, or a sign-out and back, is a change, not a replay', async () => {
-      const sdk = fakeSdk({ user: U })
-      let releaseVerify = sdk.hold('verify')
-      let verifying = verifySignInCode('w@example.com', '12345678')
-      await settle()
-      sdk.install(U) // the same account, signed in again elsewhere: a new session
-      releaseVerify()
-      expect(await verifying).toEqual({ user: null, reason: 'superseded' })
-      expect(sdk.session).toBeNull()
-
-      sdk.install(U)
-      releaseVerify = sdk.hold('verify')
-      verifying = verifySignInCode('w@example.com', '12345678')
-      await settle()
-      sdk.install(null) // signed out elsewhere ...
-      sdk.install(U) // ... and back in as the start account
-      releaseVerify()
-      expect(await verifying).toEqual({ user: null, reason: 'superseded' })
-      expect(sdk.session).toBeNull()
-    })
-
-    it('a thrown SDK sign-out still rejects for the owner, and the queue keeps going', async () => {
-      const sdk = fakeSdk({ user: U })
-      sdk.signOutThrows = true
-      await expect(signOutEarner()).rejects.toThrow('signOut failed')
-      sdk.signOutThrows = false
-      expect(await signOutEarner()).toEqual({ ok: true })
-    })
-
-    it('across tabs: with Web Locks, a write waits for another tab that holds the lock', async () => {
-      const sdk = fakeSdk()
-      const releaseOtherTab = otherTabHoldsLock()
-      const verifyOtp = vi.spyOn(sdk.auth, 'verifyOtp')
-      const pending = verifySignInCode('u@example.com', '12345678')
-      await settle()
-      expect(verifyOtp).not.toHaveBeenCalled()
-      expect(isAuthOperationPending()).toBe(true)
-      releaseOtherTab()
-      expect((await pending).user.id).toBe('user-u')
-      await signOutEarner()
-    })
-  })
-
 })
 
 describe('T223 orderings', () => {
-  afterEach(async () => {
-    await settle()
-    expect(isAuthOperationPending()).toBe(false)
-  })
 
   describe('finding 1: every Home writer is guarded', () => {
     it('an owner refresh or agreement follow-up begun before a switch never restores the old rows', async () => {
@@ -704,181 +548,6 @@ describe('T223 orderings', () => {
     })
   })
 
-  describe('finding 2: a tentative session drives nothing until it is decided', () => {
-    it('a live read that began while a write was deciding is not a confirmation, even if it ends after', async () => {
-      const sdk = fakeSdk()
-      const releaseVerify = sdk.hold('verify')
-      const verifying = verifySignInCode('u@example.com', '12345678')
-      await settle()
-      const releaseRead = sdk.hold('read')
-      const reading = readLiveUser() // reads "no session" before the save ...
-      await settle()
-      releaseVerify() // ... and answers only after U was saved
-      expect((await verifying).user.id).toBe('user-u')
-      releaseRead()
-      expect(await reading).toEqual({ ok: false, user: null })
-      expect((await readLiveUser()).user).toMatchObject({ id: 'user-u' })
-      await signOutEarner()
-    })
-
-    it('cleanup removes only the exact session it rejected, never a newer one', async () => {
-      const sdk = fakeSdk()
-      const releaseStart = sdk.hold('session')
-      const releaseCleanupRead = sdk.hold('session')
-      releaseStart() // the write's own start read passes
-      const releaseVerify = sdk.hold('verify')
-      const verifying = verifySignInCode('u@example.com', '12345678')
-      await settle()
-      sdk.install(V)
-      releaseVerify() // U saved over V; cleanup now reads the current session
-      await settle()
-      const stale = sessionKeyOf(sdk.current)
-      const W = { id: 'user-w', is_anonymous: false, email: 'w@example.com', email_confirmed_at: 't' }
-      sdk.install(W) // yet another sign-in lands before cleanup reads
-      releaseCleanupRead()
-      expect(await verifying).toEqual({ user: null, reason: 'superseded' })
-      expect(sdk.session).toMatchObject({ id: 'user-w' }) // W was not signed out
-      expect(isBlockedSession(stale)).toBe(true)
-      expect(isBlockedSession(sessionKeyOf(sdk.current))).toBe(false)
-      await signOutEarner()
-    })
-
-    it('after failed cleanup, a reload or another tab still refuses that session', async () => {
-      const sdk = fakeSdk()
-      const releaseVerify = sdk.hold('verify')
-      const verifying = verifySignInCode('u@example.com', '12345678')
-      await tick()
-      sdk.install(V)
-      sdk.signOutError = true
-      releaseVerify()
-      expect((await verifying).reason).toBe('superseded')
-      expect(sdk.session).toMatchObject({ id: 'user-u' })
-      const reloaded = await anotherTab() // nothing in memory carries over
-      expect(reloaded.isBlockedSession(sessionKeyOf(sdk.current))).toBe(true)
-      expect(await reloaded.readLiveUser()).toEqual({ ok: false, user: null })
-      sdk.signOutError = false
-      await reloaded.signOutEarner()
-    })
-
-    it('a writer that died mid-verify (reload, crash) is resolved fail-closed by the next reader', async () => {
-      const sdk = fakeSdk()
-      // The dead tab's marker: it started with no session, and the SDK saved
-      // U before the tab could classify it. Nobody holds the lock now.
-      storage.set('tf_auth_write_pending', JSON.stringify({ tab: 'dead-tab', nonce: 'n1', at: Date.now(), start: null }))
-      sdk.install(U)
-      expect(isAuthOperationPending()).toBe(true)
-      expect(await readLiveUser()).toEqual({ ok: false, user: null })
-      expect(isBlockedSession(sessionKeyOf(sdk.current))).toBe(true)
-      expect(storage.has('tf_auth_write_pending')).toBe(false)
-      expect(isAuthOperationPending()).toBe(false)
-      // A marker whose writer still holds the lock is not touched.
-      const release = otherTabHoldsLock()
-      storage.set('tf_auth_write_pending', JSON.stringify({ tab: 'live-tab', nonce: 'n2', at: Date.now(), start: null }))
-      sdk.install(V)
-      expect(await readLiveUser()).toEqual({ ok: false, user: null })
-      expect(isBlockedSession(sessionKeyOf(sdk.current))).toBe(false)
-      storage.delete('tf_auth_write_pending')
-      release()
-      expect((await readLiveUser()).user).toMatchObject({ id: 'user-v' })
-    })
-
-    it('where the browser cannot say who holds the lock, only an expired marker is resolved', async () => {
-      const sdk = fakeSdk({ user: U })
-      vi.stubGlobal('navigator', { locks: { request: fakeLocks.request } }) // no query()
-      const start = sessionKeyOf(sdk.current)
-      storage.set('tf_auth_write_pending', JSON.stringify({ tab: 'other', nonce: 'n3', at: Date.now(), start }))
-      sdk.install(V)
-      expect(await readLiveUser()).toEqual({ ok: false, user: null }) // still pending
-      expect(isBlockedSession(sessionKeyOf(sdk.current))).toBe(false)
-      storage.set('tf_auth_write_pending', JSON.stringify({ tab: 'other', nonce: 'n4', at: Date.now() - 61_000, start }))
-      expect(await readLiveUser()).toEqual({ ok: false, user: null })
-      expect(isBlockedSession(sessionKeyOf(sdk.current))).toBe(true)
-      expect(isAuthOperationPending()).toBe(false)
-    })
-  })
-
-  describe('finding 3: no uncoordinated session writes', () => {
-    it('without Web Locks, or when the lock is not granted, a sign-in is refused and nothing is sent', async () => {
-      const sdk = fakeSdk()
-      const verifyOtp = vi.spyOn(sdk.auth, 'verifyOtp')
-      const anon = vi.spyOn(sdk.auth, 'signInAnonymously')
-      vi.stubGlobal('navigator', {})
-      expect(await verifySignInCode('u@example.com', '1')).toEqual({ user: null, reason: 'busy' })
-      expect(await ensureClaimSession(null)).toEqual({ actorId: null, source: 'busy' })
-      expect((await verifyEarnerOtp('u@example.com', '1')).error).toMatchObject({ code: 'auth_busy' })
-      vi.stubGlobal('navigator', { locks: fakeLocks })
-      lockState.deny = true
-      expect(await verifySignInCode('u@example.com', '1')).toEqual({ user: null, reason: 'busy' })
-      expect((await requestEarnerVerification('u@example.com')).error).toMatchObject({ code: 'auth_busy' })
-      expect(verifyOtp).not.toHaveBeenCalled()
-      expect(anon).not.toHaveBeenCalled()
-      // Signing out only removes a session, so it still runs.
-      sdk.install(U)
-      expect(await signOutEarner()).toEqual({ ok: true })
-      expect(sdk.session).toBeNull()
-    })
-  })
-
-  describe('finding 4: anonymous sign-in and the email claim are inside the boundary', () => {
-    it('an anonymous sign-in and a claim code queue behind a pending verify', async () => {
-      const sdk = fakeSdk()
-      const anon = vi.spyOn(sdk.auth, 'signInAnonymously')
-      const releaseVerify = sdk.hold('verify')
-      const verifying = verifySignInCode('u@example.com', '12345678')
-      const claim = ensureClaimSession('tok')
-      const claimVerify = verifyEarnerOtp('u@example.com', '22222222')
-      await settle()
-      expect(anon).not.toHaveBeenCalled()
-      releaseVerify()
-      expect((await verifying).user.id).toBe('user-u')
-      // U's session already exists, so no anonymous user is minted.
-      expect(await claim).toEqual({ actorId: 'user-u', source: 'supabase-auth' })
-      expect(anon).not.toHaveBeenCalled()
-      expect((await claimVerify).user.id).toBe('user-u')
-      await signOutEarner()
-    })
-
-    it('an anonymous sign-in overtaken by another tab is blocked and refused', async () => {
-      const sdk = fakeSdk()
-      const releaseAnon = sdk.hold('anon')
-      const claim = ensureClaimSession('tok')
-      await settle()
-      sdk.install(V) // another tab signs in while the anonymous sign-in is out
-      releaseAnon()
-      expect(await claim).toEqual({ actorId: null, source: 'busy' })
-      expect(sdk.session).toBeNull() // the anonymous session that overwrote V was removed
-    })
-
-    it('a claim overtaken by another sign-in reports superseded and its session is refused', async () => {
-      const anonUser = { id: 'anon-c', is_anonymous: true, email: null }
-      const sdk = fakeSdk({ user: anonUser })
-      const releaseVerify = sdk.hold('verify')
-      const claiming = verifyEarnerOtp('c@example.com', '12345678')
-      await settle()
-      sdk.install(V)
-      sdk.signOutError = true
-      releaseVerify()
-      expect(await claiming).toEqual({ user: null, error: expect.objectContaining({ code: 'auth_superseded' }) })
-      expect(isBlockedSession(sessionKeyOf(sdk.current))).toBe(true)
-      expect(await readLiveUser()).toEqual({ ok: false, user: null })
-      sdk.signOutError = false
-      await signOutEarner()
-    })
-
-    it('updateUser rewriting the session it started from is reported, without blocking that session', async () => {
-      const anonUser = { id: 'anon-d', is_anonymous: true, email: null }
-      const sdk = fakeSdk({ user: anonUser })
-      const releaseUpdate = sdk.hold('update')
-      const requesting = requestEarnerVerification('d@example.com')
-      await settle()
-      sdk.install(V)
-      releaseUpdate() // supabase-js saves its own (older) session back over V
-      expect((await requesting).error).toMatchObject({ code: 'auth_superseded' })
-      expect(sdk.session).toMatchObject({ id: 'anon-d' })
-      expect(isBlockedSession(sessionKeyOf(sdk.current))).toBe(false)
-      await signOutEarner()
-    })
-  })
 })
 
 describe('createCounterpartOtpFlow: the code stays on the address it was sent to (T220 must-fix 2)', () => {

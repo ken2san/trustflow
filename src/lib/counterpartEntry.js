@@ -120,21 +120,6 @@ export async function commitGuardedSession({
 }
 
 /**
- * What App's auth subscriber may publish for an auth event. Clearing (a
- * sign-out, or a change away from the shown owner) is always published at
- * once. A new signed-in identity is not: its session may be one a pending
- * write has not decided yet (supabase-js emits SIGNED_IN before the write can
- * classify it). App shows no account and re-reads through the guarded commit
- * instead, which waits for the decision.
- *
- * @returns {{ auth: object, recommit: boolean }}
- */
-export function gateAppAuthPublish(nextAuth) {
-  if (nextAuth?.status !== 'signed_in') return { auth: nextAuth, recommit: false }
-  return { auth: { status: 'anonymous', email: null, userId: null }, recommit: true }
-}
-
-/**
  * Records every identity transition App's own guarded loads must not outlive,
  * including a sign-in while App still shows anonymous (which the owner auth
  * boundary deliberately ignores). `bump` is called when the user id changes;
