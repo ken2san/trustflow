@@ -100,8 +100,8 @@ describe('Sign in and counterpart refuse to send without a fresh token', () => {
 
   it('App sign-in: the same rule, then the token straight into requestSignInCode', () => {
     const app = readFileSync('src/App.jsx', 'utf8')
-    const fn = app.slice(app.indexOf('const requestSignInCodeWithChallenge'), app.indexOf('}, [takeCaptchaToken]);'))
-    expect(fn).toMatch(/const \{ ok, token \} = takeTokenForSend\(takeCaptchaToken\);\s+if \(!ok\) return Promise\.resolve\(\{ ok: false, reason: 'captcha_failed' \}\);\s+return requestSignInCode\(email, token\);/)
+    const fn = app.slice(app.indexOf('const requestSignInCodeWithChallenge'), app.indexOf('}, [captcha]);'))
+    expect(fn).toMatch(/const \{ ok, token \} = takeTokenForSend\(captcha\.signin\.take\);\s+if \(!ok\) return Promise\.resolve\(\{ ok: false, reason: 'captcha_failed' \}\);\s+return requestSignInCode\(email, token\);/)
     expect(app).toMatch(/onRequestCode=\{requestSignInCodeWithChallenge\}/)
   })
 })
@@ -109,18 +109,27 @@ describe('Sign in and counterpart refuse to send without a fresh token', () => {
 describe('App wiring (source checks)', () => {
   const app = readFileSync('src/App.jsx', 'utf8')
 
-  it('uses the mount-bound holder; every widget is keyed; no raw token reaches a send', () => {
-    expect(app).toMatch(/createCaptchaTokenHolder\(\{\s+onChange: setCaptchaTokenState,\s+onSpent: \(\) => setCaptchaKey\(k => k \+ 1\),\s+\}\)/)
+  it('each screen has its own slot: widget, key, send and blocked state (Codex T232)', () => {
+    expect(app).toMatch(/createCaptchaSlots\(\['signin', 'byoc', 'counterpart'\]/)
     const widgets = app.match(/<CaptchaChallenge [^>]*\/>/g)
     expect(widgets).toHaveLength(3)
-    for (const w of widgets) expect(w).toMatch(/key=\{captchaKey\} onToken=\{setCaptchaToken\}/)
-    expect(app).not.toMatch(/requestSignInCode\(email, captchaToken\)|ensureActorIdentity\(captchaToken\)|captchaToken=\{captchaToken\}|takeCaptchaToken\(\)/)
+    for (const slot of ['signin', 'byoc', 'counterpart']) {
+      expect(widgets.filter(w => w.includes(`key={captchaView.${slot}.key} onToken={captcha.${slot}.set}`)), slot).toHaveLength(1)
+    }
+    // Each send takes from its own slot only.
+    expect(app).toMatch(/takeTokenForSend\(captcha\.signin\.take\)/)
+    expect(app).toMatch(/ensureActorIdentity\(captcha\.byoc\.take,/)
+    expect(app).toMatch(/takeCaptchaToken=\{captcha\.counterpart\.take\}/)
+    expect(app.match(/captcha\.(signin|byoc|counterpart)\.take/g)).toHaveLength(3)
+    expect(app).not.toMatch(/captchaKey|takeCaptchaToken\(\)|setCaptchaToken\b/)
   })
 
-  it('sign-in and counterpart buttons are gated; Send Invite is not (verified owners need no challenge)', () => {
-    expect(app.match(/sendBlocked=\{captchaPending\}/g)).toHaveLength(2)
+  it('sign-in and counterpart buttons are gated on their own slot; Send Invite is not', () => {
+    expect(app).toMatch(/<SignInView[\s\S]{0,600}sendBlocked=\{captchaPending\('signin'\)\}/)
+    expect(app).toMatch(/<CounterpartEntrySection[\s\S]{0,400}sendBlocked=\{captchaPending\('counterpart'\)\}/)
+    expect(app).toMatch(/const captchaPending = \(slot\) => captchaConfigured\(\) && !captchaView\[slot\]\.token;/)
     const button = app.slice(app.indexOf('onClick={handleSendInvite}'), app.indexOf("{otpStage === 'busy' ? 'Working…'"))
-    expect(button).not.toMatch(/captchaPending|captchaToken/)
+    expect(button).not.toMatch(/captchaPending|captchaView/)
   })
 
   it('the widget releases its own token on unmount', () => {
@@ -128,5 +137,46 @@ describe('App wiring (source checks)', () => {
     expect(w).toMatch(/const owner = \{\};/)
     expect(w).toMatch(/\(token\) => latest\.current\?\.\(token, owner\)/)
     expect(w).toMatch(/return \(\) => \{ alive = false; dispose\?\.\(\); latest\.current\?\.\(null, owner\); \};/)
+  })
+})
+
+describe('several widgets mounted at once (Codex T232)', () => {
+  it('a send spends only its own screen\'s token; others are untouched, and only its widget remounts', async () => {
+    const { createCaptchaSlots, takeTokenForSend } = await import('../../src/lib/captcha.js')
+    const tokens = { signin: null, byoc: null, counterpart: null }
+    const spent = []
+    const slots = createCaptchaSlots(['signin', 'byoc', 'counterpart'], {
+      onChange: (slot, t) => { tokens[slot] = t },
+      onSpent: (slot) => spent.push(slot),
+    })
+    const signInWidget = {}
+    const byocWidget = {}
+    // Sign in has solved its challenge; New contract (opened over it) has not.
+    slots.signin.set('tok-signin', signInWidget)
+    expect(tokens).toEqual({ signin: 'tok-signin', byoc: null, counterpart: null })
+
+    // BYOC's anonymous sign-up cannot spend Sign in's token.
+    expect(takeTokenForSend(slots.byoc.take)).toEqual({ ok: false, token: null })
+    expect(spent).toEqual([])
+
+    // A later token from the BYOC widget lands in BYOC's slot, not over Sign in's.
+    slots.byoc.set('tok-byoc', byocWidget)
+    expect(tokens).toEqual({ signin: 'tok-signin', byoc: 'tok-byoc', counterpart: null })
+
+    // Each send gets its own token, once, and remounts only its own widget.
+    expect(takeTokenForSend(slots.byoc.take)).toEqual({ ok: true, token: 'tok-byoc' })
+    expect(spent).toEqual(['byoc'])
+    expect(tokens.signin).toBe('tok-signin')
+    expect(takeTokenForSend(slots.signin.take)).toEqual({ ok: true, token: 'tok-signin' })
+    expect(spent).toEqual(['byoc', 'signin'])
+
+    // Closing New contract releases only its own widget's token.
+    slots.byoc.set('tok-byoc-2', byocWidget)
+    slots.signin.set('tok-signin-2', signInWidget)
+    slots.byoc.set(null, byocWidget)
+    expect(tokens).toEqual({ signin: 'tok-signin-2', byoc: null, counterpart: null })
+    // A widget clearing in a slot it never issued into owns nothing there.
+    slots.signin.set(null, byocWidget)
+    expect(tokens.signin).toBe('tok-signin-2')
   })
 })

@@ -273,7 +273,7 @@ describe('App wiring (source checks)', () => {
   it('owner auth is back to its pre-Row-10 code: no lock, marker or gate', () => {
     const boundary = block('useEffect(() => subscribeAppAuthBoundary({', '}), []);')
     expect(boundary).toMatch(/getRememberedEmail: recallEarnerEmail,\s+setAuth,\s+clearOwnerState: \(\) => \{/)
-    expect(app).toMatch(/const identity = await ensureActorIdentity\(takeCaptchaToken, \{ isCurrent: current \}\);\s+if \(stale\(\)\) return;\s+if \(identity\.source !== 'supabase-auth'\)/)
+    expect(app).toMatch(/const identity = await ensureActorIdentity\(captcha\.byoc\.take, \{ isCurrent: current \}\);\s+if \(stale\(\)\) return;\s+if \(identity\.source !== 'supabase-auth'\)/)
     expect(app).toMatch(/await requestEarnerVerification\(/)
     expect(app).toMatch(/await verifyEarnerOtp\(/)
     expect(app).not.toMatch(/ensureClaimSession|gateAppAuthPublish|whenAuthSettled|isAuthOperationPending/)
@@ -285,7 +285,7 @@ describe('App wiring (source checks)', () => {
 
   it('keys the section, and so its private client, to the invite', () => {
     expect(app).toMatch(/const counterpartInviteKey = showCounterpartEntry \? inviteData\.contract_id : null;/)
-    expect(app).toMatch(/<CounterpartEntrySection\s+key=\{counterpartInviteKey\}\s+invitedEmail=\{inviteData\?\.invited_hirer_email \?\? null\}\s+takeCaptchaToken=\{takeCaptchaToken\}/)
+    expect(app).toMatch(/<CounterpartEntrySection\s+key=\{counterpartInviteKey\}\s+invitedEmail=\{inviteData\?\.invited_hirer_email \?\? null\}\s+takeCaptchaToken=\{captcha\.counterpart\.take\}/)
     expect(app).not.toMatch(/counterpartAccount|counterpartAuthBusy|counterpartSessionRef|subscribeAuthOperations/)
     // SignInView still verifies through verifySignInCode on the shared client.
     expect(app).toMatch(/const result = await verifySignInCode\(email, code\);\s+if \(result\.user\) await handleSignedIn\(result\.user\.id\);/)

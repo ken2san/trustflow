@@ -132,7 +132,7 @@ import ToastContainer from './components/ui/ToastContainer';
 
 import CommandPalette from './components/ui/CommandPalette.jsx';
 import CaptchaChallenge from './components/ui/CaptchaChallenge.jsx';
-import { captchaConfigured, createCaptchaTokenHolder, takeTokenForSend } from './lib/captcha.js';
+import { captchaConfigured, createCaptchaSlots, takeTokenForSend } from './lib/captcha.js';
 import { dodItemsFrom, dodProblem as dodProblemOf } from './lib/dodInput.js';
 import { amountProblem as amountProblemOf } from './lib/amountInput.js';
 
@@ -245,29 +245,31 @@ const App = () => {
   // The Turnstile token, when the deployment is protected. Null is the normal
   // resting state: the widget sets it on solve and clears it on expiry, and
   // the auth calls omit the field entirely rather than sending an empty one.
-  const [captchaToken, setCaptchaTokenState] = useState(null);
   // Turnstile tokens are single use: the server spends one on every send it
   // checks, whatever the outcome. So each protected send takes the token once,
   // immediately before its request, and the holder clears it and remounts the
   // widget (new key) so a fresh challenge issues the next (T306). Each token
   // is held with the widget mount that issued it, and that mount's unmount
-  // releases it, so it never survives a screen change or a closed modal to be
-  // spent by another mount (Codex T231). See createCaptchaTokenHolder.
-  const [captchaKey, setCaptchaKey] = useState(0);
-  const [captchaHolder] = useState(() => createCaptchaTokenHolder({
-    onChange: setCaptchaTokenState,
-    onSpent: () => setCaptchaKey(k => k + 1),
+  // releases it (Codex T231). Each screen has its own slot, token, key and
+  // blocked state, so with Sign in and New contract mounted together neither
+  // can spend or overwrite the other's token (Codex T232).
+  const [captchaView, setCaptchaView] = useState(() => ({
+    signin: { token: null, key: 0 },
+    byoc: { token: null, key: 0 },
+    counterpart: { token: null, key: 0 },
   }));
-  const setCaptchaToken = captchaHolder.set;
-  const takeCaptchaToken = captchaHolder.take;
+  const [captcha] = useState(() => createCaptchaSlots(['signin', 'byoc', 'counterpart'], {
+    onChange: (slot, token) => setCaptchaView(v => ({ ...v, [slot]: { ...v[slot], token } })),
+    onSpent: (slot) => setCaptchaView(v => ({ ...v, [slot]: { ...v[slot], key: v[slot].key + 1 } })),
+  }));
   const requestSignInCodeWithChallenge = useCallback((email) => {
-    // Taken synchronously before requestSignInCode's signInWithOtp; no fresh
-    // token for this widget means no send (Codex T231).
-    const { ok, token } = takeTokenForSend(takeCaptchaToken);
+    // Taken synchronously before requestSignInCode's signInWithOtp, from Sign
+    // in's own slot; no fresh token there means no send (Codex T231/T232).
+    const { ok, token } = takeTokenForSend(captcha.signin.take);
     if (!ok) return Promise.resolve({ ok: false, reason: 'captcha_failed' });
     return requestSignInCode(email, token);
-  }, [takeCaptchaToken]);
-  const captchaPending = captchaConfigured() && !captchaToken;
+  }, [captcha]);
+  const captchaPending = (slot) => captchaConfigured() && !captchaView[slot].token;
   const [otpCode, setOtpCode] = useState('');
   const [otpError, setOtpError] = useState(null);
   const [isRuntimeHydrated, setIsRuntimeHydrated] = useState(false);
@@ -964,7 +966,7 @@ const App = () => {
       // sign-up turns out to be needed, and immediately before it. A verified
       // owner, or one who already has a session, never needs a challenge
       // (Codex T231).
-      const identity = await ensureActorIdentity(takeCaptchaToken, { isCurrent: current });
+      const identity = await ensureActorIdentity(captcha.byoc.take, { isCurrent: current });
       if (stale()) return;
       if (identity.source !== 'supabase-auth') {
         // Three different causes, and they must not share a sentence: no
@@ -1003,7 +1005,7 @@ const App = () => {
       setOtpError(describeAuthError(err) ?? String(err?.message ?? err));
       setOtpStage('idle');
     }
-  }, [byocForm, persistContractAndLink, takeCaptchaToken]);
+  }, [byocForm, persistContractAndLink, captcha]);
 
   const handleVerifyEarnerCode = useCallback(async () => {
     const run = byocRunRef.current;
@@ -1305,7 +1307,7 @@ const App = () => {
             {/* Sticky footer */}
             <div className="px-10 pb-10 pt-4 border-t border-white/5 flex flex-col gap-3">
               {otpStage !== 'code' && (
-                <CaptchaChallenge key={captchaKey} onToken={setCaptchaToken} />
+                <CaptchaChallenge key={captchaView.byoc.key} onToken={captcha.byoc.set} />
               )}
               <button
                 onClick={handleSendInvite}
@@ -1462,8 +1464,8 @@ const App = () => {
             initialEmail={auth.email ?? ''}
             expired={auth.status === 'expired'}
             onRequestCode={requestSignInCodeWithChallenge}
-            captchaSlot={<CaptchaChallenge key={captchaKey} onToken={setCaptchaToken} />}
-            sendBlocked={captchaPending}
+            captchaSlot={<CaptchaChallenge key={captchaView.signin.key} onToken={captcha.signin.set} />}
+            sendBlocked={captchaPending('signin')}
             onVerifyCode={async (email, code) => {
               const result = await verifySignInCode(email, code);
               if (result.user) await handleSignedIn(result.user.id);
@@ -1578,9 +1580,9 @@ const App = () => {
               <CounterpartEntrySection
                 key={counterpartInviteKey}
                 invitedEmail={inviteData?.invited_hirer_email ?? null}
-                takeCaptchaToken={takeCaptchaToken}
-                captchaSlot={<CaptchaChallenge key={captchaKey} onToken={setCaptchaToken} />}
-                sendBlocked={captchaPending}
+                takeCaptchaToken={captcha.counterpart.take}
+                captchaSlot={<CaptchaChallenge key={captchaView.counterpart.key} onToken={captcha.counterpart.set} />}
+                sendBlocked={captchaPending('counterpart')}
               />
             ) : null}
             onDecline={() => {

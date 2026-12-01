@@ -25,7 +25,7 @@ describe('New contract modal starts clean after close', () => {
   })
 
   it('send and verify check the run id after every await, before any side effect or display', () => {
-    const send = block('const handleSendInvite = useCallback', '}, [byocForm, persistContractAndLink, takeCaptchaToken]);')
+    const send = block('const handleSendInvite = useCallback', '}, [byocForm, persistContractAndLink, captcha]);')
     const verify = block('const handleVerifyEarnerCode = useCallback', '}, [byocForm, otpCode, persistContractAndLink]);')
     for (const h of [send, verify]) {
       expect(h).toMatch(/const run = byocRunRef\.current;\s+const stale = \(\) => run !== byocRunRef\.current;/)
@@ -33,7 +33,7 @@ describe('New contract modal starts clean after close', () => {
     // Both branches after isEarnerVerified(): verified, and (Codex T231) not.
     expect(send).toMatch(/if \(await isEarnerVerified\(\)\) \{\s+if \(stale\(\)\) return;\s+await persistContractAndLink\(current\);\s+if \(stale\(\)\) return;[\s\S]*?return;\s+\}\s+if \(stale\(\)\) return;/)
     // The anonymous sign-up is told when the modal has gone, and takes the token itself.
-    expect(send).toMatch(/await ensureActorIdentity\(takeCaptchaToken, \{ isCurrent: current \}\);\s+if \(stale\(\)\) return;/)
+    expect(send).toMatch(/await ensureActorIdentity\(captcha\.byoc\.take, \{ isCurrent: current \}\);\s+if \(stale\(\)\) return;/)
     expect(send).toMatch(/await requestEarnerVerification\([^\n]*\n\s+if \(stale\(\)\) return;/)
     expect(send).toMatch(/\} catch \(err\) \{\s+if \(stale\(\)\) return;/)
     expect(verify).toMatch(/await verifyEarnerOtp\([^\n]*\n\s+if \(stale\(\)\) return;/)

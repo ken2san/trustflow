@@ -171,6 +171,21 @@ export function createCaptchaTokenHolder({ onChange = () => {}, onSpent = () => 
 }
 
 /**
+ * One token holder per screen that can send (Codex T232). Sign in, the New
+ * contract modal and the counterpart section can be mounted at the same time
+ * (New contract opens from the command palette over Sign in), so a single
+ * shared token would let one screen spend, or overwrite, another's. Each slot
+ * has its own token, its own spent signal (so only its own widget remounts),
+ * and a send takes only from its own slot.
+ */
+export function createCaptchaSlots(names, { onChange = () => {}, onSpent = () => {} } = {}) {
+  return Object.fromEntries(names.map((name) => [name, createCaptchaTokenHolder({
+    onChange: (token) => onChange(name, token),
+    onSpent: () => onSpent(name),
+  })]))
+}
+
+/**
  * The token for one protected send, taken from `take` immediately before the
  * request. `ok: false` means a challenge is configured and no fresh token
  * exists, so the caller must not send and should ask the person to retry: the
