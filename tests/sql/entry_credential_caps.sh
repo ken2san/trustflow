@@ -171,6 +171,48 @@ grep -q TF016 <<< "$out" || fail "in-flight: no TF016 in: $out"
 expect "$untouched" "$(state "$d")" 'in-flight 6th leaves everything untouched'
 echo "PASS CLI waits (${waited}s) for an in-flight old-path issue, then counts it (TF016)"
 
+# A REPEATABLE READ migration transaction is refused before the lock (TF005):
+# its recount could miss an issue committed while it waited.
+clone rr; d=$CLONE
+docker exec "$container" psql -X -qAt -U supabase_admin -d postgres -c "alter role $role set default_transaction_isolation = 'repeatable read'" > /dev/null
+out=$(push "$d" "$work/cli") && fail "CLI applied under REPEATABLE READ: $out"
+docker exec "$container" psql -X -qAt -U supabase_admin -d postgres -c "alter role $role reset default_transaction_isolation" > /dev/null
+grep -q TF005 <<< "$out" || fail "REPEATABLE READ: no TF005 in: $out"
+expect "$untouched" "$(state "$d")" 'REPEATABLE READ leaves everything untouched'
+echo 'PASS CLI refuses a REPEATABLE READ migration transaction (TF005); nothing applied'
+
+# Ownership mutations: the CLI role ($role) differs from the old functions'
+# owner (postgres). Without the ALTER OWNER the self-test aborts; without both,
+# the migration applies and the old list breaks for service_role (the defect).
+mkdir -p "$work/noalter/supabase/migrations" "$work/noown/supabase/migrations"
+sed "s/^  execute format('alter function public.list_entry_agent_credentials_bounded(uuid,uuid) owner to %I',$/  perform format('%I',/" "$M" \
+  > "$work/noalter/supabase/migrations/$(basename "$M")"
+grep -q "perform format('%I'," "$work/noalter/supabase/migrations/$(basename "$M")" || fail 'noalter mutation not applied'
+clone noalter; d=$CLONE
+out=$(push "$d" "$work/noalter") && fail "applied without ALTER OWNER: $out"
+grep -q TF017 <<< "$out" || fail "noalter: no TF017 in: $out"
+expect "$untouched" "$(state "$d")" 'noalter leaves everything untouched'
+echo 'PASS mutation: without the ALTER OWNER the migration aborts (TF017); nothing applied'
+python3 - "$M" "$work/noown/supabase/migrations/$(basename "$M")" <<'PY'
+import re, sys
+s = open(sys.argv[1]).read()
+s = re.sub(r"-- 5\. Ownership\..*?end \$\$;\n", "", s, flags=re.S)
+s = re.sub(r"-- 7\. Self-test.*\Z", "", s, flags=re.S)
+assert 'alter function' not in s and 'Self-test' not in s
+open(sys.argv[2], 'w').write(s)
+PY
+clone noown; d=$CLONE
+out=$(push "$d" "$work/noown") || fail "noown apply failed: $out"
+# Locally (as on Supabase) postgres is a member of service_role and inherits
+# its grant, which hides the defect. Remove that inherited path in this
+# database only (a function grant): the old list then breaks.
+expect "$role" "$(psql_db "$d" <<< "select pg_get_userbyid(proowner) from pg_proc where oid = 'public.list_entry_agent_credentials_bounded(uuid,uuid)'::regprocedure")" 'noown: CLI role owns the new list'
+docker exec "$container" psql -X -qAt -U supabase_admin -d "$d" -v ON_ERROR_STOP=1 -c "revoke execute on function public.list_entry_agent_credentials_bounded(uuid,uuid) from service_role" > /dev/null
+[[ "$(psql_db "$d" <<< "select has_function_privilege('service_role','public.list_entry_agent_credentials_bounded(uuid,uuid)','EXECUTE')")" == f ]] || fail 'noown: revoke did not take'
+out=$(psql_db "$d" 2>&1 <<< "set role service_role; select jsonb_typeof(public.list_entry_agent_credentials('$k1','$owner'))") && fail "old list worked without the ownership fix: $out"
+grep -q 'permission denied for function list_entry_agent_credentials_bounded' <<< "$out" || fail "noown: unexpected: $out"
+echo 'PASS mutation: without the ownership fix the new list belongs to the CLI role, and the old list works only through postgres being in service_role (revoke that grant: permission denied): the T240 defect'
+
 # Clean apply on a database at the caps exactly (5 live, 10 in window).
 clone apply; d=$CLONE
 psql_db "$d" -c "select public.tf_seed('$k1','$owner','owner_account',clock_timestamp()-interval '1 hour',clock_timestamp()+interval '1 day') from generate_series(1,5)" > /dev/null
@@ -178,6 +220,17 @@ psql_db "$d" -c "select public.tf_seed('$k1','$owner','owner_account',clock_time
 out=$(push "$d" "$work/cli") || fail "clean apply failed: $out"
 expect '1|true|false|true' "$(state "$d")" 'clean apply'
 echo 'PASS CLI applies at exactly 5 live / 10 in window: one history row, new RPC, old list replaced, index'
+# Applied by $role, not by the old owner: every function belongs to the old
+# owner, and the old list, the new list and issue all work for service_role.
+expect "postgres|postgres|postgres" "$(psql_db "$d" <<< "select string_agg(pg_get_userbyid(proowner), '|' order by proname) from pg_proc where oid in ('public.issue_entry_agent_credential(uuid,uuid,uuid,text,text,text[],timestamptz,text)'::regprocedure,'public.list_entry_agent_credentials(uuid,uuid)'::regprocedure,'public.list_entry_agent_credentials_bounded(uuid,uuid)'::regprocedure)")" 'owners'
+[[ "$(psql_db "$d" <<< "select count(*) from pg_proc where proowner = (select oid from pg_roles where rolname = '$role')")" == 0 ]] || fail "the CLI role owns a function"
+expect "array|10" "$(psql_db "$d" <<< "set role service_role; select jsonb_typeof(r) || '|' || jsonb_array_length(r) from (select public.list_entry_agent_credentials('$k1','$owner') r) x")" 'old list via service_role'
+expect "5|0" "$(psql_db "$d" <<< "set role service_role; select (r->>'live_count') || '|' || (r->>'inactive_omitted') from (select public.list_entry_agent_credentials_bounded('$k1','$owner') r) x")" 'new list via service_role'
+expect limit "$(psql_db "$d" <<< "set role service_role; select public.issue_entry_agent_credential(gen_random_uuid(),'$k1','$owner','owner_account',repeat('9',64),array['read'],clock_timestamp()+interval '1 day',null)->>'status'")" 'issue via service_role'
+docker exec "$container" psql -X -qAt -U supabase_admin -d "$d" -v ON_ERROR_STOP=1 -c "revoke execute on function public.list_entry_agent_credentials_bounded(uuid,uuid) from service_role" > /dev/null
+[[ "$(psql_db "$d" <<< "select has_function_privilege('service_role','public.list_entry_agent_credentials_bounded(uuid,uuid)','EXECUTE')")" == f ]] || fail 'apply: revoke did not take'
+expect array "$(psql_db "$d" <<< "set role service_role; select jsonb_typeof(public.list_entry_agent_credentials('$k1','$owner'))")" 'old list without the inherited grant'
+echo 'PASS CLI apply by a non-owner role: all three functions owned by postgres; old list, new list and issue work for service_role, and the old list still works with the inherited service_role grant removed'
 
 # ── Behaviour on an applied database (fresh clone, migration via psql -1) ──
 clone behave; A=$CLONE

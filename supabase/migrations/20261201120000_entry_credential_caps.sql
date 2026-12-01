@@ -10,8 +10,10 @@
 --   Edge function, and any Edge rollback, can only reach a bounded list.
 --
 -- Errcodes: TF015 list overflow, TF016 existing data over a cap at migration
--- time, TF017 the migrating role cannot see every row. (TF010 is taken by the
--- delegated append writer.)
+-- time, TF017 the migrating role or the functions' owner cannot see every row,
+-- or the functions would not share one owner. TF005 (require_read_committed)
+-- refuses a REPEATABLE READ or SERIALIZABLE migration transaction. (TF010 is
+-- taken by the delegated append writer.)
 --
 -- ROLLBACK: deploy the previous Edge version only. Restoring the old SQL bodies
 -- is NOT a rollback route: it reopens the unbounded list and uncapped issuance.
@@ -29,6 +31,10 @@ declare
   v_super boolean;
   v_pair record;
 begin
+  -- The recount below must see rows committed while this waited for the lock,
+  -- which only a per-statement snapshot gives (Codex T240): refuse REPEATABLE
+  -- READ and SERIALIZABLE before taking it.
+  perform public.require_read_committed('migrating the credential caps');
   -- Blocks concurrent issue (insert) and revoke (update) until commit.
   lock table public.entry_agent_credentials in share row exclusive mode;
   v_now := clock_timestamp();
@@ -60,16 +66,16 @@ begin
   end if;
 end $$;
 
--- 2. The issuer's own grants on one deal, from one statement and one instant.
+-- 2. The issuer's own grants on one deal, from one statement: one snapshot and
+-- one instant, read inside that statement (Codex T240).
 create function public.list_entry_agent_credentials_bounded(p_contract_id uuid, p_issuer_id uuid)
 returns jsonb language plpgsql security definer set search_path = '' as $$
-declare
-  v_now timestamptz := clock_timestamp();
-  r jsonb;
+declare r jsonb;
 begin
-  with mine as (
-    select d.*, (d.revoked_at is null and d.expires_at > v_now) as live
-    from public.entry_agent_credentials d
+  with t as materialized (select clock_timestamp() as now),
+  mine as (
+    select d.*, (d.revoked_at is null and d.expires_at > t.now) as live
+    from public.entry_agent_credentials d cross join t
     where d.contract_id = p_contract_id and d.issuer_id = p_issuer_id
   ),
   live as (
@@ -196,10 +202,48 @@ end $$;
 create index entry_agent_credentials_pair_created
   on public.entry_agent_credentials (contract_id, issuer_id, created_at);
 
--- 5. Privileges: a new function is executable by PUBLIC until revoked.
+-- 5. Ownership. CREATE OR REPLACE keeps each old SECURITY DEFINER function's
+-- owner, while the new one would belong to whoever runs this migration. The
+-- old list runs as its owner and calls the new one, so the new one takes the
+-- old owner (Codex T240). ALTER OWNER needs membership in that role: a runner
+-- without it fails here and the whole migration aborts. The owner must also
+-- see every row of the table, or the bounded list would read zero rows.
+do $$
+declare
+  v_old oid := (select proowner from pg_proc where oid = 'public.list_entry_agent_credentials(uuid,uuid)'::regprocedure);
+  v_tab oid;
+  v_force boolean;
+  v_r pg_roles%rowtype;
+begin
+  execute format('alter function public.list_entry_agent_credentials_bounded(uuid,uuid) owner to %I',
+    (select rolname from pg_roles where oid = v_old));
+  select relowner, relforcerowsecurity into v_tab, v_force
+    from pg_class where oid = 'public.entry_agent_credentials'::regclass;
+  select * into v_r from pg_roles where oid = v_old;
+  if not (v_r.rolsuper or v_r.rolbypassrls or (pg_has_role(v_old, v_tab, 'USAGE') and not v_force)) then
+    raise exception 'list owner % cannot see every entry_agent_credentials row', v_r.rolname
+      using errcode = 'TF017';
+  end if;
+  if (select proowner from pg_proc where oid = 'public.issue_entry_agent_credential(uuid,uuid,uuid,text,text,text[],timestamptz,text)'::regprocedure) <> v_old
+    or (select proowner from pg_proc where oid = 'public.list_entry_agent_credentials_bounded(uuid,uuid)'::regprocedure) <> v_old then
+    raise exception 'credential functions do not share one owner' using errcode = 'TF017';
+  end if;
+end $$;
+
+-- 6. Privileges: a new function is executable by PUBLIC until revoked.
 revoke all on function public.list_entry_agent_credentials_bounded(uuid,uuid) from public, anon, authenticated;
 revoke all on function public.list_entry_agent_credentials(uuid,uuid) from public, anon, authenticated;
 revoke all on function public.issue_entry_agent_credential(uuid,uuid,uuid,text,text,text[],timestamptz,text) from public, anon, authenticated;
 grant execute on function public.list_entry_agent_credentials_bounded(uuid,uuid) to service_role;
 grant execute on function public.list_entry_agent_credentials(uuid,uuid) to service_role;
 grant execute on function public.issue_entry_agent_credential(uuid,uuid,uuid,text,text,text[],timestamptz,text) to service_role;
+
+-- 7. Self-test: the old list's owner can run what it now calls.
+do $$
+begin
+  if not has_function_privilege(
+      (select proowner from pg_proc where oid = 'public.list_entry_agent_credentials(uuid,uuid)'::regprocedure),
+      'public.list_entry_agent_credentials_bounded(uuid,uuid)', 'EXECUTE') then
+    raise exception 'the old list owner cannot execute the bounded list' using errcode = 'TF017';
+  end if;
+end $$;
