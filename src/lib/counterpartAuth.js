@@ -86,6 +86,14 @@ export function boundedFetch(ms, maxBytes, fetchImpl = (...args) => globalThis.f
     let reader = null
     try {
       response = await Promise.race([fetchImpl(input, { ...init, signal }), aborted])
+      // A body-less status is answered before any size check: a 304's
+      // Content-Length may describe the 200 representation (RFC 9110 §8.6).
+      if (NULL_BODY_STATUSES.has(response.status)) {
+        try { response.body?.cancel?.()?.catch?.(() => {}) } catch { /* best effort */ }
+        return new Response(null, {
+          status: response.status, statusText: response.statusText, headers: response.headers,
+        })
+      }
       const declared = Number(response.headers?.get?.('content-length') ?? '')
       if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge()
       let body
@@ -104,11 +112,12 @@ export function boundedFetch(ms, maxBytes, fetchImpl = (...args) => globalThis.f
         let offset = 0
         for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength }
       } else {
-        // No stream (test doubles, some polyfills): time is bounded, memory is not.
+        // No stream (test doubles, some polyfills): the size is checked only
+        // after the whole body is read, so time is bounded, memory is not.
         body = await Promise.race([response.arrayBuffer(), aborted])
         if (body.byteLength > maxBytes) throw tooLarge()
       }
-      return new Response(NULL_BODY_STATUSES.has(response.status) ? null : body, {
+      return new Response(body, {
         status: response.status, statusText: response.statusText, headers: response.headers,
       })
     } catch (error) {

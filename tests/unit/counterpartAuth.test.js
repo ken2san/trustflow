@@ -477,6 +477,24 @@ describe('boundedFetch size cap', () => {
     expect(pulled.n).toBe(LIMIT / 256 + 1) // stopped at the first chunk over the cap
   })
 
+  it('a body-less 304 or 205 with a large Content-Length is not refused (Codex T234)', async () => {
+    for (const status of [304, 205, 204]) {
+      const inner = async () => new Response(null, { status, headers: { 'content-length': String(LIMIT * 100) } })
+      const res = await boundedFetch(60_000, LIMIT, inner)('https://x.test')
+      expect(res.status, String(status)).toBe(status)
+      expect(res.body, String(status)).toBeNull()
+      expect(res.headers.get('content-length')).toBe(String(LIMIT * 100))
+    }
+  })
+
+  it('aborts the request signal when the cap is hit', async () => {
+    let seen = null
+    const { response } = streamed()
+    const err = await boundedFetch(60_000, LIMIT, async (_, init) => { seen = init.signal; return response })('https://x.test').catch(e => e)
+    expect(seen.aborted).toBe(true)
+    expect(seen.reason).toBe(err)
+  })
+
   it('refuses a declared Content-Length over the cap before reading', async () => {
     const { response, cancel, pulled } = streamed({ headers: { 'content-length': String(LIMIT + 1) } })
     await expect(boundedFetch(60_000, LIMIT, async () => response)('https://x.test'))
@@ -552,6 +570,14 @@ describe('boundedFetch size cap', () => {
       expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'needs_new_code' })
       for (let i = 0; i < 20 && !server.of('/auth/v1/logout').length; i += 1) await new Promise(r => setTimeout(r, 10))
       expect(server.of('/auth/v1/logout').map(c => c.auth)).toEqual(['Bearer at-1'])
+    })
+
+    it('an oversized logout answer still lets the switch settle, without proof', async () => {
+      const auth = createCounterpartAuth({ makeClient: capped })
+      await auth.verify('a@b.c', '1')
+      server.override.logout = () => oversized(500)
+      expect(await auth.switchAccount()).toEqual({ signOutOk: false })
+      expect(server.of('/auth/v1/logout')).toHaveLength(1)
     })
 
     it('an oversized code-send answer is a plain error', async () => {
