@@ -17,7 +17,7 @@ _Last updated: 2026-11-30_
 
 ### [2026-11-30] — Row 10 counterpart auth runs on a private in-memory client; owner auth back to pre-Row-10
 
-**Decision, by the owner** (Kenji, 2026-11-30 13:38 ET; design `docs/row10-auth-design-v2.md`, Codex T225 GO with changes). **Status:** built locally in T297 (`ee43c65`..`8b91a8a`), not pushed, flag off.
+**Decision, by the owner** (Kenji, 2026-11-30 13:38 ET; design `docs/row10-auth-design-v2.md`, Codex T225 GO with changes). **Status:** built locally in T297 (`ee43c65`..`8b91a8a`), not pushed, flag off. Response body cap on the private client (256 KiB, Codex T228 prerequisite for Slice 3) built locally in T310 (`4a4cb12`), not pushed.
 
 - **Option A:** the counterpart proves a mailbox on a private supabase client (`persistSession: false`, `autoRefreshToken: false`, `detectSessionInUrl: false`, unique `storageKey`), one per section mount (keyed by invite) and per account. Nothing else reads that session.
 - **Redo, and why:** the T293–T295 session-write boundary (Web Locks, pending marker, blocked sessions) is removed. Four Codex NOs (T221–T224) traced to the counterpart writing into the shared session; the boundary also stopped owners without Web Locks from signing in.
@@ -370,6 +370,17 @@ not performed by this entry.
 ---
 
 ## Open Questions — recorded, deliberately not acted on
+
+### [2026-11-30] — Slice 3 prerequisite: bound the credential list and issue on the server
+
+**Status:** open, not built. Must be settled before Slice 3 wires issue, list or revoke.
+`list_entry_agent_credentials` returns every grant for the issuer and deal, revoked rows
+included, with no limit, and `manage-entry-agent-credential` / `issue_entry_agent_credential`
+have no per-deal rate limit on issue. The counterpart's private client refuses any body over
+256 KiB (T310), so an issuer with enough history would make the list fail legitimately, and
+the list is how an issue whose outcome is unknown gets checked. Proposed: return active
+grants only, or the newest N with a count of the rest, and cap or rate-limit issue per deal,
+so the client cap can only be hit by a fault (T309 §7).
 
 ### [2026-09-27] — What trust means here, and what "Client email" is for
 
