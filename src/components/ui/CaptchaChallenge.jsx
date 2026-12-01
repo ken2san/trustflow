@@ -30,14 +30,20 @@ export default function CaptchaChallenge({ onToken, className = '' }) {
   useEffect(() => {
     let dispose = null;
     let alive = true;
+    // Each token is reported with the mount that issued it, and the mount
+    // releases its own token when it goes: a token must not outlive its
+    // widget and be spent from another screen or a reopened modal (Codex
+    // T231). Releasing is this component's own synchronous clear, not a
+    // Turnstile callback, so the post-cleanup guard in renderCaptcha stands.
+    const owner = {};
 
-    renderCaptcha(host.current, (token) => latest.current?.(token), { isAlive: () => alive }).then((d) => {
+    renderCaptcha(host.current, (token) => latest.current?.(token, owner), { isAlive: () => alive }).then((d) => {
       if (!alive) { d?.(); return; }
       dispose = d;
       if (!d) setAvailable(false);
     });
 
-    return () => { alive = false; dispose?.(); };
+    return () => { alive = false; dispose?.(); latest.current?.(null, owner); };
   }, []);
 
   // Unconfigured is not a failure and must leave no trace on the page: a

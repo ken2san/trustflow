@@ -34,7 +34,11 @@ const NOT_CONFIGURED = new Error('Supabase is not configured')
  * @param {string}   [p.deadline]          ISO date (YYYY-MM-DD)
  * @param {string}   p.invitedHirerEmail   address the invite is addressed to
  * @param {'creator'|'counterparty'} [p.performedBy]  which side does the work
- * @returns {Promise<{ contract: object|null, error: Error|null }>}
+ * @param {Object}   [o]
+ * @param {() => boolean} [o.isCurrent]  false once the caller has gone (a
+ *   closed modal): checked before the write starts, so nothing is created for
+ *   it. A write already sent completes.
+ * @returns {Promise<{ contract: object|null, error: Error|null, cancelled?: true }>}
  */
 export async function createContract({
   earnerDisplayName,
@@ -45,7 +49,7 @@ export async function createContract({
   deadline,
   invitedHirerEmail,
   performedBy = 'creator',
-}) {
+}, { isCurrent = () => true } = {}) {
   if (!supabase) return { contract: null, error: NOT_CONFIGURED }
   if (!isSupportedCurrency(currency)) {
     // Named rather than left to the database's check_violation, which arrives
@@ -57,6 +61,7 @@ export async function createContract({
   if (userError || !userData?.user) {
     return { contract: null, error: userError ?? new Error('Not signed in') }
   }
+  if (!isCurrent()) return { contract: null, error: null, cancelled: true }
 
   const { data, error } = await supabase.rpc('create_entry_contract', {
     p_project_name: projectName,

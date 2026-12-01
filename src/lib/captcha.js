@@ -142,6 +142,47 @@ export async function renderCaptcha(container, onToken, { isAlive = () => true }
 }
 
 /**
+ * Holds the current Turnstile token with the widget mount that issued it.
+ *
+ * `set(token, owner)` records a token; `set(null, owner)` clears it only if
+ * that same mount issued it, so a widget unmounting (screen change, closed
+ * modal) releases its own token without wiping the one that replaced it.
+ * `take()` hands the token out once and clears it, then calls `onSpent` so the
+ * caller can remount the widget for a fresh one; an empty take does nothing,
+ * so it never resets a widget mid-challenge (T306, Codex T231).
+ */
+export function createCaptchaTokenHolder({ onChange = () => {}, onSpent = () => {} } = {}) {
+  let held = { owner: null, token: null }
+  return {
+    set(token, owner) {
+      if (!token && owner !== held.owner) return
+      held = token ? { owner, token } : { owner: null, token: null }
+      onChange(held.token)
+    },
+    take() {
+      const { token } = held
+      if (!token) return null
+      held = { owner: null, token: null }
+      onChange(null)
+      onSpent()
+      return token
+    },
+  }
+}
+
+/**
+ * The token for one protected send, taken from `take` immediately before the
+ * request. `ok: false` means a challenge is configured and no fresh token
+ * exists, so the caller must not send and should ask the person to retry: the
+ * server would refuse the request anyway (Codex T231). With no site key there
+ * is no challenge and `ok` is always true.
+ */
+export function takeTokenForSend(take) {
+  const token = take?.() ?? null
+  return captchaConfigured() && !token ? { ok: false, token: null } : { ok: true, token }
+}
+
+/**
  * The `options` object to spread into a Supabase auth call.
  *
  * An absent token yields `{}` rather than `{ captchaToken: undefined }`: the

@@ -132,7 +132,7 @@ import ToastContainer from './components/ui/ToastContainer';
 
 import CommandPalette from './components/ui/CommandPalette.jsx';
 import CaptchaChallenge from './components/ui/CaptchaChallenge.jsx';
-import { captchaConfigured } from './lib/captcha.js';
+import { captchaConfigured, createCaptchaTokenHolder, takeTokenForSend } from './lib/captcha.js';
 import { dodItemsFrom, dodProblem as dodProblemOf } from './lib/dodInput.js';
 import { amountProblem as amountProblemOf } from './lib/amountInput.js';
 
@@ -247,23 +247,26 @@ const App = () => {
   // the auth calls omit the field entirely rather than sending an empty one.
   const [captchaToken, setCaptchaTokenState] = useState(null);
   // Turnstile tokens are single use: the server spends one on every send it
-  // checks, whatever the outcome. So each send takes the token once, clears
-  // it, and remounts the widget (new key) so a fresh challenge issues the
-  // next; Send stays disabled until it does (T306). The ref makes the take
-  // atomic, so two sends in one render cannot both carry the same token.
-  const captchaTokenRef = useRef(null);
+  // checks, whatever the outcome. So each protected send takes the token once,
+  // immediately before its request, and the holder clears it and remounts the
+  // widget (new key) so a fresh challenge issues the next (T306). Each token
+  // is held with the widget mount that issued it, and that mount's unmount
+  // releases it, so it never survives a screen change or a closed modal to be
+  // spent by another mount (Codex T231). See createCaptchaTokenHolder.
   const [captchaKey, setCaptchaKey] = useState(0);
-  const setCaptchaToken = useCallback((token) => {
-    captchaTokenRef.current = token;
-    setCaptchaTokenState(token);
-  }, []);
-  const takeCaptchaToken = useCallback(() => {
-    const token = captchaTokenRef.current;
-    captchaTokenRef.current = null;
-    setCaptchaTokenState(null);
-    setCaptchaKey(k => k + 1);
-    return token;
-  }, []);
+  const [captchaHolder] = useState(() => createCaptchaTokenHolder({
+    onChange: setCaptchaTokenState,
+    onSpent: () => setCaptchaKey(k => k + 1),
+  }));
+  const setCaptchaToken = captchaHolder.set;
+  const takeCaptchaToken = captchaHolder.take;
+  const requestSignInCodeWithChallenge = useCallback((email) => {
+    // Taken synchronously before requestSignInCode's signInWithOtp; no fresh
+    // token for this widget means no send (Codex T231).
+    const { ok, token } = takeTokenForSend(takeCaptchaToken);
+    if (!ok) return Promise.resolve({ ok: false, reason: 'captcha_failed' });
+    return requestSignInCode(email, token);
+  }, [takeCaptchaToken]);
   const captchaPending = captchaConfigured() && !captchaToken;
   const [otpCode, setOtpCode] = useState('');
   const [otpError, setOtpError] = useState(null);
@@ -877,7 +880,11 @@ const App = () => {
   // Persists the contract and turns the server-issued invite_token into a link.
   // Server-owned columns (state, invite_token, expiry, ...) are deliberately not
   // sent — the client no longer holds INSERT privilege on them.
-  const persistContractAndLink = useCallback(async () => {
+  // `isCurrent` is false once the modal this runs for has closed: checked
+  // before each new side effect and before anything is shown, so a closed
+  // modal's result never lands in a reopened one. A write already sent may
+  // complete; its contract is then on Home, unannounced (Codex T231).
+  const persistContractAndLink = useCallback(async (isCurrent = () => true) => {
     // Parsed here too, rather than read off the render: this callback is also
     // reached from the OTP path, and an amount that cannot be parsed must not
     // quietly become 0 — the row-level check refuses a non-positive amount, so
@@ -894,8 +901,9 @@ const App = () => {
       deadline: byocForm.deadline || 'TBD',
     });
     const dodHash = await sha256(canonical);
+    if (!isCurrent()) return false;
 
-    const { contract, error } = await createContract({
+    const { contract, error, cancelled } = await createContract({
       earnerDisplayName: (byocForm.earnerName || '').trim(),
       projectName: (byocForm.description || '').trim(),
       dod: dodItems,
@@ -905,7 +913,8 @@ const App = () => {
       deadline: byocForm.deadline || null,
       invitedHirerEmail: (byocForm.clientEmail || '').trim(),
       performedBy: byocForm.performedBy === 'counterparty' ? 'counterparty' : 'creator',
-    });
+    }, { isCurrent });
+    if (cancelled || !isCurrent()) return false;
 
     if (error || !contract) {
       setOtpError(error?.message ?? 'Could not save the contract.');
@@ -935,35 +944,40 @@ const App = () => {
   const handleSendInvite = useCallback(async () => {
     const run = byocRunRef.current;
     const stale = () => run !== byocRunRef.current;
+    const current = () => !stale();
     setOtpError(null);
     setOtpStage('busy');
     try {
       if (await isEarnerVerified()) {
         if (stale()) return;
-        await persistContractAndLink();
+        await persistContractAndLink(current);
         if (stale()) return;
         setOtpStage('idle');
         return;
       }
+      if (stale()) return;
       // `updateUser({ email })` upgrades the CURRENT session into a permanent
       // account, so there has to be one. It is created here rather than on
       // load, which is the only place a captcha challenge can honestly appear:
       // the person is in front of a form they chose to fill in.
-      const sentToken = takeCaptchaToken();
-      const identity = await ensureActorIdentity(sentToken);
+      // The token is taken inside ensureActorIdentity, only if an anonymous
+      // sign-up turns out to be needed, and immediately before it. A verified
+      // owner, or one who already has a session, never needs a challenge
+      // (Codex T231).
+      const identity = await ensureActorIdentity(takeCaptchaToken, { isCurrent: current });
       if (stale()) return;
       if (identity.source !== 'supabase-auth') {
         // Three different causes, and they must not share a sentence: no
         // challenge was shown because this build has none, a challenge was
-        // shown and not completed, or the network failed. The first is a
-        // misconfiguration and is not the reader's fault.
+        // shown and not completed (or has expired), or the network failed.
+        // The first is a misconfiguration and is not the reader's fault.
         setOtpError(
           !captchaConfigured()
             ? 'Could not start a session. This deployment may be missing its '
               + 'challenge configuration — the site owner needs to look at it.'
-            : sentToken
-              ? 'Could not start a session. Check your connection and try again.'
-              : 'Please complete the challenge below first.',
+            : identity.source === 'captcha_required'
+              ? 'Please complete the challenge below first, then try again.'
+              : 'Could not start a session. Check your connection and try again.',
         );
         setOtpStage('idle');
         return;
@@ -1003,7 +1017,7 @@ const App = () => {
       setOtpStage('code');
       return;
     }
-    const ok = await persistContractAndLink();
+    const ok = await persistContractAndLink(() => !stale());
     if (stale()) return;
     setOtpStage(ok ? 'idle' : 'code');
   }, [byocForm, otpCode, persistContractAndLink]);
@@ -1308,8 +1322,9 @@ const App = () => {
                   // after the person has already spent an emailed code.
                   || Boolean(amountProblem)
                   || Boolean(dodProblem)
-                  // No fresh challenge token yet (fail closed; T306).
-                  || captchaPending
+                  // Not gated on the challenge: a verified owner, or one with a
+                  // session, never uses it. The anonymous sign-up that does is
+                  // refused without a fresh token (Codex T231).
                 }
                 className="flex-1 py-4 rounded-2xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-black transition-all text-sm"
               >
@@ -1446,7 +1461,7 @@ const App = () => {
           <SignInView
             initialEmail={auth.email ?? ''}
             expired={auth.status === 'expired'}
-            onRequestCode={(email) => requestSignInCode(email, takeCaptchaToken())}
+            onRequestCode={requestSignInCodeWithChallenge}
             captchaSlot={<CaptchaChallenge key={captchaKey} onToken={setCaptchaToken} />}
             sendBlocked={captchaPending}
             onVerifyCode={async (email, code) => {

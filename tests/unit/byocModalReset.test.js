@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 
 // T306: the New contract modal's send/verify state lives in App. Closing the
@@ -24,18 +24,50 @@ describe('New contract modal starts clean after close', () => {
     expect(app.match(/setShowBYOCForm\(false\)/g)).toHaveLength(1)
   })
 
-  it('send and verify drop results once the modal they ran in was closed', () => {
+  it('send and verify check the run id after every await, before any side effect or display', () => {
     const send = block('const handleSendInvite = useCallback', '}, [byocForm, persistContractAndLink, takeCaptchaToken]);')
     const verify = block('const handleVerifyEarnerCode = useCallback', '}, [byocForm, otpCode, persistContractAndLink]);')
     for (const h of [send, verify]) {
       expect(h).toMatch(/const run = byocRunRef\.current;\s+const stale = \(\) => run !== byocRunRef\.current;/)
     }
-    // Every await in send is followed by the check before any otp state write.
-    for (const awaited of ['await isEarnerVerified()) {', 'await persistContractAndLink();', 'await ensureActorIdentity(sentToken);', "await requestEarnerVerification((byocForm.earnerEmail || '').trim());"]) {
-      expect(send.slice(send.indexOf(awaited)), awaited).toMatch(/^[^\n]*\n\s+if \(stale\(\)\) return;/)
-    }
+    // Both branches after isEarnerVerified(): verified, and (Codex T231) not.
+    expect(send).toMatch(/if \(await isEarnerVerified\(\)\) \{\s+if \(stale\(\)\) return;\s+await persistContractAndLink\(current\);\s+if \(stale\(\)\) return;[\s\S]*?return;\s+\}\s+if \(stale\(\)\) return;/)
+    // The anonymous sign-up is told when the modal has gone, and takes the token itself.
+    expect(send).toMatch(/await ensureActorIdentity\(takeCaptchaToken, \{ isCurrent: current \}\);\s+if \(stale\(\)\) return;/)
+    expect(send).toMatch(/await requestEarnerVerification\([^\n]*\n\s+if \(stale\(\)\) return;/)
     expect(send).toMatch(/\} catch \(err\) \{\s+if \(stale\(\)\) return;/)
     expect(verify).toMatch(/await verifyEarnerOtp\([^\n]*\n\s+if \(stale\(\)\) return;/)
-    expect(verify).toMatch(/const ok = await persistContractAndLink\(\);\s+if \(stale\(\)\) return;/)
+    expect(verify).toMatch(/const ok = await persistContractAndLink\(\(\) => !stale\(\)\);\s+if \(stale\(\)\) return;/)
+  })
+
+  it('persistence checks before the write and before the link, toast or error is shown', () => {
+    const persist = block('const persistContractAndLink = useCallback(async (isCurrent = () => true) => {', '}, [byocForm, addToast]);')
+    expect(persist).toMatch(/const dodHash = await sha256\(canonical\);\s+if \(!isCurrent\(\)\) return false;/)
+    expect(persist).toMatch(/\}, \{ isCurrent \}\);\s+if \(cancelled \|\| !isCurrent\(\)\) return false;\s+if \(error \|\| !contract\) \{\s+setOtpError/)
+    // Nothing shows before that check.
+    const check = persist.indexOf('if (cancelled || !isCurrent()) return false;')
+    for (const effect of ['setOtpError(', 'setInviteLink(', 'addToast(']) {
+      expect(persist.indexOf(effect), effect).toBeGreaterThan(check)
+    }
+  })
+})
+
+describe('createContract does not start a write for a caller that has gone', () => {
+  it('checks isCurrent after reading the user, before the RPC', async () => {
+    vi.resetModules()
+    const rpc = vi.fn(async () => ({ data: { status: 'created', contract: { id: 'c1' } }, error: null }))
+    const getUser = vi.fn(async () => ({ data: { user: { id: 'u1' } }, error: null }))
+    vi.doMock('../../src/lib/supabase.js', () => ({ supabase: { auth: { getUser }, rpc } }))
+    const { createContract } = await import('../../src/lib/contracts.js')
+    const args = { earnerDisplayName: 'E', projectName: 'P', dod: ['x'], amountMinor: 100, currency: 'JPY', invitedHirerEmail: 'c@example.com' }
+
+    let live = true
+    getUser.mockImplementationOnce(async () => { live = false; return { data: { user: { id: 'u1' } }, error: null } })
+    expect(await createContract(args, { isCurrent: () => live })).toEqual({ contract: null, error: null, cancelled: true })
+    expect(rpc).not.toHaveBeenCalled()
+
+    expect((await createContract(args, { isCurrent: () => true })).contract).toEqual({ id: 'c1' })
+    expect(rpc).toHaveBeenCalledTimes(1)
+    vi.doUnmock('../../src/lib/supabase.js')
   })
 })

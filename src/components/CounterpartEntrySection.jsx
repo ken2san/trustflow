@@ -28,6 +28,7 @@ import { Bot, Mail, Loader2, AlertTriangle, CheckCircle2, LogOut } from 'lucide-
 import { RATE_LIMIT_MESSAGE } from '../lib/earnerAuth.js';
 import { c3Advisory, counterpartAccountFromUser, createCounterpartOtpFlow } from '../lib/counterpartEntry.js';
 import { createCounterpartAuth } from '../lib/counterpartAuth.js';
+import { takeTokenForSend } from '../lib/captcha.js';
 
 const REQUEST_ERRORS = {
   rate_limited: RATE_LIMIT_MESSAGE,
@@ -72,7 +73,13 @@ export default function CounterpartEntrySection({ invitedEmail = null, takeCaptc
       invitedEmail={invitedEmail}
       captchaSlot={captchaSlot}
       sendBlocked={sendBlocked}
-      onRequestCode={(email) => authRef.current?.requestCode(email, takeCaptchaToken()) ?? Promise.resolve(UNAVAILABLE)}
+      onRequestCode={(email) => {
+        // Taken here, synchronously before requestCode's signInWithOtp; no
+        // fresh token for this widget means no send (Codex T231).
+        const { ok, token } = takeTokenForSend(takeCaptchaToken);
+        if (!ok) return Promise.resolve({ ok: false, reason: 'captcha_failed' });
+        return authRef.current?.requestCode(email, token) ?? Promise.resolve(UNAVAILABLE);
+      }}
       onVerifyCode={(email, code) => authRef.current?.verify(email, code) ?? Promise.resolve(UNAVAILABLE_VERIFY)}
       onSwitchAccount={() => { authRef.current?.switchAccount(); }}
     />

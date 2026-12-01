@@ -7,6 +7,8 @@ import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest'
 // removed the only widget. These pin renderCaptcha's guard against that.
 
 let renderCaptcha
+let createCaptchaTokenHolder
+let takeTokenForSend
 let rendered
 const turnstile = {
   render: vi.fn((el) => {
@@ -21,7 +23,7 @@ beforeAll(async () => {
   vi.stubEnv('VITE_TURNSTILE_SITE_KEY', 'test-site-key-not-cloudflare')
   vi.stubGlobal('document', {})
   vi.stubGlobal('window', { turnstile })
-  ;({ renderCaptcha } = await import('../../src/lib/captcha.js'))
+  ;({ renderCaptcha, createCaptchaTokenHolder, takeTokenForSend } = await import('../../src/lib/captcha.js'))
 })
 afterAll(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals() })
 
@@ -123,5 +125,56 @@ describe('renderCaptcha', () => {
     const el = {}
     rendered.add(el)
     expect(await renderCaptcha(el, () => {})).toBeNull()
+  })
+})
+
+// Codex T231: a token belongs to the widget mount that issued it, is handed
+// out once, and a protected send without one does not happen.
+describe('createCaptchaTokenHolder', () => {
+  const make = () => {
+    const changes = []
+    const spent = vi.fn()
+    return { h: createCaptchaTokenHolder({ onChange: (t) => changes.push(t), onSpent: spent }), changes, spent }
+  }
+
+  it('hands a token out once, then nothing; spending remounts, an empty take does not', () => {
+    const { h, changes, spent } = make()
+    expect(h.take()).toBeNull()
+    expect(spent).not.toHaveBeenCalled()
+    const a = {}
+    h.set('tok-a', a)
+    expect(h.take()).toBe('tok-a')
+    expect(h.take()).toBeNull()
+    expect(spent).toHaveBeenCalledTimes(1)
+    expect(changes).toEqual(['tok-a', null])
+  })
+
+  it('an unmounting (or expiring) widget releases its own token', () => {
+    const { h } = make()
+    const a = {}
+    h.set('tok-a', a)
+    h.set(null, a)
+    expect(h.take()).toBeNull()
+  })
+
+  it('an old widget unmounting does not clear the token of the one that replaced it', () => {
+    const { h } = make()
+    const oldMount = {}
+    const newMount = {}
+    h.set('tok-old', oldMount)
+    h.set('tok-new', newMount)
+    h.set(null, oldMount)
+    expect(h.take()).toBe('tok-new')
+  })
+})
+
+describe('takeTokenForSend (challenge configured)', () => {
+  it('refuses a send with no fresh token, and takes exactly once', () => {
+    const none = vi.fn(() => null)
+    expect(takeTokenForSend(none)).toEqual({ ok: false, token: null })
+    expect(none).toHaveBeenCalledTimes(1)
+    const one = vi.fn(() => 'tok')
+    expect(takeTokenForSend(one)).toEqual({ ok: true, token: 'tok' })
+    expect(one).toHaveBeenCalledTimes(1)
   })
 })

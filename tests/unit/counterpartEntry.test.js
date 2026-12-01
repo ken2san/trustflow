@@ -193,7 +193,7 @@ describe('CounterpartEntrySection owns a private auth client per mount', () => {
 
   it('creates the controller in a mount effect and disposes it on unmount; no shared auth', () => {
     expect(section).toMatch(/React\.useEffect\(\(\) => \{\s+const auth = createCounterpartAuth\(\{ onAccount: setAccount \}\);[\s\S]*?auth\.dispose\(\);\s+\};\s+\}, \[\]\);/)
-    expect(section).toMatch(/authRef\.current\?\.requestCode\(email, takeCaptchaToken\(\)\)/)
+    expect(section).toMatch(/const \{ ok, token \} = takeTokenForSend\(takeCaptchaToken\);\s+if \(!ok\) return Promise\.resolve\(\{ ok: false, reason: 'captcha_failed' \}\);\s+return authRef\.current\?\.requestCode\(email, token\)/)
     expect(section).toMatch(/authRef\.current\?\.verify\(email, code\)/)
     expect(section).toMatch(/authRef\.current\?\.switchAccount\(\)/)
     expect(section).not.toMatch(/lib\/supabase\.js|verifySignInCode|signOutEarner|readLiveUser|onAuthStateChange/)
@@ -222,7 +222,8 @@ describe('App wiring (source checks)', () => {
 
   it('leaves the account-creating request to the section; SignInView stays sign-in only', () => {
     expect(app).not.toMatch(/requestCounterpartCode|createCounterpartAuth\(|from '\.\/lib\/counterpartAuth\.js'/)
-    expect(app).toMatch(/onRequestCode=\{\(email\) => requestSignInCode\(email, takeCaptchaToken\(\)\)\}/)
+    expect(app).toMatch(/onRequestCode=\{requestSignInCodeWithChallenge\}/)
+    expect(app).toMatch(/if \(!ok\) return Promise\.resolve\(\{ ok: false, reason: 'captcha_failed' \}\);\s+return requestSignInCode\(email, token\);/)
   })
 
   it('guards the bootstrap and Home Retry with one epoch-checked commit', () => {
@@ -272,7 +273,7 @@ describe('App wiring (source checks)', () => {
   it('owner auth is back to its pre-Row-10 code: no lock, marker or gate', () => {
     const boundary = block('useEffect(() => subscribeAppAuthBoundary({', '}), []);')
     expect(boundary).toMatch(/getRememberedEmail: recallEarnerEmail,\s+setAuth,\s+clearOwnerState: \(\) => \{/)
-    expect(app).toMatch(/const identity = await ensureActorIdentity\(sentToken\);\s+if \(stale\(\)\) return;\s+if \(identity\.source !== 'supabase-auth'\)/)
+    expect(app).toMatch(/const identity = await ensureActorIdentity\(takeCaptchaToken, \{ isCurrent: current \}\);\s+if \(stale\(\)\) return;\s+if \(identity\.source !== 'supabase-auth'\)/)
     expect(app).toMatch(/await requestEarnerVerification\(/)
     expect(app).toMatch(/await verifyEarnerOtp\(/)
     expect(app).not.toMatch(/ensureClaimSession|gateAppAuthPublish|whenAuthSettled|isAuthOperationPending/)

@@ -1,5 +1,5 @@
 import { supabase } from './supabase.js'
-import { captchaOptions } from './captcha.js'
+import { captchaOptions, captchaConfigured } from './captcha.js'
 
 const DEVICE_ID_KEY = 'tf_device_id'
 
@@ -46,7 +46,7 @@ export async function currentActorIdentity() {
  * which CAPTCHA protection covers, so the caller passes the token from the
  * widget it is already showing.
  */
-export async function ensureActorIdentity(captchaToken = null) {
+export async function ensureActorIdentity(captchaToken = null, { isCurrent = () => true } = {}) {
   const fallback = getDeviceId()
   if (!supabase) return { actorId: fallback, source: 'local' }
 
@@ -54,9 +54,21 @@ export async function ensureActorIdentity(captchaToken = null) {
     const { data: sessionData } = await supabase.auth.getSession()
     const currentUserId = sessionData?.session?.user?.id
     if (currentUserId) return { actorId: currentUserId, source: 'supabase-auth' }
+    // The caller may have gone (a closed modal) while the session was read:
+    // starting an anonymous sign-up for it now would be a side effect nobody
+    // asked for any more.
+    if (!isCurrent()) return { actorId: fallback, source: 'cancelled' }
+
+    // `captchaToken` may be a function, so the token is taken only here, once
+    // an anonymous sign-up is actually needed and immediately before it: a
+    // signed-in caller never spends one, and a token cannot expire across the
+    // awaits above (Codex T231). With a challenge configured and no token,
+    // nothing is sent: the server would only refuse it.
+    const token = typeof captchaToken === 'function' ? captchaToken() : captchaToken
+    if (captchaConfigured() && !token) return { actorId: fallback, source: 'captcha_required' }
 
     const { data, error } = await supabase.auth.signInAnonymously({
-      options: captchaOptions(captchaToken),
+      options: captchaOptions(token),
     })
     if (error) {
       console.warn('[TrustFlow] anonymous auth unavailable, using local actor id:', error.message)
