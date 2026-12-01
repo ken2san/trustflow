@@ -28,13 +28,13 @@ import { Bot, Mail, Loader2, AlertTriangle, CheckCircle2, LogOut } from 'lucide-
 import { RATE_LIMIT_MESSAGE } from '../lib/earnerAuth.js';
 import { c3Advisory, counterpartAccountFromUser, createCounterpartOtpFlow } from '../lib/counterpartEntry.js';
 import { createCounterpartAuth } from '../lib/counterpartAuth.js';
-import { takeTokenForSend } from '../lib/captcha.js';
+import { CAPTCHA_INCOMPLETE_MESSAGE, takeTokenForSend } from '../lib/captcha.js';
 
 const REQUEST_ERRORS = {
   rate_limited: RATE_LIMIT_MESSAGE,
   invalid_email: 'That does not look like an email address.',
   not_configured: 'Signing in is unavailable — this build has no Supabase connection.',
-  captcha_failed: 'The challenge below was not completed, or has expired. Complete it and try again.',
+  captcha_failed: CAPTCHA_INCOMPLETE_MESSAGE,
   error: 'The code could not be sent. Try again in a moment.',
 };
 

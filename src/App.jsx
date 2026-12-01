@@ -132,7 +132,7 @@ import ToastContainer from './components/ui/ToastContainer';
 
 import CommandPalette from './components/ui/CommandPalette.jsx';
 import CaptchaChallenge from './components/ui/CaptchaChallenge.jsx';
-import { captchaConfigured, createCaptchaSlots, takeTokenForSend } from './lib/captcha.js';
+import { CAPTCHA_INCOMPLETE_MESSAGE, captchaConfigured, createCaptchaSlots, takeTokenForSend } from './lib/captcha.js';
 import { dodItemsFrom, dodProblem as dodProblemOf } from './lib/dodInput.js';
 import { amountProblem as amountProblemOf } from './lib/amountInput.js';
 
@@ -978,7 +978,7 @@ const App = () => {
             ? 'Could not start a session. This deployment may be missing its '
               + 'challenge configuration — the site owner needs to look at it.'
             : identity.source === 'captcha_required'
-              ? 'Please complete the challenge below first, then try again.'
+              ? CAPTCHA_INCOMPLETE_MESSAGE
               : 'Could not start a session. Check your connection and try again.',
         );
         setOtpStage('idle');

@@ -58,6 +58,15 @@ const SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render
  */
 export const CAPTCHA_SITE_KEY = import.meta.env?.VITE_TURNSTILE_SITE_KEY || null
 
+/**
+ * What a protected form says when a send had no fresh token or the server
+ * refused it. Direction-free on purpose: the widget sits above Send on Sign in
+ * and the counterpart section but below the message in New contract, and
+ * "below" pointed at nothing on two of the three screens (T313).
+ */
+export const CAPTCHA_INCOMPLETE_MESSAGE =
+  'The security check was not completed, or has expired. Complete it and try again.'
+
 /** Whether this build has a challenge to show at all. */
 export function captchaConfigured() {
   return typeof CAPTCHA_SITE_KEY === 'string' && CAPTCHA_SITE_KEY.length > 0

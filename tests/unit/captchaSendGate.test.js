@@ -18,7 +18,7 @@ const { default: SignInView } = await import('../../src/views/SignInView.jsx')
 const { CounterpartEntryForm } = await import('../../src/components/CounterpartEntrySection.jsx')
 const { counterpartAccountFromUser } = await import('../../src/lib/counterpartEntry.js')
 const { ensureActorIdentity } = await import('../../src/lib/identity.js')
-const { captchaConfigured } = await import('../../src/lib/captcha.js')
+const { captchaConfigured, CAPTCHA_INCOMPLETE_MESSAGE } = await import('../../src/lib/captcha.js')
 
 const noop = () => Promise.resolve({ ok: true })
 const sendButton = (html) => html.match(/<button[^>]*>(?:(?!<\/button>).)*Send me a code(?:(?!<\/button>).)*<\/button>/s)?.[0]
@@ -179,4 +179,17 @@ describe('several widgets mounted at once (Codex T232)', () => {
     slots.signin.set(null, byocWidget)
     expect(tokens.signin).toBe('tok-signin-2')
   })
+})
+
+// T313/T315: the widget is above Send on Sign in and the counterpart section
+// but below the message in New contract, so the shared message names no
+// direction, and every screen uses it.
+it('the challenge message names no direction and is the one string all three screens use', () => {
+  expect(CAPTCHA_INCOMPLETE_MESSAGE).toBe('The security check was not completed, or has expired. Complete it and try again.')
+  expect(CAPTCHA_INCOMPLETE_MESSAGE).not.toMatch(/\b(below|above)\b/i)
+  for (const file of ['src/views/SignInView.jsx', 'src/components/CounterpartEntrySection.jsx', 'src/App.jsx']) {
+    const src = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8')
+    expect(src, file).toMatch(/CAPTCHA_INCOMPLETE_MESSAGE/)
+    expect(src, file).not.toMatch(/challenge (below|above)/i)
+  }
 })

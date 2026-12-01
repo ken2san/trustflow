@@ -15,6 +15,7 @@
 import React from 'react';
 import { Mail, ArrowLeft, Loader2, AlertTriangle } from 'lucide-react';
 import { RATE_LIMIT_MESSAGE } from '../lib/earnerAuth.js';
+import { CAPTCHA_INCOMPLETE_MESSAGE } from '../lib/captcha.js';
 
 const REQUEST_ERRORS = {
   unknown_email:
@@ -25,8 +26,7 @@ const REQUEST_ERRORS = {
   not_configured: 'Sign-in is unavailable — this build has no Supabase connection.',
   // Separate from `error` on purpose. "The code could not be sent" sends the
   // reader to look at their mail; the challenge is in front of them.
-  captcha_failed: 'The challenge below was not completed, or has expired. '
-    + 'Complete it and try again.',
+  captcha_failed: CAPTCHA_INCOMPLETE_MESSAGE,
   error: 'The code could not be sent. Try again in a moment.',
 };
 
