@@ -12,7 +12,8 @@
 //
 // Every request this client makes (auth and functions alike) is aborted after
 // COUNTERPART_REQUEST_TIMEOUT_MS, so a stalled request cannot hold a retired
-// client in memory indefinitely (Codex T226 must-fix 3).
+// client in memory indefinitely (Codex T226 must-fix 3), and any response body
+// over COUNTERPART_RESPONSE_MAX_BYTES is refused (Codex T228).
 //
 // Nothing here authorizes anything. The server decides C3, the invite, the
 // distinct owner and a confirmed email.
@@ -31,17 +32,38 @@ export const COUNTERPART_REQUEST_TIMEOUT_MS = 20_000
 
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
 
+// Largest response body the private client accepts. Auth answers are a few
+// KB; Slice 3's credential list is about 250 B a row. Provisional, like the
+// deadline (docs/row10-auth-design-v2.md §2.1).
+export const COUNTERPART_RESPONSE_MAX_BYTES = 256 * 1024
+
+/** A response refused for size. Like a timeout, it says nothing about what the server did. */
+export class CounterpartResponseTooLarge extends Error {
+  constructor(limit) {
+    super(`counterpart response exceeded ${limit} bytes`)
+    this.name = 'CounterpartResponseTooLarge'
+    this.limit = limit
+  }
+}
+
 /**
- * A fetch that aborts after `ms`, and also when the caller's own signal does.
- * The limit covers the whole exchange: the body is read in full under the
- * same deadline and handed back as a buffered Response, so a body that stalls
- * after the headers (the SDK reads it with `json()`) also ends (Codex T227).
- * Buffering means no streamed responses; nothing here streams.
+ * A fetch that aborts after `ms`, and also when the caller's own signal does,
+ * and refuses a body larger than `maxBytes`. The deadline covers the whole
+ * exchange: the body is read in full under it and handed back as a buffered
+ * Response, so a body that stalls after the headers (the SDK reads it with
+ * `json()`) also ends (Codex T227). Buffering means no streamed responses;
+ * nothing here streams.
+ *
+ * The size is counted on the decoded chunks as they arrive, so a missing or
+ * wrong Content-Length, or a compressed body that expands, cannot get past
+ * it; a declared length over the limit is only an early refusal. On refusal
+ * the request is aborted, the stream cancelled and the chunks dropped: no
+ * partial body is ever returned (Codex T228).
  *
  * The global fetch is read per request, not captured. An abort reaches
  * supabase-js as a failed request; it says nothing about what the server did.
  */
-export function fetchWithTimeout(ms, fetchImpl = (...args) => globalThis.fetch(...args)) {
+export function boundedFetch(ms, maxBytes, fetchImpl = (...args) => globalThis.fetch(...args)) {
   return async (input, init = {}) => {
     const controller = new AbortController()
     const { signal } = controller
@@ -50,20 +72,50 @@ export function fetchWithTimeout(ms, fetchImpl = (...args) => globalThis.fetch(.
     const follow = () => controller.abort(outer.reason)
     if (outer?.aborted) follow()
     else outer?.addEventListener?.('abort', follow, { once: true })
-    // Settles only by rejecting, when the deadline or the caller aborts.
+    // Settles only by rejecting, when the deadline, the caller or the size cap aborts.
     const aborted = new Promise((_, reject) => {
       if (signal.aborted) reject(signal.reason)
       else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
     })
+    const tooLarge = () => {
+      const error = new CounterpartResponseTooLarge(maxBytes)
+      controller.abort(error)
+      return error
+    }
     let response = null
+    let reader = null
     try {
       response = await Promise.race([fetchImpl(input, { ...init, signal }), aborted])
-      const body = await Promise.race([response.arrayBuffer(), aborted])
+      const declared = Number(response.headers?.get?.('content-length') ?? '')
+      if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge()
+      let body
+      if (typeof response.body?.getReader === 'function') {
+        reader = response.body.getReader()
+        const chunks = []
+        let total = 0
+        for (;;) {
+          const { done, value } = await Promise.race([reader.read(), aborted])
+          if (done) break
+          total += value.byteLength
+          if (total > maxBytes) throw tooLarge()
+          chunks.push(value)
+        }
+        body = new Uint8Array(total)
+        let offset = 0
+        for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength }
+      } else {
+        // No stream (test doubles, some polyfills): time is bounded, memory is not.
+        body = await Promise.race([response.arrayBuffer(), aborted])
+        if (body.byteLength > maxBytes) throw tooLarge()
+      }
       return new Response(NULL_BODY_STATUSES.has(response.status) ? null : body, {
         status: response.status, statusText: response.statusText, headers: response.headers,
       })
     } catch (error) {
-      try { response?.body?.cancel?.().catch?.(() => {}) } catch { /* best effort */ }
+      try {
+        const cancelled = reader ? reader.cancel(error) : response?.body?.cancel?.(error)
+        cancelled?.catch?.(() => {})
+      } catch { /* best effort */ }
       throw error
     } finally {
       clearTimeout(timer)
@@ -84,11 +136,12 @@ export function createCounterpartAuthClient({
   url = import.meta.env.VITE_SUPABASE_URL,
   anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY,
   timeoutMs = COUNTERPART_REQUEST_TIMEOUT_MS,
+  maxBytes = COUNTERPART_RESPONSE_MAX_BYTES,
 } = {}) {
   if (!url || !anonKey) return null
   return createClient(url, anonKey, {
     auth: { ...COUNTERPART_AUTH_OPTIONS, storageKey: `tf-counterpart-${uniqueSuffix()}` },
-    global: { fetch: fetchWithTimeout(timeoutMs) },
+    global: { fetch: boundedFetch(timeoutMs, maxBytes) },
   })
 }
 

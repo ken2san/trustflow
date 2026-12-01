@@ -7,7 +7,8 @@ import { readFileSync } from 'node:fs'
 // and logout are observed on the wire, not assumed from source.
 
 import {
-  COUNTERPART_AUTH_OPTIONS, createCounterpartAuthClient, createCounterpartAuth, fetchWithTimeout,
+  COUNTERPART_AUTH_OPTIONS, COUNTERPART_RESPONSE_MAX_BYTES, CounterpartResponseTooLarge,
+  createCounterpartAuthClient, createCounterpartAuth, boundedFetch,
 } from '../../src/lib/counterpartAuth.js'
 
 const BASE = 'https://counterpart.test'
@@ -380,12 +381,12 @@ describe('createCounterpartAuth', () => {
   })
 
   it('passes a complete body through, and keeps a null-body status bodiless', async () => {
-    const ok = fetchWithTimeout(1000, async () => json(200, { a: 1 }))
+    const ok = boundedFetch(1000, COUNTERPART_RESPONSE_MAX_BYTES, async () => json(200, { a: 1 }))
     const res = await ok('https://x.test')
     expect(res.status).toBe(200)
     expect(res.headers.get('content-type')).toBe('application/json')
     expect(await res.json()).toEqual({ a: 1 })
-    const empty = await fetchWithTimeout(1000, async () => new Response(null, { status: 204 }))('https://x.test')
+    const empty = await boundedFetch(1000, COUNTERPART_RESPONSE_MAX_BYTES, async () => new Response(null, { status: 204 }))('https://x.test')
     expect(empty.status).toBe(204)
     expect(empty.body).toBeNull()
   })
@@ -397,11 +398,11 @@ describe('createCounterpartAuth', () => {
       init.signal.addEventListener('abort', () => reject(init.signal.reason))
     }))
     const outer = new AbortController()
-    const pending = fetchWithTimeout(60_000, inner)('https://x.test', { signal: outer.signal })
+    const pending = boundedFetch(60_000, COUNTERPART_RESPONSE_MAX_BYTES, inner)('https://x.test', { signal: outer.signal })
     outer.abort(new Error('caller'))
     await expect(pending).rejects.toThrow('caller')
     expect(seen[0].aborted).toBe(true)
-    await expect(fetchWithTimeout(5, inner)('https://x.test')).rejects.toThrow('timed out')
+    await expect(boundedFetch(5, COUNTERPART_RESPONSE_MAX_BYTES, inner)('https://x.test')).rejects.toThrow('timed out')
   })
 
   it('removes the visibility listener at once, even while a request is stalled (Codex T226)', async () => {
@@ -440,5 +441,123 @@ describe('createCounterpartAuth', () => {
     expect([...listeners.values()]).toContain('visibilitychange')
     await auth.dispose()
     expect([...listeners.values()]).not.toContain('visibilitychange')
+  })
+})
+
+// Codex T228 / T309 plan: a response body over the cap is refused while it
+// streams, the stream is cancelled, and nothing partial is returned.
+describe('boundedFetch size cap', () => {
+  const LIMIT = 1024
+  // A body served in `size`-byte chunks, `count` of them (64 by default:
+  // 16 KiB, well over LIMIT, finite so a missing check fails cleanly).
+  // `cancel` records the reason the reader was cancelled with.
+  const streamed = ({ size = 256, count = 64, headers = {}, stallAfter = Infinity } = {}) => {
+    const cancel = vi.fn()
+    const pulled = { n: 0 }
+    const body = new ReadableStream({
+      pull(c) {
+        if (pulled.n >= stallAfter) return new Promise(() => {})
+        if (pulled.n >= count) { c.close(); return undefined }
+        pulled.n += 1
+        c.enqueue(new Uint8Array(size).fill(65))
+        return undefined
+      },
+      cancel,
+    }, { highWaterMark: 0 })
+    return { response: new Response(body, { status: 200, headers }), cancel, pulled }
+  }
+
+  it('refuses a streamed body over the cap with no Content-Length, and cancels the reader', async () => {
+    const { response, cancel, pulled } = streamed()
+    const err = await boundedFetch(60_000, LIMIT, async () => response)('https://x.test').catch(e => e)
+    expect(err).toBeInstanceOf(CounterpartResponseTooLarge)
+    expect(err.limit).toBe(LIMIT)
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(cancel.mock.calls[0][0]).toBe(err)
+    expect(pulled.n).toBe(LIMIT / 256 + 1) // stopped at the first chunk over the cap
+  })
+
+  it('refuses a declared Content-Length over the cap before reading', async () => {
+    const { response, cancel, pulled } = streamed({ headers: { 'content-length': String(LIMIT + 1) } })
+    await expect(boundedFetch(60_000, LIMIT, async () => response)('https://x.test'))
+      .rejects.toBeInstanceOf(CounterpartResponseTooLarge)
+    expect(pulled.n).toBe(0)
+    expect(cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('still refuses when Content-Length understates the body', async () => {
+    const { response, cancel } = streamed({ headers: { 'content-length': '10' } })
+    await expect(boundedFetch(60_000, LIMIT, async () => response)('https://x.test'))
+      .rejects.toBeInstanceOf(CounterpartResponseTooLarge)
+    expect(cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('passes a body of exactly the cap, byte for byte', async () => {
+    const { response, cancel } = streamed({ count: LIMIT / 256 })
+    const res = await boundedFetch(60_000, LIMIT, async () => response)('https://x.test')
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    expect(bytes.byteLength).toBe(LIMIT)
+    expect(bytes.every(b => b === 65)).toBe(true)
+    expect(cancel).not.toHaveBeenCalled()
+  })
+
+  it('the deadline still ends a body that stalls under the cap', async () => {
+    const { response, cancel } = streamed({ stallAfter: 1 })
+    await expect(boundedFetch(20, LIMIT, async () => response)('https://x.test')).rejects.toThrow('timed out')
+    expect(cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('without a stream, an over-cap body is still refused after reading', async () => {
+    const big = { status: 200, statusText: 'OK', headers: new Headers(), body: null, arrayBuffer: async () => new ArrayBuffer(LIMIT + 1) }
+    await expect(boundedFetch(60_000, LIMIT, async () => big)('https://x.test'))
+      .rejects.toBeInstanceOf(CounterpartResponseTooLarge)
+    const small = { ...big, arrayBuffer: async () => new ArrayBuffer(LIMIT) }
+    expect((await boundedFetch(60_000, LIMIT, async () => small)('https://x.test')).status).toBe(200)
+  })
+
+  it('the private client uses the 256 KiB cap by default', () => {
+    expect(COUNTERPART_RESPONSE_MAX_BYTES).toBe(256 * 1024)
+    const src = readFileSync(new URL('../../src/lib/counterpartAuth.js', import.meta.url), 'utf8')
+    expect(src).toMatch(/maxBytes = COUNTERPART_RESPONSE_MAX_BYTES/)
+    expect(src).toMatch(/global: \{ fetch: boundedFetch\(timeoutMs, maxBytes\) \}/)
+  })
+
+  describe('through the real supabase-js', () => {
+    const capped = () => createCounterpartAuthClient({ url: BASE, anonKey: KEY, maxBytes: LIMIT })
+    const oversized = (status = 200) => new Response(JSON.stringify({ pad: 'x'.repeat(LIMIT) }), {
+      status, headers: { 'content-type': 'application/json' },
+    })
+
+    it('an oversized verify answer asks for a new code, reveals nothing and retires the slot', async () => {
+      const onAccount = vi.fn()
+      const made = vi.fn(capped)
+      const auth = createCounterpartAuth({ makeClient: made, onAccount })
+      server.override.verify = () => oversized()
+      expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'needs_new_code' })
+      expect(auth.account.status).toBe('none')
+      expect(onAccount).not.toHaveBeenCalled()
+      // The refused body never reached the SDK, so this client holds no
+      // session to log out; a session the server may have made is unreachable.
+      await flush()
+      expect(server.of('/auth/v1/logout')).toHaveLength(0)
+      // The slot was retired: the next send starts a new client.
+      delete server.override.verify
+      await auth.requestCode('a@b.c')
+      expect(made).toHaveBeenCalledTimes(2)
+    })
+
+    it('an oversized live read after a good verify also asks for a new code', async () => {
+      const auth = createCounterpartAuth({ makeClient: capped })
+      server.override.user = () => oversized()
+      expect(await auth.verify('a@b.c', '1')).toEqual({ user: null, reason: 'needs_new_code' })
+      for (let i = 0; i < 20 && !server.of('/auth/v1/logout').length; i += 1) await new Promise(r => setTimeout(r, 10))
+      expect(server.of('/auth/v1/logout').map(c => c.auth)).toEqual(['Bearer at-1'])
+    })
+
+    it('an oversized code-send answer is a plain error', async () => {
+      const auth = createCounterpartAuth({ makeClient: capped })
+      server.override.otp = () => oversized()
+      expect(await auth.requestCode('a@b.c')).toEqual({ ok: false, reason: 'error' })
+    })
   })
 })
