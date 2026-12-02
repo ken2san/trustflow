@@ -898,13 +898,16 @@ describe('Row 10 counterpart credential helpers', () => {
     expect(isGrantForContract(row, OTHER_DEAL, 'counterpart_account')).toBe(false)
   })
 
-  it('issues with issuer_kind counterpart_account and the invite, and validates locally first', async () => {
-    invoke.mockResolvedValue(created({ grant: cpGrant, secret: SECRET }))
+  it('issues with issuer_kind counterpart_account and the invite on the given client, and validates locally first', async () => {
+    const cpInvoke = vi.fn().mockResolvedValue(created({ grant: cpGrant, secret: SECRET }))
+    const cpClient = { functions: { invoke: cpInvoke } }
     const res = await issueCounterpartCredential({
-      contractId: DEAL, invite: INVITE, scopes: ['read', 'accept'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW,
+      client: cpClient, contractId: DEAL, invite: INVITE, scopes: ['read', 'accept'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW,
     })
     expect(res).toEqual({ outcome: 'issued', grant: cpGrant, token: `${GRANT_ID}.${SECRET}`, reason: null, limit: null })
-    expect(invoke.mock.calls[0][1].body).toEqual({
+    expect(cpInvoke).toHaveBeenCalledTimes(1)
+    expect(invoke).not.toHaveBeenCalled()
+    expect(cpInvoke.mock.calls[0][1].body).toEqual({
       action: 'issue',
       contract_id: DEAL,
       issuer_kind: 'counterpart_account',
@@ -913,8 +916,8 @@ describe('Row 10 counterpart credential helpers', () => {
       invite: INVITE,
     })
 
-    invoke.mockClear()
-    const base = { contractId: DEAL, invite: INVITE, scopes: ['read'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW }
+    cpInvoke.mockClear()
+    const base = { client: cpClient, contractId: DEAL, invite: INVITE, scopes: ['read'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW }
     expect((await issueCounterpartCredential({ ...base, contractId: 'bad' })).reason).toBe('invalid_contract')
     expect((await issueCounterpartCredential({ ...base, invite: undefined })).reason).toBe('invite_required')
     expect((await issueCounterpartCredential({ ...base, invite: '' })).reason).toBe('invite_required')
@@ -924,39 +927,106 @@ describe('Row 10 counterpart credential helpers', () => {
     expect((await issueCounterpartCredential({
       ...base, expiresAt: new Date(NOW + MAX_GRANT_MS + 1000).toISOString(),
     })).reason).toBe('expiry_exceeds_cap')
+    expect(cpInvoke).not.toHaveBeenCalled()
     expect(invoke).not.toHaveBeenCalled()
   })
 
   it('fails closed on an owner-kind or foreign-deal response, 403 not_authorized and 503', async () => {
-    const args = { contractId: DEAL, invite: INVITE, scopes: ['read'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW }
+    const cpInvoke = vi.fn()
+    const cpClient = { functions: { invoke: cpInvoke } }
+    const args = { client: cpClient, contractId: DEAL, invite: INVITE, scopes: ['read'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW }
     const unknown = { outcome: 'unknown', grant: null, token: null, reason: 'invalid_response', limit: null }
-    invoke.mockResolvedValue(created({ grant: { ...cpGrant, issuer_kind: 'owner_account' }, secret: SECRET }))
+    cpInvoke.mockResolvedValue(created({ grant: { ...cpGrant, issuer_kind: 'owner_account' }, secret: SECRET }))
     expect(await issueCounterpartCredential(args)).toEqual(unknown)
-    invoke.mockResolvedValue(created({ grant: { ...cpGrant, contract_id: OTHER_DEAL }, secret: SECRET }))
+    cpInvoke.mockResolvedValue(created({ grant: { ...cpGrant, contract_id: OTHER_DEAL }, secret: SECRET }))
     expect(await issueCounterpartCredential(args)).toEqual(unknown)
-    invoke.mockResolvedValue(created({ grant: cpGrant, secret: 'A'.repeat(64) }))
+    cpInvoke.mockResolvedValue(created({ grant: cpGrant, secret: 'A'.repeat(64) }))
     expect(await issueCounterpartCredential(args)).toEqual(unknown)
 
-    invoke.mockResolvedValue(httpError(403, { error: 'not_authorized' }))
+    cpInvoke.mockResolvedValue(httpError(403, { error: 'not_authorized' }))
     expect(await issueCounterpartCredential(args)).toEqual({ outcome: 'not_issued', grant: null, token: null, reason: 'not_authorized', limit: null })
-    invoke.mockResolvedValue(httpError(503, { error: 'issuance_disabled' }))
+    cpInvoke.mockResolvedValue(httpError(503, { error: 'issuance_disabled' }))
     expect(await issueCounterpartCredential(args)).toEqual({ outcome: 'not_issued', grant: null, token: null, reason: 'issuance_disabled', limit: null })
+    expect(invoke).not.toHaveBeenCalled()
   })
 
-  it('lists counterpart rows only, and revokes with the same body as the owner', async () => {
+  it('lists counterpart rows only, and revokes on the given client without touching the shared singleton', async () => {
+    const cpInvoke = vi.fn()
+    const cpClient = { functions: { invoke: cpInvoke } }
     const row = { ...cpGrant, created_at: new Date(NOW).toISOString(), revoked_at: null }
     delete row.status
-    invoke.mockResolvedValue(created({ grants: [row] }))
-    expect(await listCounterpartCredentials(DEAL)).toEqual({ grants: [row], reason: null, counts: null })
-    expect(invoke.mock.calls[0][1].body).toEqual({ action: 'list', contract_id: DEAL })
-    invoke.mockResolvedValue(created({ grants: [{ ...row, issuer_kind: 'owner_account' }] }))
-    expect(await listCounterpartCredentials(DEAL)).toEqual({ grants: null, reason: 'invalid_response', counts: null })
-    expect(await listCounterpartCredentials('bad')).toEqual({ grants: null, reason: 'invalid_contract', counts: null })
+    cpInvoke.mockResolvedValue(created({ grants: [row] }))
+    expect(await listCounterpartCredentials({ contractId: DEAL, client: cpClient })).toEqual({ grants: [row], reason: null, counts: null })
+    expect(cpInvoke.mock.calls[0][1].body).toEqual({ action: 'list', contract_id: DEAL })
+    cpInvoke.mockResolvedValue(created({ grants: [{ ...row, issuer_kind: 'owner_account' }] }))
+    expect(await listCounterpartCredentials({ contractId: DEAL, client: cpClient })).toEqual({ grants: null, reason: 'invalid_response', counts: null })
+    expect(await listCounterpartCredentials({ contractId: 'bad', client: cpClient })).toEqual({ grants: null, reason: 'invalid_contract', counts: null })
 
-    invoke.mockReset()
-    invoke.mockResolvedValue({ data: { status: 'revoked' }, error: null })
-    expect(await revokeCounterpartCredential({ contractId: DEAL, grantId: GRANT_ID })).toEqual({ revoked: true, reason: null })
-    expect(invoke.mock.calls[0][1].body).toEqual({ action: 'revoke', contract_id: DEAL, id: GRANT_ID })
+    cpInvoke.mockReset()
+    expect(await revokeCounterpartCredential({ contractId: 'bad', grantId: GRANT_ID, client: cpClient })).toEqual({
+      revoked: false, reason: 'invalid_contract',
+    })
+    expect(await revokeCounterpartCredential({ contractId: DEAL, grantId: 'bad', client: cpClient })).toEqual({
+      revoked: false, reason: 'invalid_grant_id',
+    })
+    expect(cpInvoke).not.toHaveBeenCalled()
+
+    cpInvoke.mockResolvedValue({ data: { status: 'revoked' }, error: null })
+    expect(await revokeCounterpartCredential({ contractId: DEAL, grantId: GRANT_ID, client: cpClient })).toEqual({ revoked: true, reason: null })
+    expect(cpInvoke.mock.calls[0][1].body).toEqual({ action: 'revoke', contract_id: DEAL, id: GRANT_ID })
+    expect(cpInvoke.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal)
+
+    cpInvoke.mockResolvedValue(httpError(403, { error: 'not_authorized' }))
+    expect(await revokeCounterpartCredential({ contractId: DEAL, grantId: GRANT_ID, client: cpClient })).toEqual({
+      revoked: false, reason: 'not_authorized',
+    })
+    cpInvoke.mockResolvedValue({ data: { status: 'unexpected' }, error: null })
+    expect(await revokeCounterpartCredential({ contractId: DEAL, grantId: GRANT_ID, client: cpClient })).toEqual({
+      revoked: false, reason: 'invalid_response',
+    })
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('refuses missing or non-invoke client with no_client and zero requests on all three counterpart helpers (S3-1)', async () => {
+    const badClients = [undefined, null, {}, { functions: null }, { functions: {} }, { functions: { invoke: 'nope' } }, 42]
+    for (const client of badClients) {
+      const label = JSON.stringify(client)
+      expect(await listCounterpartCredentials({ contractId: DEAL, client }), `list ${label}`)
+        .toEqual({ grants: null, reason: 'no_client', counts: null })
+      expect(await issueCounterpartCredential({
+        client, contractId: DEAL, invite: INVITE, scopes: ['read'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW,
+      }), `issue ${label}`).toEqual({ outcome: 'not_issued', grant: null, token: null, reason: 'no_client', limit: null })
+      expect(await revokeCounterpartCredential({ contractId: DEAL, grantId: GRANT_ID, client }), `revoke ${label}`)
+        .toEqual({ revoked: false, reason: 'no_client' })
+    }
+    expect(await listCounterpartCredentials()).toEqual({ grants: null, reason: 'no_client', counts: null })
+    expect(await issueCounterpartCredential()).toEqual({ outcome: 'not_issued', grant: null, token: null, reason: 'no_client', limit: null })
+    expect(await revokeCounterpartCredential()).toEqual({ revoked: false, reason: 'no_client' })
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('uses the given counterpart client rather than the shared singleton on list, issue and revoke (S3-1)', async () => {
+    const cpInvoke = vi.fn()
+    const cpClient = { functions: { invoke: cpInvoke } }
+    const row = { ...cpGrant, created_at: new Date(NOW).toISOString(), revoked_at: null }
+    delete row.status
+
+    cpInvoke.mockResolvedValueOnce(created({ grants: [row], live_count: 1, inactive_omitted: 0 }))
+    expect(await listCounterpartCredentials({ contractId: DEAL, client: cpClient })).toEqual({
+      grants: [row], reason: null, counts: { liveCount: 1, inactiveOmitted: 0 },
+    })
+
+    cpInvoke.mockResolvedValueOnce(created({ grant: cpGrant, secret: SECRET }))
+    expect(await issueCounterpartCredential({
+      client: cpClient, contractId: DEAL, invite: INVITE, scopes: ['read', 'accept'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW,
+    })).toEqual({ outcome: 'issued', grant: cpGrant, token: `${GRANT_ID}.${SECRET}`, reason: null, limit: null })
+
+    cpInvoke.mockResolvedValueOnce({ data: { status: 'revoked' }, error: null })
+    expect(await revokeCounterpartCredential({ contractId: DEAL, grantId: GRANT_ID, client: cpClient }))
+      .toEqual({ revoked: true, reason: null })
+
+    expect(cpInvoke).toHaveBeenCalledTimes(3)
+    expect(invoke).not.toHaveBeenCalled()
   })
 
   it('uses only wire codes and local codes, with counterpart wording opt-in', () => {
@@ -1084,13 +1154,16 @@ describe('B4 issue classification: (status, error word) pairs only', () => {
   })
 
   it('refuses a missing or invalid issuer before sending, in both helpers', async () => {
+    const cpInvoke = vi.fn().mockResolvedValue(created({ grant: b4Grant({ issuer_kind: 'counterpart_account' }), secret: SECRET }))
+    const cpClient = { functions: { invoke: cpInvoke } }
     invoke.mockResolvedValue(created({ grant: b4Grant(), secret: SECRET }))
-    const cp = { contractId: DEAL, invite: 'abcdef66-6666-4666-8666-66666666abcd', scopes: ['read'], expiresAt: B4_EXPIRY, nowMs: NOW }
+    const cp = { client: cpClient, contractId: DEAL, invite: 'abcdef66-6666-4666-8666-66666666abcd', scopes: ['read'], expiresAt: B4_EXPIRY, nowMs: NOW }
     for (const issuerUserId of [undefined, null, '', 'not-a-uuid', 'ABCDEF66-6666-4666-8666-66666666ABCD', 42]) {
       expect(await issueOwnerCredential({ ...issueArgs, issuerUserId }), String(issuerUserId)).toEqual(notIssuedResult('invalid_issuer'))
       expect(await issueCounterpartCredential({ ...cp, issuerUserId }), String(issuerUserId)).toEqual(notIssuedResult('invalid_issuer'))
     }
     expect(invoke).not.toHaveBeenCalled()
+    expect(cpInvoke).not.toHaveBeenCalled()
   })
 
   it('keeps the mark when a valid-looking body arrives without a 201', async () => {

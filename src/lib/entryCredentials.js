@@ -398,6 +398,7 @@ export async function invokeCredentialFunction(body, { client = supabase, deadli
 const errorWord = res => (typeof res?.data?.error === 'string' ? res.data.error : null)
 const isCount = v => Number.isSafeInteger(v) && v >= 0
 const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key)
+const hasInvokeClient = client => typeof client?.functions?.invoke === 'function'
 
 // The optional counts B3 adds next to `grants`. An older Edge sends none:
 // `null` then means "not reported", never zero (Codex T242).
@@ -415,23 +416,25 @@ function readListCounts(data) {
  * @returns {Promise<{ grants: Array|null, reason: string|null, counts: { liveCount: number, inactiveOmitted: number }|null }>}
  */
 export async function listOwnerCredentials(contractId) {
-  return listCredentials(contractId, 'owner_account')
+  return listCredentials(contractId, 'owner_account', supabase)
 }
 
 /**
  * List the signed-in issuer's `counterpart_account` credentials for one deal.
- * Fail-closed on any row of another deal or another issuer kind.
+ * Requires the counterpart slot's client; never falls back to the shared
+ * singleton. Fail-closed on any row of another deal or another issuer kind.
  */
-export async function listCounterpartCredentials(contractId) {
-  return listCredentials(contractId, 'counterpart_account')
+export async function listCounterpartCredentials({ contractId, client } = {}) {
+  if (!hasInvokeClient(client)) return { grants: null, reason: 'no_client', counts: null }
+  return listCredentials(contractId, 'counterpart_account', client)
 }
 
-async function listCredentials(contractId, issuerKind) {
+async function listCredentials(contractId, issuerKind, client) {
   const fail = reason => ({ grants: null, reason, counts: null })
   if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) return fail('invalid_contract')
-  if (!supabase) return fail('unavailable')
+  if (!hasInvokeClient(client)) return fail(issuerKind === 'owner_account' ? 'unavailable' : 'no_client')
 
-  const res = await invokeCredentialFunction({ action: 'list', contract_id: contractId })
+  const res = await invokeCredentialFunction({ action: 'list', contract_id: contractId }, { client })
   if (!res.answered || res.relay) return fail('error')
   if (!res.ok) return fail(errorWord(res) ?? 'error')
 
@@ -457,17 +460,21 @@ export async function issueOwnerCredential({ contractId, scopes, expiresAt, issu
   if (typeof issuerUserId !== 'string' || !UUID_RE.test(issuerUserId)) return notIssued('invalid_issuer')
   const checkedScopes = validateOwnerScopes(scopes)
   if (!checkedScopes.ok) return notIssued(checkedScopes.reason)
-  return issueCredential({ contractId, issuerKind: 'owner_account', scopes: checkedScopes.scopes, expiresAt, nowMs, issuerUserId })
+  return issueCredential({
+    contractId, issuerKind: 'owner_account', scopes: checkedScopes.scopes, expiresAt, nowMs, issuerUserId, client: supabase,
+  })
 }
 
 /**
- * Issue a `counterpart_account` credential before acceptance. The invite token
- * from the deal's link is required (a lowercase UUID, as the server compares
+ * Issue a `counterpart_account` credential before acceptance. Requires the
+ * counterpart slot's client (never falls back to the shared singleton) and the
+ * invite token from the deal's link (a lowercase UUID, as the server compares
  * it with `invite_token::text`); the server binds the grant to its SHA-256.
  * Same one-time, memory-only token and the same outcome classes as the owner
  * path.
  */
-export async function issueCounterpartCredential({ contractId, invite, scopes, expiresAt, issuerUserId, nowMs = Date.now() }) {
+export async function issueCounterpartCredential({ contractId, invite, scopes, expiresAt, issuerUserId, client, nowMs = Date.now() } = {}) {
+  if (!hasInvokeClient(client)) return notIssued('no_client')
   if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) return notIssued('invalid_contract')
   // The confirmed account the secret may be shown to; without it nothing is sent.
   if (typeof issuerUserId !== 'string' || !UUID_RE.test(issuerUserId)) return notIssued('invalid_issuer')
@@ -476,7 +483,7 @@ export async function issueCounterpartCredential({ contractId, invite, scopes, e
   const checkedScopes = validateCounterpartScopes(scopes)
   if (!checkedScopes.ok) return notIssued(checkedScopes.reason)
   return issueCredential({
-    contractId, issuerKind: 'counterpart_account', scopes: checkedScopes.scopes, expiresAt, nowMs, invite, issuerUserId,
+    contractId, issuerKind: 'counterpart_account', scopes: checkedScopes.scopes, expiresAt, nowMs, invite, issuerUserId, client,
   })
 }
 
@@ -542,10 +549,10 @@ export function classifyIssue(res, { contractId, issuerKind, issuerUserId }) {
   return { outcome: 'issued', grant, token, reason: null, limit: null }
 }
 
-async function issueCredential({ contractId, issuerKind, scopes, expiresAt, nowMs, invite, issuerUserId }) {
+async function issueCredential({ contractId, issuerKind, scopes, expiresAt, nowMs, invite, issuerUserId, client }) {
   const checkedExpiry = validateExpiryIso(expiresAt, nowMs)
   if (!checkedExpiry.ok) return notIssued(checkedExpiry.reason)
-  if (!supabase) return notIssued('unavailable')
+  if (!hasInvokeClient(client)) return notIssued(issuerKind === 'owner_account' ? 'unavailable' : 'no_client')
 
   const body = {
     action: 'issue',
@@ -555,7 +562,7 @@ async function issueCredential({ contractId, issuerKind, scopes, expiresAt, nowM
     expires_at: checkedExpiry.expiresAt,
   }
   if (invite !== undefined) body.invite = invite
-  const res = await invokeCredentialFunction(body)
+  const res = await invokeCredentialFunction(body, { client })
   return classifyIssue(res, { contractId, issuerKind, issuerUserId })
 }
 
@@ -581,11 +588,31 @@ export async function revokeOwnerCredential({ contractId, grantId }) {
 }
 
 /**
- * Revoke one of the signed-in counterpart's credentials on one deal. The
- * request is the owner's: the server scopes revoke by the caller's account.
+ * Revoke one of the signed-in counterpart's credentials on one deal. Requires
+ * the counterpart slot's client; never delegates to the owner helper or falls
+ * back to the shared singleton.
+ *
+ * @returns {Promise<{ revoked: boolean, reason: string|null }>}
  */
-export async function revokeCounterpartCredential({ contractId, grantId }) {
-  return revokeOwnerCredential({ contractId, grantId })
+export async function revokeCounterpartCredential({ contractId, grantId, client } = {}) {
+  if (!hasInvokeClient(client)) {
+    return { revoked: false, reason: 'no_client' }
+  }
+  if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) {
+    return { revoked: false, reason: 'invalid_contract' }
+  }
+  if (typeof grantId !== 'string' || !UUID_RE.test(grantId)) {
+    return { revoked: false, reason: 'invalid_grant_id' }
+  }
+
+  const res = await invokeCredentialFunction(
+    { action: 'revoke', contract_id: contractId, id: grantId },
+    { client },
+  )
+  if (!res.answered || res.relay) return { revoked: false, reason: 'error' }
+  if (!res.ok) return { revoked: false, reason: errorWord(res) ?? 'error' }
+  if (res.data?.status !== 'revoked') return { revoked: false, reason: 'invalid_response' }
+  return { revoked: true, reason: null }
 }
 
 // One live controller per (contract, issuer) in this tab (Codex T246): a new
