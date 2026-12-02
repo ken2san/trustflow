@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 
 import {
   COUNTERPART_AUTH_OPTIONS, COUNTERPART_RESPONSE_MAX_BYTES, CounterpartResponseTooLarge,
-  createCounterpartAuthClient, createCounterpartAuth, boundedFetch,
+  createCounterpartAuthClient, createCounterpartAuth, boundedFetch, DISPATCH_EXPIRY_MARGIN_MS,
 } from '../../src/lib/counterpartAuth.js'
 
 const BASE = 'https://counterpart.test'
@@ -41,9 +41,10 @@ function fakeGoTrue() {
       const user = userFor(body.email)
       const token = `at-${++n}`
       sessions.set(token, override.liveUser?.(user) ?? user)
+      const expiresIn = override.expiresIn ?? 3600
       return json(200, {
-        access_token: token, token_type: 'bearer', expires_in: 3600,
-        expires_at: Math.floor(Date.now() / 1000) + 3600, refresh_token: `rt-${n}`, user,
+        access_token: token, token_type: 'bearer', expires_in: expiresIn,
+        expires_at: Math.floor(Date.now() / 1000) + expiresIn, refresh_token: `rt-${n}`, user,
       })
     }
     if (path === '/auth/v1/user' && method === 'GET') {
@@ -56,6 +57,7 @@ function fakeGoTrue() {
       sessions.delete(auth?.replace(/^Bearer /, ''))
       return new Response(null, { status: 204 })
     }
+    if (path.startsWith('/functions/v1/')) return override.functions?.({ path, method, auth, body }) ?? json(200, { grants: [] })
     return json(404, { msg: `unexpected ${method} ${path}` })
   }
 
@@ -585,5 +587,149 @@ describe('boundedFetch size cap', () => {
       server.override.otp = () => oversized()
       expect(await auth.requestCode('a@b.c')).toEqual({ ok: false, reason: 'error' })
     })
+  })
+})
+
+// ── Slice 3 S3-2: dispatch, a call on the slot's client ─────────────────────
+describe('createCounterpartAuth dispatch', () => {
+  const FN = '/functions/v1/manage-entry-agent-credential'
+  const listCall = client => client.functions.invoke('manage-entry-agent-credential', {
+    body: { action: 'list', contract_id: '11111111-1111-4111-8111-111111111111' },
+  })
+  const verified = async (over = {}) => {
+    const auth = createCounterpartAuth({ makeClient, ...over })
+    expect((await auth.verify('a@example.com', '12345678')).reason).toBeNull()
+    return auth
+  }
+  const refreshCalls = () => server.calls.filter(c => c.path === '/auth/v1/token')
+
+  it('runs the call on the slot client with that slot bearer, and returns only the value', async () => {
+    const auth = await verified()
+    const res = await auth.dispatch(listCall)
+    expect(res.ok).toBe(true)
+    expect(Object.keys(res).sort()).toEqual(['ok', 'value'])
+    expect(res.value.data).toEqual({ grants: [] })
+    const [call] = server.of(FN)
+    expect(call.auth).toBe('Bearer at-1')
+    expect(call.body).toEqual({ action: 'list', contract_id: '11111111-1111-4111-8111-111111111111' })
+    expect(refreshCalls()).toEqual([])
+    expect(storageWrites).toEqual([])
+  })
+
+  it('never exposes the client or the expiry outside fn', async () => {
+    const auth = await verified()
+    expect(Object.keys(auth).sort()).toEqual(['account', 'dispatch', 'dispose', 'requestCode', 'switchAccount', 'verify'])
+    expect(JSON.stringify(auth.account)).not.toMatch(/expires|client|token/)
+  })
+
+  it('refuses without running fn when nothing is verified: no slot, an unverified slot, after a switch', async () => {
+    const fn = vi.fn()
+    const fresh = createCounterpartAuth({ makeClient })
+    expect(await fresh.dispatch(fn)).toEqual({ ok: false, reason: 'not_verified' })
+    // A slot exists (a code was sent) but no account is verified yet.
+    await fresh.requestCode('a@example.com')
+    expect(await fresh.dispatch(fn)).toEqual({ ok: false, reason: 'not_verified' })
+    // An unconfirmed account retires the slot.
+    server.override.liveUser = u => ({ ...u, email_confirmed_at: null })
+    expect((await fresh.verify('a@example.com', '12345678')).reason).toBe('unconfirmed')
+    expect(await fresh.dispatch(fn)).toEqual({ ok: false, reason: 'not_verified' })
+    delete server.override.liveUser
+    // Verified, then retired by a switch.
+    const auth = await verified()
+    await auth.switchAccount()
+    expect(await auth.dispatch(fn)).toEqual({ ok: false, reason: 'not_verified' })
+    expect(fn).not.toHaveBeenCalled()
+    expect(server.of(FN)).toEqual([])
+  })
+
+  it('refuses a disposed form', async () => {
+    const fn = vi.fn()
+    const auth = await verified()
+    await auth.dispose()
+    expect(await auth.dispatch(fn)).toEqual({ ok: false, reason: 'superseded' })
+    expect(fn).not.toHaveBeenCalled()
+  })
+
+  it('refuses a session near expiry, inside or outside the SDK refresh window, and sends no refresh', async () => {
+    const fn = vi.fn(listCall)
+    const auth = await verified()
+    const expMs = (Math.floor(Date.now() / 1000) + 3600) * 1000
+    // 60 s and 89 s left: inside auth-js's 90 s on-demand refresh window.
+    // 100, 150 and 180 s left: outside it, but inside the call's own margin.
+    for (const left of [60, 89, 100, 150, 180]) {
+      expect(await auth.dispatch(fn, { nowMs: expMs - left * 1000 }), String(left)).toEqual({ ok: false, reason: 'needs_new_code' })
+    }
+    expect(fn).not.toHaveBeenCalled()
+    expect(server.of(FN)).toEqual([])
+    expect(refreshCalls()).toEqual([])
+  })
+
+  it('applies the margin exactly: refused at 180 s left, allowed just above', async () => {
+    const auth = await verified()
+    const exp = Math.floor(Date.now() / 1000) + 3600
+    expect(await auth.dispatch(listCall, { nowMs: exp * 1000 - DISPATCH_EXPIRY_MARGIN_MS })).toEqual({ ok: false, reason: 'needs_new_code' })
+    expect((await auth.dispatch(listCall, { nowMs: exp * 1000 - DISPATCH_EXPIRY_MARGIN_MS - 2_000 })).ok).toBe(true)
+    expect(DISPATCH_EXPIRY_MARGIN_MS).toBeGreaterThan(90_000 + 30_000)
+  })
+
+  it('refuses when the verified session carried no expiry', async () => {
+    const invoke = vi.fn()
+    const user = userFor('a@example.com')
+    const stub = {
+      auth: {
+        verifyOtp: async () => ({ data: { user, session: { access_token: 'x' } }, error: null }),
+        getUser: async () => ({ data: { user }, error: null }),
+        signOut: async () => ({ error: null }),
+      },
+      functions: { invoke },
+    }
+    const auth = createCounterpartAuth({ makeClient: () => stub })
+    expect((await auth.verify('a@example.com', '1')).reason).toBeNull()
+    expect(await auth.dispatch(c => c.functions.invoke('x'))).toEqual({ ok: false, reason: 'needs_new_code' })
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('drops a result that lands after switchAccount, and retirement waits for the call before logout', async () => {
+    const auth = await verified()
+    const release = server.park('manage-entry-agent-credential')
+    const pending = auth.dispatch(listCall)
+    await flush()
+    expect(server.of(FN)).toHaveLength(1)
+    const switched = auth.switchAccount()
+    await flush()
+    // The call is still in flight: no logout yet.
+    expect(server.of('/auth/v1/logout')).toEqual([])
+    release()
+    expect(await pending).toEqual({ ok: false, reason: 'superseded' })
+    expect(await switched).toEqual({ signOutOk: true })
+    expect(server.of('/auth/v1/logout')).toHaveLength(1)
+    expect(server.of('/auth/v1/logout')[0].auth).toBe('Bearer at-1')
+  })
+
+  it('drops a result that lands after dispose', async () => {
+    const auth = await verified()
+    const release = server.park('manage-entry-agent-credential')
+    const pending = auth.dispatch(listCall)
+    await flush()
+    const disposed = auth.dispose()
+    release()
+    expect(await pending).toEqual({ ok: false, reason: 'superseded' })
+    await disposed
+    expect(server.of('/auth/v1/logout')).toHaveLength(1)
+  })
+
+  it('turns a throwing fn into an error, and retirement does not wait on it afterwards', async () => {
+    const auth = await verified()
+    expect(await auth.dispatch(async () => { throw new Error('boom') })).toEqual({ ok: false, reason: 'error' })
+    expect(await auth.switchAccount()).toEqual({ signOutOk: true })
+  })
+
+  it('a second form never sees the first form session on its calls', async () => {
+    const one = await verified()
+    const two = createCounterpartAuth({ makeClient })
+    expect((await two.verify('b@example.com', '12345678')).reason).toBeNull()
+    await one.dispatch(listCall)
+    await two.dispatch(listCall)
+    expect(server.of(FN).map(c => c.auth)).toEqual(['Bearer at-1', 'Bearer at-2'])
   })
 })

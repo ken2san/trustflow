@@ -156,6 +156,14 @@ export function createCounterpartAuthClient({
 
 const NO_ACCOUNT = Object.freeze({ status: 'none', userId: null, email: null })
 
+// A call on the slot needs this much session left. auth-js 2.99.1 refreshes a
+// session on demand inside getSession() once it is within 90 s of expiry
+// (EXPIRY_MARGIN_MS), and functions.invoke reads the session for its bearer.
+// 180 s = that 90 s + the 30 s outer deadline of a credential call + 60 s of
+// slack, so a call never runs on a session the SDK would refresh (design §2.2:
+// an expired session asks for a new code instead, K2).
+export const DISPATCH_EXPIRY_MARGIN_MS = 180_000
+
 const sameAddress = (a, b) => (
   typeof a === 'string' && typeof b === 'string'
   && a.trim().length > 0 && a.trim().toLowerCase() === b.trim().toLowerCase()
@@ -197,7 +205,7 @@ export function createCounterpartAuth({
     if (!slot) {
       const client = makeClient()
       if (!client) return null
-      slot = { client, ops: new Set(), retired: false, account: NO_ACCOUNT }
+      slot = { client, ops: new Set(), retired: false, account: NO_ACCOUNT, expiresAtMs: Number.NaN }
     }
     return slot
   }
@@ -229,6 +237,7 @@ export function createCounterpartAuth({
   const retire = async (s) => {
     s.retired = true
     s.account = NO_ACCOUNT
+    s.expiresAtMs = Number.NaN
     const client = s.client
     const local = cleanUpLocally(client)
     await Promise.allSettled([...s.ops])
@@ -326,8 +335,46 @@ export function createCounterpartAuth({
       if (account.status !== 'verified' || !sameAddress(account.email, address)) return reject('unconfirmed')
 
       s.account = account
+      // The session this account was verified with: dispatch refuses once it
+      // is near expiry. Missing or malformed stays NaN, so dispatch refuses.
+      s.expiresAtMs = Number(data?.session?.expires_at) * 1000
       onAccount(account)
       return { user, reason: null }
+    },
+
+    /**
+     * Run one call on this form's client for its verified account (Slice 3
+     * issue, list and revoke; design §2.2). The client reaches only `fn`.
+     *
+     * Refused without running `fn`: a disposed form ('superseded'); no slot, a
+     * retired one, or no verified account ('not_verified'); a session within
+     * DISPATCH_EXPIRY_MARGIN_MS of expiry ('needs_new_code'). The call is
+     * tracked, so retirement waits for it before asking to revoke the session.
+     * `fn` must bound its own duration (the credential helpers do: 30 s).
+     * If the slot was switched or disposed while the call ran, its value is
+     * dropped ('superseded'), even if the server already acted on it.
+     *
+     * @template T
+     * @param {(client: object) => Promise<T>} fn
+     * @returns {Promise<{ ok: true, value: T } | { ok: false, reason: 'superseded'|'not_verified'|'needs_new_code'|'error' }>}
+     */
+    async dispatch(fn, { nowMs = Date.now() } = {}) {
+      if (disposed) return { ok: false, reason: 'superseded' }
+      const s = slot
+      if (!s || s.retired || s.account.status !== 'verified') return { ok: false, reason: 'not_verified' }
+      if (!(s.expiresAtMs - nowMs > DISPATCH_EXPIRY_MARGIN_MS)) return { ok: false, reason: 'needs_new_code' }
+      const client = s.client
+      const op = (async () => fn(client))()
+      s.ops.add(op)
+      op.then(() => s.ops.delete(op), () => s.ops.delete(op))
+      let value
+      try {
+        value = await op
+      } catch {
+        return isCurrent(s) ? { ok: false, reason: 'error' } : { ok: false, reason: 'superseded' }
+      }
+      if (!isCurrent(s)) return { ok: false, reason: 'superseded' }
+      return { ok: true, value }
     },
 
     /**
