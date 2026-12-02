@@ -833,12 +833,17 @@ describe('Row 6 actual subscription & component wiring regressions', () => {
     expect(appSrc).toContain('canManageCredentials={canShowOwnerCredentials({')
     expect(agreementSrc).toContain('<AgentCredentialsPanel key={`${contract.id}:${ownerUserId}`} contract={contract} ownerUserId={ownerUserId} />')
     expect(panelSrc).toContain('mountCredentialPanelSession({')
-    expect(panelSrc).toContain('Clear your clipboard after pasting.')
+    expect(panelSrc).toContain('scopes={OWNER_SCOPES}')
+    expect(panelSrc).toContain("formHeading: 'Issue a new owner credential'")
+    // The shared body (S3-4): no Supabase client of its own.
+    const bodySrc = readFileSync('src/components/CredentialsPanel.jsx', 'utf8')
+    expect(bodySrc).not.toMatch(/lib\/supabase\.js|mountCredentialPanelSession|onAuthStateChange/)
+    expect(bodySrc).toContain('Clear your clipboard after pasting.')
     // B4: plain Issue is blocked by the warning; the explicit action goes through the controller.
-    expect(panelSrc).toContain('plainIssueBlocked || selectedScopes.length === 0')
-    expect(panelSrc).toContain('controller.issueAnyway')
-    expect(panelSrc).toContain('disabled={!panel.canIssueAnyway || selectedScopes.length === 0}')
-    expect(panelSrc).toContain('Issue a new credential anyway. The earlier request may have created one.')
+    expect(bodySrc).toContain('plainIssueBlocked || selectedScopes.length === 0')
+    expect(bodySrc).toContain('controller.issueAnyway')
+    expect(bodySrc).toContain('disabled={!panel.canIssueAnyway || selectedScopes.length === 0}')
+    expect(bodySrc).toContain('Issue a new credential anyway. The earlier request may have created one.')
   })
 })
 

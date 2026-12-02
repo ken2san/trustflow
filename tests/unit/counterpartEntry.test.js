@@ -49,6 +49,8 @@ const {
 const { readLiveUser, signOutEarner } = await import('../../src/lib/earnerAuth.js')
 const { default: InviteView } = await import('../../src/views/InviteView.jsx')
 const { default: CounterpartEntrySection, CounterpartEntryForm } = await import('../../src/components/CounterpartEntrySection.jsx')
+const { CredentialsPanel } = await import('../../src/components/CredentialsPanel.jsx')
+const { COUNTERPART_SCOPES } = await import('../../src/lib/entryCredentials.js')
 
 const DEAL = '11111111-1111-4111-8111-111111111111'
 const USER = '44444444-4444-4444-8444-444444444444'
@@ -174,11 +176,46 @@ describe('CounterpartEntryForm', () => {
     expect(mismatch).toContain('This invitation was sent to a different address')
     // Advisory only: the client does not claim the server's decision.
     expect(mismatch).not.toContain('The server will refuse')
-    // No credential panel or issue action in Slice 2.
+    // Without a credential slot nothing issues; the server's rule is stated.
     for (const html of [match, mismatch]) {
       expect(html).not.toMatch(/Issue (an )?(agent )?credential<\/button>|Create credential|x-trustflow-grant/)
-      expect(html).toContain('not available here yet')
+      expect(html).toContain('the deal&#x27;s owner cannot act as its')
     }
+  })
+
+  it('renders the credential slot only while the account is verified (S3-4)', () => {
+    const slot = React.createElement('div', { 'data-testid': 'cp-slot' }, 'CREDENTIALS')
+    expect(render({ account: verified, credentialSlot: slot })).toContain('CREDENTIALS')
+    for (const account of [
+      counterpartAccountFromUser(null),
+      { status: 'anonymous', userId: USER, email: null },
+      { status: 'unconfirmed', userId: USER, email: 'guest@example.com' },
+    ]) {
+      expect(render({ account, credentialSlot: slot })).not.toContain('CREDENTIALS')
+    }
+  })
+})
+
+describe('CredentialsPanel with counterpart values (S3-4)', () => {
+  const panel = (over = {}) => renderToStaticMarkup(React.createElement(CredentialsPanel, {
+    contractId: DEAL, issuerUserId: USER, role: 'receiver', scopes: COUNTERPART_SCOPES,
+    mountSession: () => ({ controller: null, cleanup: () => {} }),
+    copy: { subtitle: 'Credentials you issue here act for your verified account guest@example.com on this deal only (max 30 days).', formHeading: 'Issue a new credential for your agent' },
+    ...over,
+  }))
+
+  it('shows the counterpart scopes with the accept note, and counterpart copy', () => {
+    const html = panel()
+    expect(html).toContain('Accept the deal')
+    expect(html).toContain('An agent cannot accept a deal yet')
+    expect(html).toContain('act for your verified account guest@example.com on this deal only')
+    expect(html).toContain('Issue a new credential for your agent')
+    expect(html).not.toContain('Issue a new owner credential')
+  })
+
+  it('renders nothing without a contract or an issuer', () => {
+    expect(panel({ issuerUserId: null })).toBe('')
+    expect(panel({ contractId: null })).toBe('')
   })
 })
 
@@ -291,10 +328,19 @@ describe('App wiring (source checks)', () => {
     expect(app).toMatch(/const result = await verifySignInCode\(email, code\);\s+if \(result\.user\) await handleSignedIn\(result\.user\.id\);/)
   })
 
-  it('does not mount the issuance panel or bind the invite into an issue call', () => {
+  it('mounts the counterpart panel only while verified, on the private client, with the invite captured at mount (S3-4)', () => {
     const section = readFileSync('src/components/CounterpartEntrySection.jsx', 'utf8')
-    expect(section).not.toMatch(/AgentCredentialsPanel|issueCounterpartCredential|mountCredentialPanelSession/)
-    expect(app).not.toMatch(/issueCounterpartCredential/)
+    // The generic panel, never the owner panel or its shared-session mount.
+    expect(section).toContain("import { CredentialsPanel } from './CredentialsPanel.jsx';")
+    expect(section).not.toMatch(/AgentCredentialsPanel|mountCredentialPanelSession|issueCounterpartCredential|lib\/supabase\.js/)
+    expect(section).toContain('const [invite] = React.useState(() => inviteToken);')
+    expect(section).toMatch(/mountCounterpartCredentialSession\(\{\s+auth: authRef\.current, contractId, invite, issuerUserId, onState,\s+\}\), \[contractId, invite, issuerUserId\]\)/)
+    expect(section).toMatch(/credentialSlot=\{verified \? \(\s+<CredentialsPanel\s+key=\{`\$\{contractId\}:\$\{issuerUserId\}`\}/)
+    expect(section).toContain('scopes={COUNTERPART_SCOPES}')
+    expect(section).toContain("const issuerUserId = verified ? account.userId : null;")
+    // App hands over the invite it was opened with; it never issues itself.
+    expect(app).toMatch(/sendBlocked=\{captchaPending\('counterpart'\)\}\s+contractId=\{inviteData\.contract_id\}\s+inviteToken=\{initialParams\.get\('token'\)\}/)
+    expect(app).not.toMatch(/issueCounterpartCredential|mountCounterpartCredentialSession/)
   })
 })
 

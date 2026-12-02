@@ -1583,6 +1583,9 @@ const App = () => {
                 takeCaptchaToken={captcha.counterpart.take}
                 captchaSlot={<CaptchaChallenge key={captchaView.counterpart.key} onToken={captcha.counterpart.set} />}
                 sendBlocked={captchaPending('counterpart')}
+                contractId={inviteData.contract_id}
+                inviteToken={initialParams.get('token')}
+                performedBy={inviteData.performed_by ?? null}
               />
             ) : null}
             onDecline={() => {

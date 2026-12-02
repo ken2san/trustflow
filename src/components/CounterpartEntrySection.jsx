@@ -7,8 +7,10 @@
 //
 // What it does: lets the invited person prove a mailbox with a code and shows
 // which verified account this browser holds, with a non-authoritative hint of
-// whether that address matches the invitation. Issuing an agent credential
-// (Slice 3) is not mounted here.
+// whether that address matches the invitation. Once, and only while, an
+// account is verified, it shows that account's agent credentials for this
+// deal (Slice 3): list, issue and revoke, every call on this form's private
+// client (mountCounterpartCredentialSession), never the shared session.
 //
 // The invite is never dropped: requesting and entering a code, and switching
 // account, all stay on this screen. Nothing here navigates or edits the URL.
@@ -28,6 +30,8 @@ import { Bot, Mail, Loader2, AlertTriangle, CheckCircle2, LogOut } from 'lucide-
 import { RATE_LIMIT_MESSAGE } from '../lib/earnerAuth.js';
 import { c3Advisory, counterpartAccountFromUser, createCounterpartOtpFlow } from '../lib/counterpartEntry.js';
 import { createCounterpartAuth } from '../lib/counterpartAuth.js';
+import { COUNTERPART_SCOPES, MAX_GRANT_DAYS, mountCounterpartCredentialSession } from '../lib/entryCredentials.js';
+import { CredentialsPanel } from './CredentialsPanel.jsx';
 import { CAPTCHA_INCOMPLETE_MESSAGE, takeTokenForSend } from '../lib/captcha.js';
 
 const REQUEST_ERRORS = {
@@ -55,9 +59,22 @@ const UNAVAILABLE_VERIFY = Object.freeze({ user: null, reason: 'error' });
  * created in an effect, not at render, so StrictMode's mount, unmount, mount
  * leaves a live one; the discarded one never made a client.
  */
-export default function CounterpartEntrySection({ invitedEmail = null, takeCaptchaToken = () => null, captchaSlot = null, sendBlocked = false }) {
+export default function CounterpartEntrySection({
+  invitedEmail = null, takeCaptchaToken = () => null, captchaSlot = null, sendBlocked = false,
+  contractId = null, inviteToken = null, performedBy = null,
+}) {
   const [account, setAccount] = React.useState(() => counterpartAccountFromUser(null));
   const authRef = React.useRef(null);
+  // The invite this form serves, captured at mount (App keys the section by
+  // invite), never read later from App state.
+  const [invite] = React.useState(() => inviteToken);
+  const verified = account.status === 'verified';
+  const issuerUserId = verified ? account.userId : null;
+  // Called by the panel's effect, once per (deal, verified account); the
+  // panel's cleanup ends the session on a switch, an account change or unmount.
+  const mountSession = React.useCallback((onState) => mountCounterpartCredentialSession({
+    auth: authRef.current, contractId, invite, issuerUserId, onState,
+  }), [contractId, invite, issuerUserId]);
   React.useEffect(() => {
     const auth = createCounterpartAuth({ onAccount: setAccount });
     authRef.current = auth;
@@ -82,6 +99,21 @@ export default function CounterpartEntrySection({ invitedEmail = null, takeCaptc
       }}
       onVerifyCode={(email, code) => authRef.current?.verify(email, code) ?? Promise.resolve(UNAVAILABLE_VERIFY)}
       onSwitchAccount={() => { authRef.current?.switchAccount(); }}
+      credentialSlot={verified ? (
+        <CredentialsPanel
+          key={`${contractId}:${issuerUserId}`}
+          contractId={contractId}
+          issuerUserId={issuerUserId}
+          // The counterpart's side is the one the owner does not perform.
+          role={performedBy === 'counterparty' ? 'performer' : 'receiver'}
+          scopes={COUNTERPART_SCOPES}
+          mountSession={mountSession}
+          copy={{
+            subtitle: `Credentials you issue here act for your verified account ${account.email} on this deal only (max ${MAX_GRANT_DAYS} days).`,
+            formHeading: 'Issue a new credential for your agent',
+          }}
+        />
+      ) : null}
     />
   );
 }
@@ -98,6 +130,8 @@ export function CounterpartEntryForm({
   captchaSlot = null,
   // True while the challenge has no fresh token: a send would be refused.
   sendBlocked = false,
+  // The verified account's credential panel; rendered only while verified.
+  credentialSlot = null,
 }) {
   const [email, setEmail] = React.useState(invitedEmail ?? '');
   const [code, setCode] = React.useState('');
@@ -168,9 +202,10 @@ export function CounterpartEntryForm({
             </p>
           )}
           <p className="text-[11px] text-slate-500 leading-relaxed">
-            Issuing an agent credential is not available here yet. The server decides who may
-            issue one; the deal's owner cannot act as its counterpart.
+            The server decides who may issue a credential; the deal's owner cannot act as its
+            counterpart.
           </p>
+          {credentialSlot}
           <button
             onClick={switchAccount}
             className="flex items-center gap-2 text-xs text-slate-400 hover:text-white transition-colors"
