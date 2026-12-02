@@ -503,7 +503,7 @@ test('@flag-on an unknown outcome keeps the warning; the explicit issue reveals 
   expect(calls.unexpected).toEqual([]);
 });
 
-test('@flag-on an issue lost to a reload keeps the warning; explicit waits for a fresh list and sends once per refresh', async ({ context }) => {
+test('@flag-on an issue lost to a page reload keeps the warning; explicit waits for a fresh list and sends once per refresh', async ({ context }) => {
   await seedOwnerSession(context);
   let releaseHeld;
   const held = new Promise((resolve) => { releaseHeld = resolve; });
@@ -532,9 +532,12 @@ test('@flag-on an issue lost to a reload keeps the warning; explicit waits for a
   await panel.getByRole('button', { name: 'Issue credential' }).click();
   await expect.poll(() => issues).toBe(1);
 
-  // Navigate away and back in the same tab while that request is still open.
+  // Reload the real page while that request is still open, then reopen the deal.
   listMode = 'hold';
-  await openDeal(page, 'Row 6 Offline Deal One');
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Contracts', level: 1 })).toBeVisible({ timeout: 15_000 });
+  await page.getByText('Row 6 Offline Deal One').click();
+  await expect(page.getByRole('heading', { name: 'Row 6 Offline Deal One', level: 1 })).toBeVisible({ timeout: 10_000 });
   await expect(panel.getByText(UNCLEAR)).toBeVisible();
   await panel.getByLabel('Read deal & receipt').check();
   const explicit = panel.getByRole('button', { name: ANYWAY });

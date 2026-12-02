@@ -88,6 +88,8 @@ const memStorage = () => {
     map: m,
   }
 }
+// The function's own 201, as the pinned SDK returns it.
+const created = data => ({ data, error: null, response: new Response(null, { status: 201 }) })
 // A non-2xx answer as the pinned SDK returns it: data null, error, response.
 const httpError = (status, body) => ({
   data: null,
@@ -304,15 +306,15 @@ describe('listOwnerCredentials, issueOwnerCredential, revokeOwnerCredential', ()
       expires_at: validExpiry,
       revoked_at: null,
     }
-    invoke.mockResolvedValue({ data: { grants: [row] }, error: null })
+    invoke.mockResolvedValue(created({ grants: [row] }))
     expect(await listOwnerCredentials(DEAL)).toEqual({ grants: [row], reason: null, counts: null })
 
     // Foreign deal row fails closed.
-    invoke.mockResolvedValue({ data: { grants: [{ ...row, contract_id: OTHER_DEAL }] }, error: null })
+    invoke.mockResolvedValue(created({ grants: [{ ...row, contract_id: OTHER_DEAL }] }))
     expect(await listOwnerCredentials(DEAL)).toEqual({ grants: null, reason: 'invalid_response', counts: null })
 
     // Counterpart row fails closed.
-    invoke.mockResolvedValue({ data: { grants: [{ ...row, issuer_kind: 'counterpart_account' }] }, error: null })
+    invoke.mockResolvedValue(created({ grants: [{ ...row, issuer_kind: 'counterpart_account' }] }))
     expect(await listOwnerCredentials(DEAL)).toEqual({ grants: null, reason: 'invalid_response', counts: null })
 
     // Unexpected throw fails closed.
@@ -334,7 +336,7 @@ describe('listOwnerCredentials, issueOwnerCredential, revokeOwnerCredential', ()
       scopes: ['read', 'performance.asserted'],
       expires_at: validExpiry,
     }
-    invoke.mockResolvedValue({ data: { grant, secret: SECRET }, error: null })
+    invoke.mockResolvedValue(created({ grant, secret: SECRET }))
 
     const res = await issueOwnerCredential({
       contractId: DEAL,
@@ -357,10 +359,7 @@ describe('listOwnerCredentials, issueOwnerCredential, revokeOwnerCredential', ()
 
     // Uppercase grant id in a 201: the server may have issued, so the outcome
     // is unknown and no secret is returned.
-    invoke.mockResolvedValue({
-      data: { grant: { ...grant, id: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA' }, secret: SECRET },
-      error: null,
-    })
+    invoke.mockResolvedValue(created({ grant: { ...grant, id: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA' }, secret: SECRET }))
     expect(await issueOwnerCredential({
       contractId: DEAL,
       scopes: ['read'],
@@ -900,7 +899,7 @@ describe('Row 10 counterpart credential helpers', () => {
   })
 
   it('issues with issuer_kind counterpart_account and the invite, and validates locally first', async () => {
-    invoke.mockResolvedValue({ data: { grant: cpGrant, secret: SECRET }, error: null })
+    invoke.mockResolvedValue(created({ grant: cpGrant, secret: SECRET }))
     const res = await issueCounterpartCredential({
       contractId: DEAL, invite: INVITE, scopes: ['read', 'accept'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW,
     })
@@ -915,7 +914,7 @@ describe('Row 10 counterpart credential helpers', () => {
     })
 
     invoke.mockClear()
-    const base = { contractId: DEAL, invite: INVITE, scopes: ['read'], expiresAt: validExpiry, nowMs: NOW }
+    const base = { contractId: DEAL, invite: INVITE, scopes: ['read'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW }
     expect((await issueCounterpartCredential({ ...base, contractId: 'bad' })).reason).toBe('invalid_contract')
     expect((await issueCounterpartCredential({ ...base, invite: undefined })).reason).toBe('invite_required')
     expect((await issueCounterpartCredential({ ...base, invite: '' })).reason).toBe('invite_required')
@@ -931,11 +930,11 @@ describe('Row 10 counterpart credential helpers', () => {
   it('fails closed on an owner-kind or foreign-deal response, 403 not_authorized and 503', async () => {
     const args = { contractId: DEAL, invite: INVITE, scopes: ['read'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW }
     const unknown = { outcome: 'unknown', grant: null, token: null, reason: 'invalid_response', limit: null }
-    invoke.mockResolvedValue({ data: { grant: { ...cpGrant, issuer_kind: 'owner_account' }, secret: SECRET }, error: null })
+    invoke.mockResolvedValue(created({ grant: { ...cpGrant, issuer_kind: 'owner_account' }, secret: SECRET }))
     expect(await issueCounterpartCredential(args)).toEqual(unknown)
-    invoke.mockResolvedValue({ data: { grant: { ...cpGrant, contract_id: OTHER_DEAL }, secret: SECRET }, error: null })
+    invoke.mockResolvedValue(created({ grant: { ...cpGrant, contract_id: OTHER_DEAL }, secret: SECRET }))
     expect(await issueCounterpartCredential(args)).toEqual(unknown)
-    invoke.mockResolvedValue({ data: { grant: cpGrant, secret: 'A'.repeat(64) }, error: null })
+    invoke.mockResolvedValue(created({ grant: cpGrant, secret: 'A'.repeat(64) }))
     expect(await issueCounterpartCredential(args)).toEqual(unknown)
 
     invoke.mockResolvedValue(httpError(403, { error: 'not_authorized' }))
@@ -947,10 +946,10 @@ describe('Row 10 counterpart credential helpers', () => {
   it('lists counterpart rows only, and revokes with the same body as the owner', async () => {
     const row = { ...cpGrant, created_at: new Date(NOW).toISOString(), revoked_at: null }
     delete row.status
-    invoke.mockResolvedValue({ data: { grants: [row] }, error: null })
+    invoke.mockResolvedValue(created({ grants: [row] }))
     expect(await listCounterpartCredentials(DEAL)).toEqual({ grants: [row], reason: null, counts: null })
     expect(invoke.mock.calls[0][1].body).toEqual({ action: 'list', contract_id: DEAL })
-    invoke.mockResolvedValue({ data: { grants: [{ ...row, issuer_kind: 'owner_account' }] }, error: null })
+    invoke.mockResolvedValue(created({ grants: [{ ...row, issuer_kind: 'owner_account' }] }))
     expect(await listCounterpartCredentials(DEAL)).toEqual({ grants: null, reason: 'invalid_response', counts: null })
     expect(await listCounterpartCredentials('bad')).toEqual({ grants: null, reason: 'invalid_contract', counts: null })
 
@@ -996,14 +995,14 @@ describe('Row 6 owner helpers are unchanged by Row 10', () => {
   it('never sends invite or counterpart_account from the owner issue path, and rejects counterpart rows', async () => {
     const validExpiry = new Date(NOW + 86_400_000).toISOString()
     const grant = { status: 'issued', id: GRANT_ID, contract_id: DEAL, issuer_kind: 'owner_account', scopes: ['read'], expires_at: validExpiry }
-    invoke.mockResolvedValue({ data: { grant, secret: SECRET }, error: null })
-    await issueOwnerCredential({ contractId: DEAL, scopes: ['read'], expiresAt: validExpiry, nowMs: NOW, invite: 'x' })
+    invoke.mockResolvedValue(created({ grant, secret: SECRET }))
+    await issueOwnerCredential({ contractId: DEAL, scopes: ['read'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW, invite: 'x' })
     const body = invoke.mock.calls[0][1].body
     expect(body).not.toHaveProperty('invite')
     expect(body.issuer_kind).toBe('owner_account')
 
-    invoke.mockResolvedValue({ data: { grant: { ...grant, issuer_kind: 'counterpart_account' }, secret: SECRET }, error: null })
-    expect((await issueOwnerCredential({ contractId: DEAL, scopes: ['read'], expiresAt: validExpiry, nowMs: NOW })).reason)
+    invoke.mockResolvedValue(created({ grant: { ...grant, issuer_kind: 'counterpart_account' }, secret: SECRET }))
+    expect((await issueOwnerCredential({ contractId: DEAL, scopes: ['read'], expiresAt: validExpiry, issuerUserId: OWNER_ID, nowMs: NOW })).reason)
       .toBe('invalid_response')
   })
 
@@ -1049,10 +1048,16 @@ describe('B4 issue classification: (status, error word) pairs only', () => {
     ['a relay error, whatever its body', { data: null, error: { name: 'FunctionsRelayError' }, response: new Response(JSON.stringify({ error: 'issuance_disabled' }), { status: 503 }) }, 'unknown', 'error'],
     ['a fetch failure (no response)', { data: null, error: { name: 'FunctionsFetchError' } }, 'unknown', 'error'],
     ['a non-JSON error body', { data: null, error: { name: 'FunctionsHttpError' }, response: new Response('<html>bad gateway</html>', { status: 502 }) }, 'unknown', 'error'],
-    ['a 201 for another issuer', { data: { grant: b4Grant({ issuer_id: OTHER_OWNER_ID }), secret: SECRET }, error: null }, 'unknown', 'invalid_response'],
-    ['a 201 without issuer_id', { data: { grant: b4Grant({ issuer_id: undefined }), secret: SECRET }, error: null }, 'unknown', 'invalid_response'],
-    ['a 201 with a text body', { data: 'ok', error: null }, 'unknown', 'invalid_response'],
-    ['a 201 with a bad secret', { data: { grant: b4Grant(), secret: 'A'.repeat(64) }, error: null }, 'unknown', 'invalid_response'],
+    ['a 201 for another issuer', created({ grant: b4Grant({ issuer_id: OTHER_OWNER_ID }), secret: SECRET }), 'unknown', 'invalid_response'],
+    ['a 201 without issuer_id', created({ grant: b4Grant({ issuer_id: undefined }), secret: SECRET }), 'unknown', 'invalid_response'],
+    ['a 201 with a text body', created('ok'), 'unknown', 'invalid_response'],
+    ['a valid body on a 200', { data: { grant: b4Grant(), secret: SECRET }, error: null, response: new Response(null, { status: 200 }) }, 'unknown', 'invalid_response'],
+    ['a valid body on a 202', { data: { grant: b4Grant(), secret: SECRET }, error: null, response: new Response(null, { status: 202 }) }, 'unknown', 'invalid_response'],
+    ['a valid body with no status reported', { data: { grant: b4Grant(), secret: SECRET }, error: null }, 'unknown', 'invalid_response'],
+    ['429 window on February 30 (Date.parse would roll it over)', httpError(429, { error: 'issue_limit', kind: 'window', retry_at: '2027-02-30T00:00:00Z' }), 'unknown', 'issue_limit'],
+    ['429 window at hour 24', httpError(429, { error: 'issue_limit', kind: 'window', retry_at: '2027-02-20T24:00:00Z' }), 'unknown', 'issue_limit'],
+    ['429 window on April 31', httpError(429, { error: 'issue_limit', kind: 'window', retry_at: '2027-04-31T10:00:00+09:00' }), 'unknown', 'issue_limit'],
+    ['a 201 with a bad secret', created({ grant: b4Grant(), secret: 'A'.repeat(64) }), 'unknown', 'invalid_response'],
   ]
   for (const [name, answer, outcome, reason] of cases) {
     it(`${name} → ${outcome}`, async () => {
@@ -1074,9 +1079,46 @@ describe('B4 issue classification: (status, error word) pairs only', () => {
   it('a thrown invoke is unknown; a 201 shows the secret only to the confirmed issuer', async () => {
     invoke.mockRejectedValue(new Error('network down'))
     expect((await issueOwnerCredential(issueArgs)).outcome).toBe('unknown')
-    invoke.mockResolvedValue({ data: { grant: b4Grant(), secret: SECRET }, error: null })
-    expect((await issueOwnerCredential({ ...issueArgs, issuerUserId: undefined })).outcome).toBe('unknown')
+    invoke.mockResolvedValue(created({ grant: b4Grant(), secret: SECRET }))
     expect(await issueOwnerCredential(issueArgs)).toEqual(issuedResult())
+  })
+
+  it('refuses a missing or invalid issuer before sending, in both helpers', async () => {
+    invoke.mockResolvedValue(created({ grant: b4Grant(), secret: SECRET }))
+    const cp = { contractId: DEAL, invite: 'abcdef66-6666-4666-8666-66666666abcd', scopes: ['read'], expiresAt: B4_EXPIRY, nowMs: NOW }
+    for (const issuerUserId of [undefined, null, '', 'not-a-uuid', 'ABCDEF66-6666-4666-8666-66666666ABCD', 42]) {
+      expect(await issueOwnerCredential({ ...issueArgs, issuerUserId }), String(issuerUserId)).toEqual(notIssuedResult('invalid_issuer'))
+      expect(await issueCounterpartCredential({ ...cp, issuerUserId }), String(issuerUserId)).toEqual(notIssuedResult('invalid_issuer'))
+    }
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('keeps the mark when a valid-looking body arrives without a 201', async () => {
+    const storage = memStorage()
+    const ctrl = createCredentialSessionController({
+      contractId: DEAL, ownerUserId: OWNER_ID, markStorage: storage,
+      listFn: vi.fn().mockResolvedValue({ grants: [], reason: null, counts: null }),
+      issueFn: issueOwnerCredential, revokeFn: vi.fn(),
+    })
+    await ctrl.start()
+    invoke.mockResolvedValue({ data: { grant: b4Grant(), secret: SECRET }, error: null, response: new Response(null, { status: 200 }) })
+    await ctrl.issue({ scopes: ['read'], expiresAt: new Date(Date.now() + 86_400_000).toISOString() })
+    expect(ctrl.getState().revealed).toBeNull()
+    expect(readMark(DEAL, OWNER_ID, storage).record).toMatchObject({ warned: true, attempt: null })
+  })
+
+  it('keeps the mark when a 429 names an impossible date', async () => {
+    const storage = memStorage()
+    const ctrl = createCredentialSessionController({
+      contractId: DEAL, ownerUserId: OWNER_ID, markStorage: storage,
+      listFn: vi.fn().mockResolvedValue({ grants: [], reason: null, counts: null }),
+      issueFn: issueOwnerCredential, revokeFn: vi.fn(),
+    })
+    await ctrl.start()
+    invoke.mockResolvedValue(httpError(429, { error: 'issue_limit', kind: 'window', retry_at: '2027-02-30T00:00:00Z' }))
+    await ctrl.issue({ scopes: ['read'], expiresAt: new Date(Date.now() + 86_400_000).toISOString() })
+    expect(ctrl.getState().unconfirmedIssue).toBeTruthy()
+    expect(readMark(DEAL, OWNER_ID, storage).record).toMatchObject({ warned: true, attempt: null })
   })
 
   it('passes its own abort signal and never the SDK timeout option', async () => {
@@ -1097,12 +1139,12 @@ describe('B4 list counts and list_incomplete', () => {
   const row = { id: GRANT_ID, contract_id: DEAL, issuer_kind: 'owner_account', scopes: ['read'], expires_at: B4_EXPIRY, revoked_at: null }
 
   it('accepts the counts, treats absent counts as not reported, and rejects malformed ones', async () => {
-    invoke.mockResolvedValue({ data: { grants: [row], live_count: 1, inactive_omitted: 3 }, error: null })
+    invoke.mockResolvedValue(created({ grants: [row], live_count: 1, inactive_omitted: 3 }))
     expect(await listOwnerCredentials(DEAL)).toEqual({ grants: [row], reason: null, counts: { liveCount: 1, inactiveOmitted: 3 } })
-    invoke.mockResolvedValue({ data: { grants: [row] }, error: null })
+    invoke.mockResolvedValue(created({ grants: [row] }))
     expect((await listOwnerCredentials(DEAL)).counts).toBeNull()
     for (const bad of [{ live_count: -1, inactive_omitted: 0 }, { live_count: 1 }, { inactive_omitted: 1.5, live_count: 1 }, { live_count: '1', inactive_omitted: 0 }]) {
-      invoke.mockResolvedValue({ data: { grants: [row], ...bad }, error: null })
+      invoke.mockResolvedValue(created({ grants: [row], ...bad }))
       expect(await listOwnerCredentials(DEAL)).toEqual({ grants: null, reason: 'invalid_response', counts: null })
     }
   })
@@ -1204,7 +1246,7 @@ describe('B4 one deadline over the whole exchange', () => {
     const p = issueOwnerCredential(issueArgs)
     await vi.advanceTimersByTimeAsync(CREDENTIAL_DEADLINE_MS)
     const first = await p
-    late.resolve({ data: { grant: b4Grant(), secret: SECRET }, error: null })
+    late.resolve(created({ grant: b4Grant(), secret: SECRET }))
     await vi.advanceTimersByTimeAsync(1_000)
     expect(first).toEqual(unknownResult('timeout'))
   })

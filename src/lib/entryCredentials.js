@@ -454,6 +454,7 @@ async function listCredentials(contractId, issuerKind) {
  */
 export async function issueOwnerCredential({ contractId, scopes, expiresAt, issuerUserId, nowMs = Date.now() }) {
   if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) return notIssued('invalid_contract')
+  if (typeof issuerUserId !== 'string' || !UUID_RE.test(issuerUserId)) return notIssued('invalid_issuer')
   const checkedScopes = validateOwnerScopes(scopes)
   if (!checkedScopes.ok) return notIssued(checkedScopes.reason)
   return issueCredential({ contractId, issuerKind: 'owner_account', scopes: checkedScopes.scopes, expiresAt, nowMs, issuerUserId })
@@ -468,6 +469,8 @@ export async function issueOwnerCredential({ contractId, scopes, expiresAt, issu
  */
 export async function issueCounterpartCredential({ contractId, invite, scopes, expiresAt, issuerUserId, nowMs = Date.now() }) {
   if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) return notIssued('invalid_contract')
+  // The confirmed account the secret may be shown to; without it nothing is sent.
+  if (typeof issuerUserId !== 'string' || !UUID_RE.test(issuerUserId)) return notIssued('invalid_issuer')
   if (invite === undefined || invite === null || invite === '') return notIssued('invite_required')
   if (typeof invite !== 'string' || !UUID_RE.test(invite)) return notIssued('invalid_invite')
   const checkedScopes = validateCounterpartScopes(scopes)
@@ -489,12 +492,21 @@ const NOT_ISSUED_PAIRS = Object.freeze({
 })
 const INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/
 
+// A strict instant naming a real calendar date and time. Date.parse alone
+// rolls an impossible date over (2027-02-30 becomes 2027-03-02), so the fields
+// are checked first, as the Edge function does.
+function isCalendarInstant(value) {
+  const m = typeof value === 'string' ? INSTANT_RE.exec(value) : null
+  if (!m) return false
+  const [y, mo, d, h, mi, sec] = m.slice(1, 7).map(Number)
+  if (mo < 1 || mo > 12 || d < 1 || d > new Date(Date.UTC(y, mo, 0)).getUTCDate()) return false
+  if (h > 23 || mi > 59 || sec > 59) return false
+  return Number.isFinite(Date.parse(value))
+}
+
 function parseLimit(data) {
   if (data?.kind === 'live' && data.retry_at === null) return { kind: 'live', retryAt: null }
-  if (data?.kind === 'window' && typeof data.retry_at === 'string' && INSTANT_RE.test(data.retry_at)
-    && Number.isFinite(Date.parse(data.retry_at))) {
-    return { kind: 'window', retryAt: data.retry_at }
-  }
+  if (data?.kind === 'window' && isCalendarInstant(data.retry_at)) return { kind: 'window', retryAt: data.retry_at }
   return null
 }
 
@@ -517,6 +529,9 @@ export function classifyIssue(res, { contractId, issuerKind, issuerUserId }) {
     }
     return unknownOutcome(word ?? 'error')
   }
+  // Only the function's own 201 proves issuance; any other 2xx, or none
+  // reported, leaves the outcome unknown (Codex T247).
+  if (res.status !== 201) return unknownOutcome('invalid_response')
   const grant = res.data?.grant
   if (!grant || grant.status !== 'issued' || !isGrantForContract(grant, contractId, issuerKind)
     || typeof issuerUserId !== 'string' || grant.issuer_id !== issuerUserId) {
