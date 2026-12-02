@@ -22,11 +22,15 @@ const sharedViteEnv = {
   VITE_SUPABASE_ANON_KEY: OFFLINE_SUPABASE_ANON_KEY,
   // Explicitly pin to '' so process env overrides any local `.env*` setting.
   VITE_OWNER_CREDENTIALS_UI: '',
+  VITE_COUNTERPART_CREDENTIALS_UI: '',
+  // No CAPTCHA widget offline: an unset key means "this build has no
+  // challenge" (captcha.js), so nothing loads from Cloudflare.
+  VITE_TURNSTILE_SITE_KEY: '',
 };
 
 export default defineConfig({
   testDir: '.',
-  testMatch: ['row6-credentials.spec.js'],
+  testMatch: ['row6-credentials.spec.js', 'row10-counterpart.spec.js'],
   timeout: 30_000,
   retries: 0,
   workers: 1,
@@ -54,6 +58,7 @@ export default defineConfig({
       env: {
         ...sharedViteEnv,
         VITE_OWNER_CREDENTIALS_UI: 'on',
+        VITE_COUNTERPART_CREDENTIALS_UI: 'on',
       },
     },
   ],
