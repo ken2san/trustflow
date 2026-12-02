@@ -26,12 +26,17 @@
 // - Fail-closed on `issuance_disabled` (503), malformed responses, or
 //   cross-contract/cross-kind mismatches. Never fabricates a secret or persists
 //   one to storage or logs.
+// - Unknown outcomes (B4): an issue is sent only after a non-secret mark is
+//   recorded in sessionStorage (`issueOutcomeMark.js`); only exact (status,
+//   error word) pairs count as "not issued"; a timeout, relay error, other 5xx
+//   or a malformed 201 leaves a warning that blocks plain Issue for the tab.
 // - Unseen issued grants: if an in-flight `issue` completes after sign-out,
 //   user-id change, or deal switch, the secret is discarded without display and
 //   NO automatic destructive revoke/cleanup is issued. The owner can inspect
 //   and revoke any unseen grant from the agreement's credential list.
 
-import { supabase, invokeErrorReason } from './supabase.js'
+import { supabase } from './supabase.js'
+import { readMark, writeMark, clearMark, defaultMarkStorage } from './issueOutcomeMark.js'
 
 const FUNCTION_NAME = 'manage-entry-agent-credential'
 
@@ -44,6 +49,12 @@ export const MAX_GRANT_MS = MAX_GRANT_DAYS * 24 * 60 * 60 * 1000
 // Subtract a small buffer when computing the 30-day preset so minor client/server
 // clock skew does not trip the server's `<= now + 30 days` cap.
 export const MAX_PRESET_SKEW_MS = 60 * 1000
+// The server's caps per (deal, issuer), for wording only: the database enforces
+// them (20261201120000_entry_credential_caps.sql).
+export const MAX_LIVE_CREDENTIALS = 5
+export const MAX_WINDOW_CREDENTIALS = 10
+// One deadline over a whole credential request, response body included.
+export const CREDENTIAL_DEADLINE_MS = 30_000
 
 /**
  * Default-off gate for Row 6 UI exposure until backend rollout is separately
@@ -292,6 +303,20 @@ export function credentialErrorMessage(reason, { issuerKind = 'owner_account' } 
       return 'Invalid agreement or credential identifier.'
     case 'invalid_response':
       return 'The server returned an unexpected response. Nothing was shown.'
+    case 'list_incomplete':
+      return 'Some active credentials could not be listed, so the list is hidden. Refresh; if it keeps happening, do not rely on this page to revoke.'
+    case 'issue_limit':
+      return 'This agreement has reached its credential limit for your account.'
+    case 'issue_unknown':
+      return 'The server did not give a clear answer, so this request may have created a credential. '
+        + 'Refresh the list and revoke any credential you do not recognise.'
+    case 'unconfirmed_issue':
+      return 'An earlier request may have created a credential. Refresh the list before issuing again.'
+    case 'refresh_required':
+      return 'Refresh the list first: it must load successfully before you can issue again.'
+    case 'mark_unavailable':
+      return 'This browser is blocking the storage needed to issue safely here, so issuing is turned off in this tab. '
+        + 'You can still list and revoke credentials.'
     case 'unavailable':
       return 'Credential management requires a connected backend.'
     default:
@@ -300,11 +325,94 @@ export function credentialErrorMessage(reason, { issuerKind = 'owner_account' } 
 }
 
 /**
- * List the signed-in issuer's `owner_account` credentials for one deal.
- * Fail-closed: rejects invalid contract IDs, non-array payloads, or rows
- * belonging to another contract or non-owner issuer kind.
+ * Fixed wording for a 429 `issue_limit`, from the response body (never the
+ * `Retry-After` header: the body is the database's instant). The time is
+ * rounded up to the minute so it is never earlier than the real one.
+ */
+export function credentialLimitMessage(limit, nowMs = Date.now()) {
+  if (limit?.kind === 'live') {
+    return `You already have ${MAX_LIVE_CREDENTIALS} active credentials on this agreement. Revoke one to issue another.`
+  }
+  const head = `You have issued ${MAX_WINDOW_CREDENTIALS} credentials on this agreement in the last 24 hours.`
+  const at = Date.parse(limit?.retryAt ?? '')
+  if (!Number.isFinite(at)) return credentialErrorMessage('issue_limit')
+  if (at <= nowMs) return `${head} You can try again now.`
+  const shown = new Date(Math.ceil(at / 60_000) * 60_000).toLocaleString(undefined, {
+    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  })
+  return `${head} You can issue again after ${shown}.`
+}
+
+/**
+ * One call to the credential Edge Function under ONE deadline (Codex T243,
+ * T245). The race covers the whole `invoke` (the SDK's access-token wait, the
+ * request and a 2xx body read all happen inside it) plus the read of a non-2xx
+ * body, which the pinned SDK leaves unread after clearing its own timer. On
+ * the deadline the request is aborted and this returns at once without
+ * awaiting the call; its late result is dropped. An access token that resolves
+ * after the abort reaches `fetch` with the aborted signal, so nothing is sent.
  *
- * @returns {Promise<{ grants: Array|null, reason: string|null }>}
+ * @returns {Promise<
+ *   | { answered: true, ok: boolean, status: number|null, data: unknown, relay: boolean }
+ *   | { answered: false, timedOut: boolean }
+ * >}
+ */
+export async function invokeCredentialFunction(body, { client = supabase, deadlineMs = CREDENTIAL_DEADLINE_MS } = {}) {
+  const abort = new AbortController()
+  let timer = null
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      abort.abort()
+      resolve({ answered: false, timedOut: true })
+    }, deadlineMs)
+  })
+  const exchange = (async () => {
+    const result = await client.functions.invoke(FUNCTION_NAME, { body, signal: abort.signal })
+    const { data, error, response } = result ?? {}
+    if (!error) return { answered: true, ok: true, status: response?.status ?? null, data, relay: false }
+    // The platform, not this function, answered: its status says nothing
+    // about whether the function ran.
+    if (error.name === 'FunctionsRelayError') {
+      return { answered: true, ok: false, status: response?.status ?? null, data: null, relay: true }
+    }
+    // A fetch failure (including the abort) carries no response.
+    if (!response || typeof response.status !== 'number') return { answered: false, timedOut: false }
+    let parsed
+    try {
+      parsed = await response.clone().json()
+    } catch {
+      return { answered: false, timedOut: false }
+    }
+    return { answered: true, ok: false, status: response.status, data: parsed, relay: false }
+  })()
+  exchange.catch(() => {})
+  try {
+    return await Promise.race([exchange, deadline])
+  } catch {
+    return { answered: false, timedOut: false }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+const errorWord = res => (typeof res?.data?.error === 'string' ? res.data.error : null)
+const isCount = v => Number.isSafeInteger(v) && v >= 0
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key)
+
+// The optional counts B3 adds next to `grants`. An older Edge sends none:
+// `null` then means "not reported", never zero (Codex T242).
+function readListCounts(data) {
+  if (!hasOwn(data, 'live_count') && !hasOwn(data, 'inactive_omitted')) return null
+  if (!isCount(data.live_count) || !isCount(data.inactive_omitted)) return false
+  return { liveCount: data.live_count, inactiveOmitted: data.inactive_omitted }
+}
+
+/**
+ * List the signed-in issuer's `owner_account` credentials for one deal.
+ * Fail-closed: rejects invalid contract IDs, non-array payloads, malformed
+ * counts, or rows belonging to another contract or non-owner issuer kind.
+ *
+ * @returns {Promise<{ grants: Array|null, reason: string|null, counts: { liveCount: number, inactiveOmitted: number }|null }>}
  */
 export async function listOwnerCredentials(contractId) {
   return listCredentials(contractId, 'owner_account')
@@ -319,76 +427,110 @@ export async function listCounterpartCredentials(contractId) {
 }
 
 async function listCredentials(contractId, issuerKind) {
-  if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) {
-    return { grants: null, reason: 'invalid_contract' }
-  }
-  if (!supabase) return { grants: null, reason: 'unavailable' }
+  const fail = reason => ({ grants: null, reason, counts: null })
+  if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) return fail('invalid_contract')
+  if (!supabase) return fail('unavailable')
 
-  let result
-  try {
-    result = await supabase.functions.invoke(FUNCTION_NAME, {
-      body: { action: 'list', contract_id: contractId },
-    })
-  } catch {
-    return { grants: null, reason: 'error' }
-  }
-  const reason = await invokeErrorReason(result)
-  if (reason) return { grants: null, reason }
+  const res = await invokeCredentialFunction({ action: 'list', contract_id: contractId })
+  if (!res.answered || res.relay) return fail('error')
+  if (!res.ok) return fail(errorWord(res) ?? 'error')
 
-  const raw = result?.data?.grants
-  if (!Array.isArray(raw)) return { grants: null, reason: 'invalid_response' }
-  if (raw.some(g => !isGrantForContract(g, contractId, issuerKind))) {
-    return { grants: null, reason: 'invalid_response' }
-  }
-  return { grants: raw, reason: null }
+  const data = res.data
+  const raw = data?.grants
+  if (!Array.isArray(raw)) return fail('invalid_response')
+  if (raw.some(g => !isGrantForContract(g, contractId, issuerKind))) return fail('invalid_response')
+  const counts = readListCounts(data)
+  if (counts === false) return fail('invalid_response')
+  return { grants: raw, reason: null, counts }
 }
 
 /**
  * Issue a scoped, finite-expiry `owner_account` credential for one deal.
  * Returns the one-time presented token `<lowercase-uuid>.<64 hex>` in memory
- * only. Never persists or logs the secret.
+ * only. Never persists or logs the secret. `issuerUserId` is the confirmed
+ * account the secret may be shown to; a 201 for anyone else is not shown.
  *
- * @returns {Promise<{ grant: object|null, token: string|null, reason: string|null }>}
+ * @returns {Promise<IssueResult>} see `classifyIssue`
  */
-export async function issueOwnerCredential({ contractId, scopes, expiresAt, nowMs = Date.now() }) {
-  if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) {
-    return { grant: null, token: null, reason: 'invalid_contract' }
-  }
+export async function issueOwnerCredential({ contractId, scopes, expiresAt, issuerUserId, nowMs = Date.now() }) {
+  if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) return notIssued('invalid_contract')
   const checkedScopes = validateOwnerScopes(scopes)
-  if (!checkedScopes.ok) return { grant: null, token: null, reason: checkedScopes.reason }
-  return issueCredential({ contractId, issuerKind: 'owner_account', scopes: checkedScopes.scopes, expiresAt, nowMs })
+  if (!checkedScopes.ok) return notIssued(checkedScopes.reason)
+  return issueCredential({ contractId, issuerKind: 'owner_account', scopes: checkedScopes.scopes, expiresAt, nowMs, issuerUserId })
 }
 
 /**
  * Issue a `counterpart_account` credential before acceptance. The invite token
  * from the deal's link is required (a lowercase UUID, as the server compares
  * it with `invite_token::text`); the server binds the grant to its SHA-256.
- * Same one-time, memory-only token as the owner path.
- *
- * @returns {Promise<{ grant: object|null, token: string|null, reason: string|null }>}
+ * Same one-time, memory-only token and the same outcome classes as the owner
+ * path.
  */
-export async function issueCounterpartCredential({ contractId, invite, scopes, expiresAt, nowMs = Date.now() }) {
-  if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) {
-    return { grant: null, token: null, reason: 'invalid_contract' }
-  }
-  if (invite === undefined || invite === null || invite === '') {
-    return { grant: null, token: null, reason: 'invite_required' }
-  }
-  if (typeof invite !== 'string' || !UUID_RE.test(invite)) {
-    return { grant: null, token: null, reason: 'invalid_invite' }
-  }
+export async function issueCounterpartCredential({ contractId, invite, scopes, expiresAt, issuerUserId, nowMs = Date.now() }) {
+  if (typeof contractId !== 'string' || !UUID_RE.test(contractId)) return notIssued('invalid_contract')
+  if (invite === undefined || invite === null || invite === '') return notIssued('invite_required')
+  if (typeof invite !== 'string' || !UUID_RE.test(invite)) return notIssued('invalid_invite')
   const checkedScopes = validateCounterpartScopes(scopes)
-  if (!checkedScopes.ok) return { grant: null, token: null, reason: checkedScopes.reason }
+  if (!checkedScopes.ok) return notIssued(checkedScopes.reason)
   return issueCredential({
-    contractId, issuerKind: 'counterpart_account', scopes: checkedScopes.scopes, expiresAt, nowMs, invite,
+    contractId, issuerKind: 'counterpart_account', scopes: checkedScopes.scopes, expiresAt, nowMs, invite, issuerUserId,
   })
 }
 
-async function issueCredential({ contractId, issuerKind, scopes, expiresAt, nowMs, invite }) {
-  const checkedExpiry = validateExpiryIso(expiresAt, nowMs)
-  if (!checkedExpiry.ok) return { grant: null, token: null, reason: checkedExpiry.reason }
+const notIssued = (reason, limit = null) => ({ outcome: 'not_issued', grant: null, token: null, reason, limit })
+const unknownOutcome = reason => ({ outcome: 'unknown', grant: null, token: null, reason, limit: null })
 
-  if (!supabase) return { grant: null, token: null, reason: 'unavailable' }
+// The only (status, error word) pairs that prove nothing was issued (T327 §2,
+// Codex T242 point 6). A word alone, or a status alone, proves nothing.
+const NOT_ISSUED_PAIRS = Object.freeze({
+  400: ['invalid_body', 'invalid_grant'],
+  403: ['not_authorized'],
+  503: ['issuance_disabled'],
+})
+const INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/
+
+function parseLimit(data) {
+  if (data?.kind === 'live' && data.retry_at === null) return { kind: 'live', retryAt: null }
+  if (data?.kind === 'window' && typeof data.retry_at === 'string' && INSTANT_RE.test(data.retry_at)
+    && Number.isFinite(Date.parse(data.retry_at))) {
+    return { kind: 'window', retryAt: data.retry_at }
+  }
+  return null
+}
+
+/**
+ * Classify one issue exchange.
+ *
+ * @typedef {{ outcome: 'issued'|'not_issued'|'unknown', grant: object|null, token: string|null,
+ *   reason: string|null, limit: { kind: 'live'|'window', retryAt: string|null }|null }} IssueResult
+ * @returns {IssueResult}
+ */
+export function classifyIssue(res, { contractId, issuerKind, issuerUserId }) {
+  if (!res?.answered) return unknownOutcome(res?.timedOut ? 'timeout' : 'error')
+  if (res.relay) return unknownOutcome('error')
+  if (!res.ok) {
+    const word = errorWord(res)
+    if (word && NOT_ISSUED_PAIRS[res.status]?.includes(word)) return notIssued(word)
+    if (res.status === 429 && word === 'issue_limit') {
+      const limit = parseLimit(res.data)
+      if (limit) return notIssued('issue_limit', limit)
+    }
+    return unknownOutcome(word ?? 'error')
+  }
+  const grant = res.data?.grant
+  if (!grant || grant.status !== 'issued' || !isGrantForContract(grant, contractId, issuerKind)
+    || typeof issuerUserId !== 'string' || grant.issuer_id !== issuerUserId) {
+    return unknownOutcome('invalid_response')
+  }
+  const token = formatGrantToken(grant.id, res.data?.secret)
+  if (!token) return unknownOutcome('invalid_response')
+  return { outcome: 'issued', grant, token, reason: null, limit: null }
+}
+
+async function issueCredential({ contractId, issuerKind, scopes, expiresAt, nowMs, invite, issuerUserId }) {
+  const checkedExpiry = validateExpiryIso(expiresAt, nowMs)
+  if (!checkedExpiry.ok) return notIssued(checkedExpiry.reason)
+  if (!supabase) return notIssued('unavailable')
 
   const body = {
     action: 'issue',
@@ -398,25 +540,8 @@ async function issueCredential({ contractId, issuerKind, scopes, expiresAt, nowM
     expires_at: checkedExpiry.expiresAt,
   }
   if (invite !== undefined) body.invite = invite
-
-  let result
-  try {
-    result = await supabase.functions.invoke(FUNCTION_NAME, { body })
-  } catch {
-    return { grant: null, token: null, reason: 'error' }
-  }
-  const reason = await invokeErrorReason(result)
-  if (reason) return { grant: null, token: null, reason }
-
-  const grant = result?.data?.grant
-  const secret = result?.data?.secret
-  if (!grant || grant.status !== 'issued' || !isGrantForContract(grant, contractId, issuerKind)) {
-    return { grant: null, token: null, reason: 'invalid_response' }
-  }
-  const token = formatGrantToken(grant.id, secret)
-  if (!token) return { grant: null, token: null, reason: 'invalid_response' }
-
-  return { grant, token, reason: null }
+  const res = await invokeCredentialFunction(body)
+  return classifyIssue(res, { contractId, issuerKind, issuerUserId })
 }
 
 /**
@@ -433,23 +558,10 @@ export async function revokeOwnerCredential({ contractId, grantId }) {
   }
   if (!supabase) return { revoked: false, reason: 'unavailable' }
 
-  let result
-  try {
-    result = await supabase.functions.invoke(FUNCTION_NAME, {
-      body: {
-        action: 'revoke',
-        contract_id: contractId,
-        id: grantId,
-      },
-    })
-  } catch {
-    return { revoked: false, reason: 'error' }
-  }
-  const reason = await invokeErrorReason(result)
-  if (reason) return { revoked: false, reason }
-  if (result?.data?.status !== 'revoked') {
-    return { revoked: false, reason: 'invalid_response' }
-  }
+  const res = await invokeCredentialFunction({ action: 'revoke', contract_id: contractId, id: grantId })
+  if (!res.answered || res.relay) return { revoked: false, reason: 'error' }
+  if (!res.ok) return { revoked: false, reason: errorWord(res) ?? 'error' }
+  if (res.data?.status !== 'revoked') return { revoked: false, reason: 'invalid_response' }
   return { revoked: true, reason: null }
 }
 
@@ -460,6 +572,10 @@ export async function revokeOwnerCredential({ contractId, grantId }) {
 export async function revokeCounterpartCredential({ contractId, grantId }) {
   return revokeOwnerCredential({ contractId, grantId })
 }
+
+// One live controller per (contract, issuer) in this tab (Codex T246): a new
+// mount invalidates the old controller BEFORE it takes over a leftover attempt.
+const liveControllers = new Map()
 
 /**
  * Pure, session-scoped controller for `AgentCredentialsPanel`.
@@ -473,6 +589,13 @@ export async function revokeCounterpartCredential({ contractId, grantId }) {
  *   owner can inspect and revoke any unseen issued grant from the list later.
  * - Successful `revoke` immediately clears `revealed` if it matches the
  *   revoked grant id.
+ * - Unknown outcomes (B4): every send is recorded in the issue mark first
+ *   (`issueOutcomeMark.js`); no record, no send. A response only touches the
+ *   mark or reveals a secret if this controller is still current AND the
+ *   stored attempt is its own. An unknown outcome leaves a warning for the
+ *   rest of the tab: plain Issue stays off, and `issueAnyway` sends only after
+ *   a list that started after the last mark write has succeeded, once per
+ *   such list. An explicit attempt's answer never clears the earlier warning.
  */
 export function createCredentialSessionController({
   contractId,
@@ -480,42 +603,72 @@ export function createCredentialSessionController({
   listFn = listOwnerCredentials,
   issueFn = issueOwnerCredential,
   revokeFn = revokeOwnerCredential,
+  markStorage = defaultMarkStorage(),
   onState = () => {},
 } = {}) {
   let active = Boolean(contractId && ownerUserId)
   let generation = 0
   let listSeq = 0
+  // Bumped on every mark write; a list only confirms the state it started in.
+  let writeSeq = 0
+  let confirmedWriteSeq = null
   let state = {
     grants: [],
+    counts: null,
     loading: active,
     listError: null,
     issuing: false,
     issueError: null,
     issuanceDisabled: false,
+    unconfirmedIssue: null,
+    markUnavailable: false,
+    canIssueAnyway: false,
     revealed: null,
     revokingId: null,
     revokeError: null,
   }
 
   const emit = (patch) => {
-    state = { ...state, ...patch }
+    const next = { ...state, ...patch }
+    next.canIssueAnyway = active
+      && Boolean(next.unconfirmedIssue)
+      && !next.markUnavailable
+      && !next.issuing
+      && !next.loading
+      && !next.issuanceDisabled
+      && confirmedWriteSeq !== null && confirmedWriteSeq === writeSeq
+    state = next
     onState(state)
     return state
   }
 
   const isCurrent = (gen) => active && gen === generation
+  const read = () => readMark(contractId, ownerUserId, markStorage)
+  const write = (record) => {
+    writeSeq += 1
+    return writeMark(contractId, ownerUserId, record, markStorage)
+  }
+  const clear = () => {
+    writeSeq += 1
+    return clearMark(contractId, ownerUserId, markStorage)
+  }
+  const warningOf = record => (record?.warned ? { at: record.warnAt } : null)
 
   const invalidate = () => {
     active = false
     generation += 1
     listSeq += 1
+    confirmedWriteSeq = null
     return emit({
       grants: [],
+      counts: null,
       loading: false,
       listError: null,
       issuing: false,
       issueError: null,
       issuanceDisabled: false,
+      unconfirmedIssue: null,
+      markUnavailable: false,
       revealed: null,
       revokingId: null,
       revokeError: null,
@@ -541,33 +694,111 @@ export function createCredentialSessionController({
     if (!active) return state
     const gen = generation
     const seq = ++listSeq
+    const startedAt = writeSeq
     emit({ loading: true, listError: null })
-    const { grants: rows, reason } = await listFn(contractId)
+    const { grants: rows, reason, counts } = await listFn(contractId)
     if (!isCurrent(gen) || listSeq !== seq) return state
     if (reason) {
-      return emit({ loading: false, grants: [], listError: credentialErrorMessage(reason) })
+      confirmedWriteSeq = null
+      return emit({ loading: false, grants: [], counts: null, listError: credentialErrorMessage(reason) })
     }
-    return emit({ loading: false, grants: rows, listError: null })
+    confirmedWriteSeq = startedAt === writeSeq ? startedAt : null
+    return emit({ loading: false, grants: rows, counts: counts ?? null, listError: null })
   }
 
-  const issue = async ({ scopes, expiresAt }) => {
-    if (!active || state.issuing || state.issuanceDisabled) return { ok: false }
+  // Take over a leftover in-flight attempt (a reload, or a controller already
+  // invalidated): it becomes a warning, written and read back BEFORE the first
+  // list starts, so that list can confirm the new state (Codex T245).
+  const start = async () => {
+    if (!active) return state
+    const found = read()
+    if (!found.ok) {
+      emit({ markUnavailable: true })
+      return load()
+    }
+    let record = found.record
+    if (record?.attempt) {
+      record = { warned: true, warnAt: record.warnAt ?? record.attemptAt, attempt: null, attemptAt: null }
+      if (!write(record)) {
+        emit({ markUnavailable: true, unconfirmedIssue: { at: record.warnAt } })
+        return load()
+      }
+    }
+    emit({ unconfirmedIssue: warningOf(record) })
+    return load()
+  }
+
+  const blocked = (reason) => {
+    emit({ issueError: credentialErrorMessage(reason) })
+    return { ok: false, reason }
+  }
+
+  const send = async ({ scopes, expiresAt, prior }) => {
     const gen = generation
+    const attempt = crypto.randomUUID()
+    const attemptAt = new Date().toISOString()
+    const recorded = write({
+      warned: Boolean(prior),
+      warnAt: prior ? prior.warnAt : null,
+      attempt,
+      attemptAt,
+    })
+    if (!recorded) {
+      emit({ markUnavailable: true })
+      return blocked('mark_unavailable')
+    }
     emit({ issuing: true, issueError: null })
-    const { grant, token, reason } = await issueFn({ contractId, scopes, expiresAt })
-    // Discard late response after sign-out, user change, or deal switch.
-    // No automatic destructive revoke is performed; unseen grants can be
-    // revoked later from the agreement's credential list.
+    const result = await issueFn({ contractId, scopes, expiresAt, issuerUserId: ownerUserId })
+    // Discard a late response after sign-out, user change, deal switch or a
+    // takeover: no reveal, no mark change. No automatic destructive revoke;
+    // unseen grants can be revoked later from the agreement's credential list.
     if (!isCurrent(gen)) return { ok: false, discarded: true }
-    if (reason) {
+    const now = read()
+    if (!now.ok || now.record?.attempt !== attempt) {
+      emit({ issuing: false, unconfirmedIssue: warningOf(now.ok ? now.record : null) ?? { at: attemptAt } })
+      return { ok: false, discarded: true }
+    }
+    const outcome = result?.outcome === 'issued' || result?.outcome === 'not_issued' ? result.outcome : 'unknown'
+
+    if (outcome === 'unknown') {
+      const warning = { warned: true, warnAt: prior ? prior.warnAt : attemptAt, attempt: null, attemptAt: null }
+      const kept = write(warning)
       emit({
         issuing: false,
-        issuanceDisabled: reason === 'issuance_disabled' ? true : state.issuanceDisabled,
-        issueError: credentialErrorMessage(reason),
+        issueError: credentialErrorMessage('issue_unknown'),
+        unconfirmedIssue: { at: warning.warnAt },
+        markUnavailable: state.markUnavailable || !kept,
       })
-      return { ok: false, reason }
+      await load()
+      return { ok: false, reason: result?.reason ?? 'error', outcome }
     }
+
+    // A confirmed answer settles only this attempt: a plain attempt removes the
+    // record; an explicit one keeps the earlier warning (Codex T243).
+    const settled = prior
+      ? write({ warned: true, warnAt: prior.warnAt, attempt: null, attemptAt: null })
+      : clear()
+    const markPatch = {
+      markUnavailable: state.markUnavailable || !settled,
+      unconfirmedIssue: prior ? { at: prior.warnAt } : (settled ? null : { at: attemptAt }),
+    }
+
+    if (outcome === 'not_issued') {
+      const reason = result.reason ?? 'error'
+      emit({
+        ...markPatch,
+        issuing: false,
+        issuanceDisabled: reason === 'issuance_disabled' ? true : state.issuanceDisabled,
+        issueError: reason === 'issue_limit' && result.limit
+          ? credentialLimitMessage(result.limit)
+          : credentialErrorMessage(reason),
+      })
+      return { ok: false, reason, outcome }
+    }
+
+    const { grant, token } = result
     emit({
+      ...markPatch,
       issuing: false,
       issueError: null,
       revealed: {
@@ -576,10 +807,43 @@ export function createCredentialSessionController({
         token,
         scopes: grant.scopes,
         expiresAt: grant.expires_at,
+        earlierMayExist: Boolean(prior),
       },
     })
     await load()
     return { ok: true, grantId: grant.id }
+  }
+
+  const issue = async ({ scopes, expiresAt }) => {
+    if (!active || state.issuing || state.issuanceDisabled) return { ok: false }
+    if (state.markUnavailable) return blocked('mark_unavailable')
+    const found = read()
+    if (!found.ok) {
+      emit({ markUnavailable: true })
+      return blocked('mark_unavailable')
+    }
+    if (found.record) {
+      emit({ unconfirmedIssue: warningOf(found.record) ?? { at: found.record.attemptAt } })
+      return blocked('unconfirmed_issue')
+    }
+    return send({ scopes, expiresAt, prior: null })
+  }
+
+  // "Issue a new credential anyway. The earlier request may have created one."
+  const issueAnyway = async ({ scopes, expiresAt }) => {
+    if (!active || state.issuing || state.issuanceDisabled) return { ok: false }
+    if (state.markUnavailable) return blocked('mark_unavailable')
+    const found = read()
+    if (!found.ok) {
+      emit({ markUnavailable: true })
+      return blocked('mark_unavailable')
+    }
+    const record = found.record
+    if (!record?.warned || record.attempt !== null) return blocked('refresh_required')
+    if (state.loading || confirmedWriteSeq === null || confirmedWriteSeq !== writeSeq) {
+      return blocked('refresh_required')
+    }
+    return send({ scopes, expiresAt, prior: record })
   }
 
   const revoke = async (grantId) => {
@@ -606,9 +870,12 @@ export function createCredentialSessionController({
   const getState = () => state
 
   return {
+    key: `${contractId}:${ownerUserId}`,
     getState,
+    start,
     load,
     issue,
+    issueAnyway,
     revoke,
     dismissReveal,
     clearIssueError,
@@ -713,6 +980,7 @@ export function mountCredentialPanelSession({
   listFn,
   issueFn,
   revokeFn,
+  markStorage,
 } = {}) {
   const controller = createCredentialSessionController({
     contractId,
@@ -721,8 +989,13 @@ export function mountCredentialPanelSession({
     ...(listFn ? { listFn } : {}),
     ...(issueFn ? { issueFn } : {}),
     ...(revokeFn ? { revokeFn } : {}),
+    ...(markStorage ? { markStorage } : {}),
   })
-  controller.load()
+  // Only one live controller per (deal, issuer) in this tab: invalidate the
+  // previous one before this one takes over a leftover attempt (Codex T246).
+  liveControllers.get(controller.key)?.invalidate()
+  liveControllers.set(controller.key, controller)
+  controller.start()
 
   const { data } = authClient?.onAuthStateChange?.((event, session) => {
     if (controller.handleAuthEvent(event, session)) {
@@ -732,6 +1005,7 @@ export function mountCredentialPanelSession({
 
   const cleanup = () => {
     data?.subscription?.unsubscribe?.()
+    if (liveControllers.get(controller.key) === controller) liveControllers.delete(controller.key)
     controller.invalidate()
   }
 

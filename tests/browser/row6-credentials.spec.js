@@ -131,6 +131,7 @@ async function installOfflineBackend(context, {
   initialGrantsByDeal = {},
   refreshOutcome = 'ok',
   onIssue = null,
+  onList = null,
 } = {}) {
   const grantsByDeal = new Map([
     [DEAL_1_ID, [...(initialGrantsByDeal[DEAL_1_ID] ?? [])]],
@@ -197,6 +198,7 @@ async function installOfflineBackend(context, {
       const list = grantsByDeal.get(body.contract_id) ?? [];
 
       if (body.action === 'list') {
+        if (onList) return onList({ route, body, list, fulfillJson });
         return fulfillJson(route, { grants: list }, 200);
       }
 
@@ -208,6 +210,7 @@ async function installOfflineBackend(context, {
           status: 'issued',
           id,
           contract_id: body.contract_id,
+          issuer_id: OWNER_ID,
           issuer_kind: 'owner_account',
           scopes: body.scopes,
           created_at: new Date().toISOString(),
@@ -349,6 +352,7 @@ test('@flag-on late issue resolving after cross-tab sign-out never reveals secre
         status: 'issued',
         id: GRANT_1_ID,
         contract_id: body.contract_id,
+        issuer_id: OWNER_ID,
         issuer_kind: 'owner_account',
         scopes: body.scopes,
         created_at: new Date().toISOString(),
@@ -442,5 +446,193 @@ test('@flag-on cross-tab switch to a second verified user immediately clears own
   await expect(tabA.getByRole('region', { name: 'Agent credentials' })).toHaveCount(0);
   await expect(tabA.getByRole('heading', { name: 'Contracts', level: 1 })).toBeVisible();
   await expect(tabA.getByText('Row 6 Offline Deal One')).toHaveCount(0);
+  expect(calls.unexpected).toEqual([]);
+});
+
+// ── B4: caps, unknown outcomes and the issue mark ───────────────────────────
+
+const issuedRow = (body, id = GRANT_1_ID) => ({
+  status: 'issued',
+  id,
+  contract_id: body.contract_id,
+  issuer_id: OWNER_ID,
+  issuer_kind: 'owner_account',
+  scopes: body.scopes,
+  created_at: new Date().toISOString(),
+  expires_at: body.expires_at,
+  revoked_at: null,
+});
+const UNCLEAR = /did not get a clear answer/;
+const ANYWAY = /Issue a new credential anyway/;
+
+test('@flag-on an unknown outcome keeps the warning; the explicit issue reveals with a note and the warning stays', async ({ context }) => {
+  await seedOwnerSession(context);
+  let issues = 0;
+  const { calls } = await installOfflineBackend(context, {
+    onIssue: ({ route, body, list, fulfillJson: reply }) => {
+      issues += 1;
+      if (issues === 1) return reply(route, { error: 'issue_failed' }, 500);
+      const row = issuedRow(body);
+      list.push(row);
+      return reply(route, { grant: row, secret: SECRET_1 }, 201);
+    },
+  });
+  const page = await context.newPage();
+  await openDeal(page, 'Row 6 Offline Deal One');
+  const panel = page.getByRole('region', { name: 'Agent credentials' });
+  await panel.getByLabel('Read deal & receipt').check();
+  await panel.getByRole('button', { name: 'Issue credential' }).click();
+
+  await expect(panel.getByText(UNCLEAR)).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Issue credential' })).toBeDisabled();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+
+  // The automatic refresh after the unknown outcome enables the explicit action.
+  const explicit = panel.getByRole('button', { name: ANYWAY });
+  await expect(explicit).toBeEnabled();
+  await explicit.click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByText(TOKEN_1)).toBeVisible();
+  await expect(dialog.getByText('The earlier request may also have created a credential; check the list.')).toBeVisible();
+  await expect(dialog.getByText(/If you leave without copying it/)).toBeVisible();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+
+  await expect(panel.getByText(UNCLEAR)).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Issue credential' })).toBeDisabled();
+  expect(issues).toBe(2);
+  expect(calls.unexpected).toEqual([]);
+});
+
+test('@flag-on an issue lost to a reload keeps the warning; explicit waits for a fresh list and sends once per refresh', async ({ context }) => {
+  await seedOwnerSession(context);
+  let releaseHeld;
+  const held = new Promise((resolve) => { releaseHeld = resolve; });
+  let issues = 0;
+  let listMode = 'ok';
+  let releaseList = null;
+  const { calls } = await installOfflineBackend(context, {
+    onIssue: async ({ route, fulfillJson: reply }) => {
+      issues += 1;
+      if (issues === 1) {
+        await held;
+        return route.abort().catch(() => {});
+      }
+      return reply(route, { error: 'not_authorized' }, 403);
+    },
+    onList: async ({ route, list, fulfillJson: reply }) => {
+      if (listMode === 'fail') return reply(route, { error: 'list_failed' }, 500);
+      if (listMode === 'hold') await new Promise((resolve) => { releaseList = resolve; });
+      return reply(route, { grants: list, live_count: 0, inactive_omitted: 0 }, 200);
+    },
+  });
+  const page = await context.newPage();
+  await openDeal(page, 'Row 6 Offline Deal One');
+  const panel = page.getByRole('region', { name: 'Agent credentials' });
+  await panel.getByLabel('Read deal & receipt').check();
+  await panel.getByRole('button', { name: 'Issue credential' }).click();
+  await expect.poll(() => issues).toBe(1);
+
+  // Navigate away and back in the same tab while that request is still open.
+  listMode = 'hold';
+  await openDeal(page, 'Row 6 Offline Deal One');
+  await expect(panel.getByText(UNCLEAR)).toBeVisible();
+  await panel.getByLabel('Read deal & receipt').check();
+  const explicit = panel.getByRole('button', { name: ANYWAY });
+  await expect(explicit).toBeDisabled();
+  await expect(panel.getByRole('button', { name: 'Issue credential' })).toBeDisabled();
+
+  // The held list answers with nothing: the warning stays, explicit is now allowed.
+  await expect.poll(() => typeof releaseList).toBe('function');
+  listMode = 'ok';
+  releaseList();
+  await expect(explicit).toBeEnabled();
+  await expect(panel.getByText(UNCLEAR)).toBeVisible();
+
+  // A failing refresh takes the permission away again.
+  listMode = 'fail';
+  await panel.getByRole('button', { name: 'Refresh' }).click();
+  await expect(explicit).toBeDisabled();
+  listMode = 'ok';
+  await panel.getByRole('button', { name: 'Refresh' }).click();
+  await expect(explicit).toBeEnabled();
+
+  // One explicit send per successful refresh; a refusal keeps the warning.
+  await explicit.click();
+  await expect(panel.getByText('You are not authorized to manage credentials for this agreement.')).toBeVisible();
+  await expect(panel.getByText(UNCLEAR)).toBeVisible();
+  await expect(explicit).toBeDisabled();
+  await expect(panel.getByRole('button', { name: 'Issue credential' })).toBeDisabled();
+  expect(issues).toBe(2);
+
+  releaseHeld();
+  expect(calls.unexpected).toEqual([]);
+});
+
+test('@flag-on limits are worded from the response body', async ({ context }) => {
+  await seedOwnerSession(context);
+  let issues = 0;
+  const retryAt = new Date(Date.now() + 5 * 3_600_000).toISOString();
+  const { calls } = await installOfflineBackend(context, {
+    onIssue: ({ route, fulfillJson: reply }) => {
+      issues += 1;
+      return issues === 1
+        ? reply(route, { error: 'issue_limit', kind: 'window', retry_at: retryAt }, 429)
+        : reply(route, { error: 'issue_limit', kind: 'live', retry_at: null }, 429);
+    },
+  });
+  const page = await context.newPage();
+  await openDeal(page, 'Row 6 Offline Deal One');
+  const panel = page.getByRole('region', { name: 'Agent credentials' });
+  await panel.getByLabel('Read deal & receipt').check();
+  await panel.getByRole('button', { name: 'Issue credential' }).click();
+  await expect(panel.getByText(/issued 10 credentials on this agreement in the last 24 hours\. You can issue again after /)).toBeVisible();
+  // A confirmed refusal leaves no warning: plain Issue works again.
+  await expect(panel.getByText(UNCLEAR)).toHaveCount(0);
+  await panel.getByRole('button', { name: 'Issue credential' }).click();
+  await expect(panel.getByText(/already have 5 active credentials on this agreement\. Revoke one to issue another\./)).toBeVisible();
+  expect(calls.unexpected).toEqual([]);
+});
+
+test('@flag-on list counts show a footer, and list_incomplete hides the list', async ({ context }) => {
+  await seedOwnerSession(context);
+  const live = {
+    id: GRANT_1_ID, contract_id: DEAL_1_ID, issuer_kind: 'owner_account', scopes: ['read'],
+    created_at: '2026-11-26T14:00:00.000Z', expires_at: futureIso(48), revoked_at: null,
+  };
+  let incomplete = false;
+  const { calls } = await installOfflineBackend(context, {
+    onList: ({ route, fulfillJson: reply }) => (incomplete
+      ? reply(route, { error: 'list_incomplete' }, 500)
+      : reply(route, { grants: [live], live_count: 1, inactive_omitted: 3 }, 200)),
+  });
+  const page = await context.newPage();
+  await openDeal(page, 'Row 6 Offline Deal One');
+  const panel = page.getByRole('region', { name: 'Agent credentials' });
+  await expect(panel.getByText('1 of 5 active credentials. 3 older revoked or expired credentials are not shown.')).toBeVisible();
+  incomplete = true;
+  await panel.getByRole('button', { name: 'Refresh' }).click();
+  await expect(panel.getByText(/could not be listed, so the list is hidden/)).toBeVisible();
+  await expect(panel.getByText('33333333…')).toHaveCount(0);
+  expect(calls.unexpected).toEqual([]);
+});
+
+test('@flag-on blocked sessionStorage sends no issue request', async ({ context }) => {
+  await seedOwnerSession(context);
+  await context.addInitScript(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function guardedSetItem(key, value) {
+      if (this === window.sessionStorage) throw new DOMException('blocked', 'QuotaExceededError');
+      return setItem.call(this, key, value);
+    };
+  });
+  const { calls } = await installOfflineBackend(context);
+  const page = await context.newPage();
+  await openDeal(page, 'Row 6 Offline Deal One');
+  const panel = page.getByRole('region', { name: 'Agent credentials' });
+  await panel.getByLabel('Read deal & receipt').check();
+  await panel.getByRole('button', { name: 'Issue credential' }).click();
+  await expect(panel.getByText(/blocking the storage needed to issue safely here/).first()).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Issue credential' })).toBeDisabled();
+  expect(calls.credentialActions.filter(c => c.action === 'issue')).toEqual([]);
   expect(calls.unexpected).toEqual([]);
 });

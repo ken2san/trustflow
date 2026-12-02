@@ -13,6 +13,10 @@
 //   discarded without displaying the secret and without automatic destructive
 //   cleanup; any unseen issued grant remains visible and revocable from the
 //   agreement's credential list once signed in as the owner.
+// - Unknown outcomes (B4): when an issue request gets no clear answer, a
+//   non-secret mark in this tab's sessionStorage keeps a warning for the rest
+//   of the tab. Plain Issue stays off; the explicit "issue anyway" action is
+//   enabled by the controller only after a fresh list has loaded.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { KeyRound, Copy, ShieldOff, AlertTriangle, Loader2, RefreshCw } from 'lucide-react'
@@ -22,6 +26,7 @@ import {
   OWNER_SCOPES,
   EXPIRY_PRESETS,
   MAX_GRANT_DAYS,
+  MAX_LIVE_CREDENTIALS,
   computeExpiryIso,
   grantStatus,
   credentialErrorMessage,
@@ -49,6 +54,10 @@ export default function AgentCredentialsPanel({ contract, ownerUserId }) {
     issuing: false,
     issueError: null,
     issuanceDisabled: false,
+    unconfirmedIssue: null,
+    markUnavailable: false,
+    canIssueAnyway: false,
+    counts: null,
     revealed: null,
     revokingId: null,
     revokeError: null,
@@ -93,8 +102,7 @@ export default function AgentCredentialsPanel({ contract, ownerUserId }) {
     ))
   }
 
-  const handleIssue = async (e) => {
-    e.preventDefault()
+  const sendIssue = async (explicit) => {
     const controller = controllerRef.current
     if (!controller || panel.issuing || panel.issuanceDisabled) return
     setValidationError(null)
@@ -119,7 +127,8 @@ export default function AgentCredentialsPanel({ contract, ownerUserId }) {
       return
     }
 
-    const res = await controller.issue({
+    const send = explicit ? controller.issueAnyway : controller.issue
+    const res = await send({
       scopes: selectedScopes,
       expiresAt: expiry.expiresAt,
     })
@@ -128,6 +137,11 @@ export default function AgentCredentialsPanel({ contract, ownerUserId }) {
       setCopyError(null)
       setSelectedScopes([])
     }
+  }
+
+  const handleIssue = (e) => {
+    e.preventDefault()
+    sendIssue(false)
   }
 
   const handleRevoke = async (grantId) => {
@@ -161,6 +175,7 @@ export default function AgentCredentialsPanel({ contract, ownerUserId }) {
     ? panel.revealed
     : null
   const displayIssueError = validationError ?? panel.issueError
+  const plainIssueBlocked = Boolean(panel.unconfirmedIssue) || panel.markUnavailable
 
   return (
     <section
@@ -247,6 +262,14 @@ export default function AgentCredentialsPanel({ contract, ownerUserId }) {
             })}
           </ul>
         )}
+        {!panel.loading && !panel.listError && panel.counts && (
+          <p className="text-[11px] text-slate-500">
+            {panel.counts.liveCount} of {MAX_LIVE_CREDENTIALS} active credentials.
+            {panel.counts.inactiveOmitted > 0 && (
+              ` ${panel.counts.inactiveOmitted} older revoked or expired credential${panel.counts.inactiveOmitted === 1 ? ' is' : 's are'} not shown.`
+            )}
+          </p>
+        )}
       </div>
 
       {/* Scoped issuance form */}
@@ -258,6 +281,27 @@ export default function AgentCredentialsPanel({ contract, ownerUserId }) {
               <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
               Agent credential issuance is currently disabled on this server. You can still list and revoke existing credentials above.
             </p>
+          )}
+          {panel.markUnavailable && (
+            <p role="status" className="flex items-start gap-2 text-xs text-amber-400 bg-amber-500/5 border border-amber-500/20 rounded-2xl px-4 py-3">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              This browser is blocking the storage needed to issue safely here, so issuing is turned off in this tab. You can still list and revoke credentials above.
+            </p>
+          )}
+          {panel.unconfirmedIssue && (
+            <div role="status" className="space-y-2 text-xs text-amber-300 bg-amber-500/5 border border-amber-500/20 rounded-2xl px-4 py-3">
+              <p className="flex items-start gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  An earlier issue request did not get a clear answer
+                  {panel.unconfirmedIssue.at ? ` (sent ${formatStamp(panel.unconfirmedIssue.at)})` : ''}.
+                  It may have created a credential. Refresh the list and revoke any credential you don&apos;t recognise.
+                </span>
+              </p>
+              {!panel.canIssueAnyway && !panel.markUnavailable && (
+                <p className="text-slate-400">To issue again, refresh the list first: it must load successfully.</p>
+              )}
+            </div>
           )}
           <fieldset disabled={panel.issuing || panel.issuanceDisabled} className="space-y-2 disabled:opacity-50">
             <legend className="text-[11px] text-slate-400">
@@ -333,12 +377,23 @@ export default function AgentCredentialsPanel({ contract, ownerUserId }) {
           )}
           <button
             type="submit"
-            disabled={panel.issuing || panel.issuanceDisabled || selectedScopes.length === 0}
+            disabled={panel.issuing || panel.issuanceDisabled || plainIssueBlocked || selectedScopes.length === 0}
             className="px-5 py-2 rounded-2xl bg-white text-[#020617] font-black text-xs hover:bg-indigo-400 hover:text-white transition-all disabled:opacity-40 inline-flex items-center gap-1.5"
           >
             {panel.issuing ? <><Loader2 className="w-3.5 h-3.5 animate-spin" /> Issuing…</> : 'Issue credential'}
           </button>
         </div>
+
+        {panel.unconfirmedIssue && !panel.markUnavailable && (
+          <button
+            type="button"
+            onClick={() => sendIssue(true)}
+            disabled={!panel.canIssueAnyway || selectedScopes.length === 0}
+            className="px-4 py-2 rounded-2xl border border-amber-500/40 text-amber-200 hover:bg-amber-500/10 font-bold text-xs transition-all disabled:opacity-40"
+          >
+            Issue a new credential anyway. The earlier request may have created one.
+          </button>
+        )}
 
         {displayIssueError && !panel.issuanceDisabled && (
           <p role="alert" className="flex items-start gap-2 text-xs text-rose-400">
@@ -387,6 +442,14 @@ export default function AgentCredentialsPanel({ contract, ownerUserId }) {
             <p className="text-amber-300 text-xs font-semibold">
               This credential is shown once — closing this dialog discards it here. Clear your clipboard after pasting.
             </p>
+            <p className="text-xs text-slate-400">
+              If you leave without copying it, this secret can&apos;t be shown again; revoke it from the list.
+            </p>
+            {activeReveal.earlierMayExist && (
+              <p className="text-xs text-amber-300">
+                The earlier request may also have created a credential; check the list.
+              </p>
+            )}
             <div className="rounded-2xl border border-indigo-500/30 bg-slate-950/80 px-4 py-3 space-y-1">
               <p className="text-[10px] font-black uppercase tracking-widest text-indigo-400">
                 x-trustflow-grant token
