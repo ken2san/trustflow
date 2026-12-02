@@ -57,8 +57,10 @@ const {
   classifyIssue,
   credentialLimitMessage,
   CREDENTIAL_DEADLINE_MS,
+  mountCounterpartCredentialSession,
 } = await import('../../src/lib/entryCredentials.js')
 const { createClient } = await import('@supabase/supabase-js')
+const { createCounterpartAuth } = await import('../../src/lib/counterpartAuth.js')
 const { readMark, writeMark, markKey } = await import('../../src/lib/issueOutcomeMark.js')
 const http = await import('node:http')
 
@@ -1662,5 +1664,164 @@ describe('B4 controller: the issue mark', () => {
     expect((await two.issueAnyway(issueBody)).ok).toBe(true)
     expect(issueFn).toHaveBeenCalledTimes(1)
     expect(markKey(DEAL, OWNER_ID)).toContain(DEAL)
+  })
+})
+
+// ── Slice 3 S3-3: the counterpart credential session ────────────────────────
+describe('S3-3 counterpart credential session', () => {
+  const CP_USER = '77777777-7777-4777-8777-777777777777'
+  const CP_INVITE = 'abcdef66-6666-4666-8666-66666666abcd'
+  const expiry = () => new Date(Date.now() + 86_400_000).toISOString()
+  const cpGrant = () => ({
+    status: 'issued', id: GRANT_ID, contract_id: DEAL, issuer_id: CP_USER,
+    issuer_kind: 'counterpart_account', scopes: ['read'], expires_at: expiry(),
+  })
+  const listOk = rows => ({ data: { grants: rows, live_count: rows.length, inactive_omitted: 0 }, error: null, response: new Response(null, { status: 200 }) })
+
+  // The real createCounterpartAuth on a stub client, so S3-2's dispatch rules run.
+  async function verifiedCounterpart({ secondsLeft = 3600 } = {}) {
+    const cpInvoke = vi.fn(async (name, { body }) => {
+      if (body.action === 'list') return listOk([])
+      if (body.action === 'revoke') return { data: { status: 'revoked' }, error: null, response: new Response(null, { status: 200 }) }
+      return created({ grant: cpGrant(), secret: SECRET })
+    })
+    const user = { id: CP_USER, email: 'cp@example.com', email_confirmed_at: '2026-11-30T00:00:00Z', is_anonymous: false }
+    const client = {
+      auth: {
+        verifyOtp: async () => ({ data: { user, session: { expires_at: Math.floor(Date.now() / 1000) + secondsLeft } }, error: null }),
+        getUser: async () => ({ data: { user }, error: null }),
+        signOut: async () => ({ error: null }),
+      },
+      functions: { invoke: cpInvoke },
+    }
+    const auth = createCounterpartAuth({ makeClient: () => client })
+    expect((await auth.verify('cp@example.com', '123456')).reason).toBeNull()
+    return { auth, cpInvoke }
+  }
+  const mount = (auth, storage, over = {}) => mountCounterpartCredentialSession({
+    auth, contractId: DEAL, invite: CP_INVITE, issuerUserId: CP_USER, markStorage: storage, ...over,
+  })
+  const actions = cpInvoke => cpInvoke.mock.calls.map(c => c[1].body.action)
+  const record = (storage, issuer = CP_USER) => readMark(DEAL, issuer, storage).record
+  const body = () => ({ scopes: ['read'], expiresAt: expiry() })
+
+  it('runs list, issue and revoke on the counterpart client only, with the invite captured at mount', async () => {
+    const { auth, cpInvoke } = await verifiedCounterpart()
+    const storage = memStorage()
+    const { controller, cleanup } = mount(auth, storage)
+    await flush()
+    expect((await controller.issue(body())).ok).toBe(true)
+    expect(controller.getState().revealed).toMatchObject({ grantId: GRANT_ID, token: `${GRANT_ID}.${SECRET}` })
+    expect((await controller.revoke(GRANT_ID)).ok).toBe(true)
+
+    expect(invoke).not.toHaveBeenCalled() // the shared (owner) client
+    expect(actions(cpInvoke)).toEqual(['list', 'issue', 'list', 'revoke', 'list'])
+    const issueBody = cpInvoke.mock.calls[1][1].body
+    expect(issueBody).toMatchObject({ action: 'issue', contract_id: DEAL, issuer_kind: 'counterpart_account', invite: CP_INVITE })
+    expect(cpInvoke.mock.calls[3][1].body).toEqual({ action: 'revoke', contract_id: DEAL, id: GRANT_ID })
+    expect(record(storage)).toBeNull()
+    cleanup()
+  })
+
+  it('cleanup clears an open reveal', async () => {
+    const { auth } = await verifiedCounterpart()
+    const { controller, cleanup } = mount(auth, memStorage())
+    await flush()
+    await controller.issue(body())
+    expect(controller.getState().revealed).not.toBeNull()
+    cleanup()
+    expect(controller.getState().revealed).toBeNull()
+  })
+
+  it('drops a 201 that lands after a switch and cleanup: no reveal, the attempt stays in the mark', async () => {
+    const { auth, cpInvoke } = await verifiedCounterpart()
+    const storage = memStorage()
+    const { controller, cleanup } = mount(auth, storage)
+    await flush()
+    const late = deferred()
+    cpInvoke.mockImplementationOnce(() => late.promise)
+    const pending = controller.issue(body())
+    await flush()
+    const attempt = record(storage).attempt
+    const switched = auth.switchAccount()
+    cleanup()
+    late.resolve(created({ grant: cpGrant(), secret: SECRET }))
+    expect(await pending).toEqual({ ok: false, discarded: true })
+    await switched
+    expect(controller.getState().revealed).toBeNull()
+    expect(record(storage).attempt).toBe(attempt)
+  })
+
+  it('counts an issue superseded mid-call as unknown and keeps a warning in the mark', async () => {
+    const { auth, cpInvoke } = await verifiedCounterpart()
+    const storage = memStorage()
+    const { controller, cleanup } = mount(auth, storage)
+    await flush()
+    const late = deferred()
+    cpInvoke.mockImplementationOnce(() => late.promise)
+    const pending = controller.issue(body())
+    await flush()
+    // The slot is switched while the session is still mounted (no cleanup yet).
+    const switched = auth.switchAccount()
+    late.resolve(created({ grant: cpGrant(), secret: SECRET }))
+    const res = await pending
+    await switched
+    expect(res).toMatchObject({ ok: false, outcome: 'unknown', reason: 'superseded' })
+    expect(controller.getState().revealed).toBeNull()
+    expect(record(storage)).toMatchObject({ warned: true, attempt: null })
+    expect(controller.getState().unconfirmedIssue).toBeTruthy()
+    cleanup()
+  })
+
+  it('a session near expiry sends nothing: not issued, the mark cleared, a new code asked for', async () => {
+    const { auth, cpInvoke } = await verifiedCounterpart({ secondsLeft: 120 })
+    const storage = memStorage()
+    const { controller, cleanup } = mount(auth, storage)
+    await flush()
+    const res = await controller.issue(body())
+    expect(res).toMatchObject({ ok: false, outcome: 'not_issued', reason: 'needs_new_code' })
+    expect(cpInvoke).not.toHaveBeenCalled()
+    expect(invoke).not.toHaveBeenCalled()
+    expect(record(storage)).toBeNull()
+    expect(controller.getState().issueError).toMatch(/Send a new code/)
+    cleanup()
+  })
+
+  it('shows the counterpart wording for the server single refusal', async () => {
+    const { auth, cpInvoke } = await verifiedCounterpart()
+    const { controller, cleanup } = mount(auth, memStorage())
+    await flush()
+    cpInvoke.mockResolvedValueOnce(httpError(403, { error: 'not_authorized' }))
+    await controller.issue(body())
+    expect(controller.getState().issueError).toMatch(/verified email this invite was sent to/)
+    cleanup()
+  })
+
+  it('keys the mark by the counterpart account, never the owner', async () => {
+    const { auth, cpInvoke } = await verifiedCounterpart()
+    const storage = memStorage()
+    const { controller, cleanup } = mount(auth, storage)
+    await flush()
+    cpInvoke.mockResolvedValueOnce(httpError(500, { error: 'issue_failed' }))
+    await controller.issue(body())
+    expect(record(storage)).toMatchObject({ warned: true })
+    expect(record(storage, OWNER_ID)).toBeNull()
+    expect(markKey(DEAL, CP_USER)).toBe(`tf.credentialIssue.v2:${DEAL}:${CP_USER}`)
+    cleanup()
+  })
+
+  it('mounts nothing and sends nothing on a missing or malformed argument', async () => {
+    const { auth, cpInvoke } = await verifiedCounterpart()
+    for (const over of [
+      { auth: null }, { auth: {} }, { contractId: 'bad' }, { invite: undefined }, { invite: CP_INVITE.toUpperCase() },
+      { issuerUserId: '' }, { issuerUserId: 'user-cp' },
+    ]) {
+      const { controller, cleanup } = mount(auth, memStorage(), over)
+      expect(controller, JSON.stringify(over)).toBeNull()
+      cleanup()
+    }
+    await flush()
+    expect(cpInvoke).not.toHaveBeenCalled()
+    expect(invoke).not.toHaveBeenCalled()
   })
 })

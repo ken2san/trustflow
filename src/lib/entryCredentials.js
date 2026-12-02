@@ -275,6 +275,10 @@ export function credentialErrorMessage(reason, { issuerKind = 'owner_account' } 
       case 'invite_required':
       case 'invalid_invite':
         return 'This needs the invite link you were sent. Open it again and retry.'
+      case 'needs_new_code':
+        return 'Your verification is about to expire. Send a new code to this address, then try again.'
+      case 'not_verified':
+        return 'Verify your email address first.'
       default:
         break
     }
@@ -618,6 +622,14 @@ export async function revokeCounterpartCredential({ contractId, grantId, client 
 // One live controller per (contract, issuer) in this tab (Codex T246): a new
 // mount invalidates the old controller BEFORE it takes over a leftover attempt.
 const liveControllers = new Map()
+const claimLiveController = (controller) => {
+  liveControllers.get(controller.key)?.invalidate()
+  liveControllers.set(controller.key, controller)
+}
+const releaseLiveController = (controller) => {
+  if (liveControllers.get(controller.key) === controller) liveControllers.delete(controller.key)
+  controller.invalidate()
+}
 
 /**
  * Pure, session-scoped controller for `AgentCredentialsPanel`.
@@ -646,8 +658,10 @@ export function createCredentialSessionController({
   issueFn = issueOwnerCredential,
   revokeFn = revokeOwnerCredential,
   markStorage = defaultMarkStorage(),
+  issuerKind = 'owner_account',
   onState = () => {},
 } = {}) {
+  const message = reason => credentialErrorMessage(reason, { issuerKind })
   let active = Boolean(contractId && ownerUserId)
   let generation = 0
   let listSeq = 0
@@ -742,7 +756,7 @@ export function createCredentialSessionController({
     if (!isCurrent(gen) || listSeq !== seq) return state
     if (reason) {
       confirmedWriteSeq = null
-      return emit({ loading: false, grants: [], counts: null, listError: credentialErrorMessage(reason) })
+      return emit({ loading: false, grants: [], counts: null, listError: message(reason) })
     }
     confirmedWriteSeq = startedAt === writeSeq ? startedAt : null
     return emit({ loading: false, grants: rows, counts: counts ?? null, listError: null })
@@ -771,7 +785,7 @@ export function createCredentialSessionController({
   }
 
   const blocked = (reason) => {
-    emit({ issueError: credentialErrorMessage(reason) })
+    emit({ issueError: message(reason) })
     return { ok: false, reason }
   }
 
@@ -807,7 +821,7 @@ export function createCredentialSessionController({
       const kept = write(warning)
       emit({
         issuing: false,
-        issueError: credentialErrorMessage('issue_unknown'),
+        issueError: message('issue_unknown'),
         unconfirmedIssue: { at: warning.warnAt },
         markUnavailable: state.markUnavailable || !kept,
       })
@@ -833,7 +847,7 @@ export function createCredentialSessionController({
         issuanceDisabled: reason === 'issuance_disabled' ? true : state.issuanceDisabled,
         issueError: reason === 'issue_limit' && result.limit
           ? credentialLimitMessage(result.limit)
-          : credentialErrorMessage(reason),
+          : message(reason),
       })
       return { ok: false, reason, outcome }
     }
@@ -895,7 +909,7 @@ export function createCredentialSessionController({
     const { revoked, reason } = await revokeFn({ contractId, grantId })
     if (!isCurrent(gen)) return { ok: false, discarded: true }
     if (!revoked) {
-      emit({ revokingId: null, revokeError: credentialErrorMessage(reason) })
+      emit({ revokingId: null, revokeError: message(reason) })
       return { ok: false, reason }
     }
     emit({
@@ -1033,10 +1047,7 @@ export function mountCredentialPanelSession({
     ...(revokeFn ? { revokeFn } : {}),
     ...(markStorage ? { markStorage } : {}),
   })
-  // Only one live controller per (deal, issuer) in this tab: invalidate the
-  // previous one before this one takes over a leftover attempt (Codex T246).
-  liveControllers.get(controller.key)?.invalidate()
-  liveControllers.set(controller.key, controller)
+  claimLiveController(controller)
   controller.start()
 
   const { data } = authClient?.onAuthStateChange?.((event, session) => {
@@ -1047,9 +1058,74 @@ export function mountCredentialPanelSession({
 
   const cleanup = () => {
     data?.subscription?.unsubscribe?.()
-    if (liveControllers.get(controller.key) === controller) liveControllers.delete(controller.key)
-    controller.invalidate()
+    releaseLiveController(controller)
   }
 
   return { controller, cleanup }
+}
+
+/**
+ * Mount the credential session of a counterpart's verified account (Row 10
+ * Slice 3; docs/row10-auth-design-v2.md §2.2). Every call runs through
+ * `auth.dispatch` on that form's private client, so the owner's shared client
+ * and bearer are never used. The invite is captured here, at mount, never read
+ * later from App state. No auth events: the section calls `cleanup` on any
+ * account change, switch or dispose (an invite change is a remount by key),
+ * which clears a reveal and drops late results.
+ *
+ * Outcome of a refused dispatch on issue: `needs_new_code` and `not_verified`
+ * are refused before the call runs, so nothing was sent (not issued);
+ * `superseded` and `error` may come after the call ran, so the outcome is
+ * unknown and the issue mark is kept.
+ *
+ * @returns {{ controller: object|null, cleanup: () => void }} a null
+ *   controller (nothing sent) when an argument is missing or malformed.
+ */
+export function mountCounterpartCredentialSession({
+  auth,
+  contractId,
+  invite,
+  issuerUserId,
+  onState,
+  markStorage,
+} = {}) {
+  const ok = typeof auth?.dispatch === 'function'
+    && [contractId, invite, issuerUserId].every(v => typeof v === 'string' && UUID_RE.test(v))
+  if (!ok) return { controller: null, cleanup: () => {} }
+
+  const capturedInvite = invite
+  const listFn = async (id) => {
+    const r = await auth.dispatch(client => listCounterpartCredentials({ contractId: id, client }))
+    return r.ok ? r.value : { grants: null, reason: r.reason, counts: null }
+  }
+  const issueFn = async ({ scopes, expiresAt }) => {
+    const r = await auth.dispatch(client => issueCounterpartCredential({
+      contractId, invite: capturedInvite, scopes, expiresAt, issuerUserId, client,
+    }))
+    if (r.ok) return r.value
+    if (r.reason === 'needs_new_code' || r.reason === 'not_verified') {
+      return { outcome: 'not_issued', grant: null, token: null, reason: r.reason, limit: null }
+    }
+    return { outcome: 'unknown', grant: null, token: null, reason: r.reason, limit: null }
+  }
+  const revokeFn = async ({ grantId }) => {
+    const r = await auth.dispatch(client => revokeCounterpartCredential({ contractId, grantId, client }))
+    return r.ok ? r.value : { revoked: false, reason: r.reason }
+  }
+
+  const controller = createCredentialSessionController({
+    contractId,
+    // The controller's issuer id (named for the owner path): here the
+    // counterpart's verified account, which also keys the issue mark.
+    ownerUserId: issuerUserId,
+    issuerKind: 'counterpart_account',
+    onState,
+    listFn,
+    issueFn,
+    revokeFn,
+    ...(markStorage ? { markStorage } : {}),
+  })
+  claimLiveController(controller)
+  controller.start()
+  return { controller, cleanup: () => releaseLiveController(controller) }
 }
