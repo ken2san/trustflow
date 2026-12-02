@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const state = vi.hoisted(() => {
   const s = { handler: null, gate: '', user: null, result: null, calls: [] }
@@ -49,12 +49,12 @@ describe('credential issuance and revocation boundary', () => {
     const res = await request({ action: 'revoke', contract_id: deal, id: grant })
     expect(res.status).toBe(200); expect(state.calls[0]).toEqual({ name: 'revoke_entry_agent_credential', args: { p_contract_id: deal, p_id: grant, p_issuer_id: owner } })
   })
-  it('lists only through the issuer-bound metadata RPC even while issuance is disabled', async () => {
-    state.result = { data: [{ id: grant, scopes: ['read'] }], error: null }
+  it('lists only through the issuer-bound bounded RPC even while issuance is disabled', async () => {
+    state.result = { data: { grants: [{ id: grant, scopes: ['read'] }], live_count: 1, live_omitted: 0, inactive_omitted: 0 }, error: null }
     const res = await request({ action: 'list', contract_id: deal })
     expect(res.status).toBe(200)
-    expect(state.calls[0]).toEqual({ name: 'list_entry_agent_credentials', args: { p_contract_id: deal, p_issuer_id: owner } })
-    expect(await res.json()).toEqual({ grants: [{ id: grant, scopes: ['read'] }] })
+    expect(state.calls[0]).toEqual({ name: 'list_entry_agent_credentials_bounded', args: { p_contract_id: deal, p_issuer_id: owner } })
+    expect(await res.json()).toEqual({ grants: [{ id: grant, scopes: ['read'] }], live_count: 1, inactive_omitted: 0 })
   })
   it('rejects malformed and unknown scope inputs before issuance', async () => {
     state.gate = 'on'
@@ -88,5 +88,95 @@ describe('credential issuance and revocation boundary', () => {
     const offset = new Date(at.getTime() + 9 * 3_600_000).toISOString().replace('.000Z', '+09:00')
     expect((await request({ ...issue(), expires_at: offset })).status).toBe(201)
     expect(state.calls[0].args.p_expires_at).toBe(at.toISOString())
+  })
+})
+
+const listResult = over => ({ data: { grants: [{ id: grant }], live_count: 1, live_omitted: 0, inactive_omitted: 0, ...over }, error: null })
+const list = () => request({ action: 'list', contract_id: deal })
+const limit = (kind, retry_at) => ({ data: { status: 'limit', kind, retry_at }, error: null })
+describe('bounded list and issue limits (B3)', () => {
+  it('passes inactive omissions through as a normal list', async () => {
+    state.result = listResult({ inactive_omitted: 3 })
+    const res = await list()
+    expect(res.status).toBe(200); expect(await res.json()).toEqual({ grants: [{ id: grant }], live_count: 1, inactive_omitted: 3 })
+  })
+  it('refuses a list that leaves out live grants instead of answering with part of it', async () => {
+    state.result = listResult({ live_count: 51, live_omitted: 1 })
+    const res = await list(); const text = await res.text()
+    expect(res.status).toBe(500); expect(JSON.parse(text)).toEqual({ error: 'list_incomplete' }); expect(text).not.toContain(grant)
+  })
+  it('treats a malformed bounded result or an RPC error as list_failed', async () => {
+    const bad = [
+      { data: null, error: null }, { data: [{ id: grant }], error: null }, { data: 'x', error: null },
+      listResult({ grants: null }), listResult({ grants: [null] }), listResult({ grants: [[grant]] }),
+      listResult({ live_count: undefined }), listResult({ live_omitted: -1 }), listResult({ inactive_omitted: 1.5 }),
+      listResult({ live_count: '1' }), { data: null, error: { message: 'boom' } },
+    ]
+    for (const result of bad) {
+      state.result = result
+      const res = await list(); expect(res.status).toBe(500); expect(await res.json()).toEqual({ error: 'list_failed' })
+    }
+  })
+  describe('with a fixed clock', () => {
+    beforeEach(() => { state.gate = 'on'; vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2027-03-01T12:00:00Z')) })
+    afterEach(() => { vi.useRealTimers() })
+    it('answers a window limit with 429, retry_at verbatim and a rounded-up Retry-After, never a secret', async () => {
+      const retryAt = '2027-03-01T12:00:10.000001+00:00'
+      state.result = limit('window', retryAt)
+      const res = await request(issue()); const text = await res.text()
+      expect(res.status).toBe(429)
+      expect(JSON.parse(text)).toEqual({ error: 'issue_limit', kind: 'window', retry_at: retryAt })
+      expect(res.headers.get('Retry-After')).toBe('11')
+      expect(text).not.toContain('secret'); expect(text).not.toContain(state.calls[0].args.p_secret_hash)
+      state.result = limit('window', '2027-03-01T12:00:10Z')
+      expect((await request(issue())).headers.get('Retry-After')).toBe('10')
+    })
+    it('clamps Retry-After to 1 second once retry_at has passed, still passing the instant on', async () => {
+      state.result = limit('window', '2027-03-01T11:59:00Z')
+      const res = await request(issue())
+      expect(res.status).toBe(429); expect(res.headers.get('Retry-After')).toBe('1')
+      expect((await res.json()).retry_at).toBe('2027-03-01T11:59:00Z')
+    })
+    it('answers a live limit with 429 and no Retry-After', async () => {
+      state.result = limit('live', null)
+      const res = await request(issue())
+      expect(res.status).toBe(429); expect(res.headers.get('Retry-After')).toBeNull()
+      expect(await res.json()).toEqual({ error: 'issue_limit', kind: 'live', retry_at: null })
+    })
+    it('treats a limit outside the contract as an unknown outcome', async () => {
+      for (const result of [
+        limit('daily', null), limit('window', null), limit('window', '2027-02-30T00:00:00Z'), limit('window', 'soon'),
+        limit('window', '2027-03-01 12:00:10+00'), limit('window', 1_800_000_000_000), limit('live', '2027-03-01T12:00:10Z'),
+        limit('live', undefined), limit(undefined, null),
+      ]) {
+        state.result = result
+        const res = await request(issue())
+        expect(res.status).toBe(500); expect(await res.json()).toEqual({ error: 'issue_failed' }); expect(res.headers.get('Retry-After')).toBeNull()
+      }
+    })
+  })
+  it('reports any status outside the RPC contract as issue_failed, not a refusal', async () => {
+    state.gate = 'on'
+    for (const data of [{ status: 'weird' }, {}, { status: undefined }, null, 'issued']) {
+      state.result = { data, error: null }
+      const res = await request(issue()); const text = await res.text()
+      expect(res.status).toBe(500); expect(JSON.parse(text)).toEqual({ error: 'issue_failed' }); expect(text).not.toContain('secret')
+    }
+  })
+  it('keeps 503 for the gate alone: no mocked database outcome produces it', async () => {
+    state.gate = 'on'
+    const outcomes = [
+      { data: { status: 'issued', id: grant }, error: null }, { data: { status: 'invalid_grant' }, error: null },
+      { data: { status: 'not_authorized' }, error: null }, limit('live', null), limit('window', inDays(1)),
+      { data: { status: 'weird' }, error: null }, { data: null, error: { message: 'boom' } },
+    ]
+    for (const result of outcomes) {
+      state.result = result
+      expect((await request(issue())).status).not.toBe(503)
+    }
+    for (const result of [listResult({}), listResult({ live_omitted: 2 }), { data: null, error: { message: 'boom' } }]) {
+      state.result = result
+      expect((await list()).status).not.toBe(503)
+    }
   })
 })
