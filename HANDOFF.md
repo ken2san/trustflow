@@ -1362,3 +1362,11 @@ Kept as constraints, not stories.
     - `!` may time out during a run of up to about 8 minutes, so the sheet recommends a normal terminal.
     - The direct host has an AAAA record only, so the run needs IPv6. I checked DNS only.
   - No production access, no psql, no scripts run or edited. Report `.ada/claude-report-367.md`.
+- 2026-12-03 T368 (Claude, local Docker only): fixed the must-fix in Codex T272 (NO-GO on `9d0c86f`). In R1 `vf`, the scratch HOME was assumed fresh. Now:
+  - it is created with `mktemp -d` and must be a new empty directory, or `vf` fails;
+  - `vf` fails if writing the unpinned copy fails, and the copy must contain `readonly B5_CA_SHA256=UNPINNED` before it runs;
+  - before each of the two pinned-entry calls, `no_ca` fails the case if a CA file exists in the scratch HOME;
+  - a failed cleanup fails the case instead of being ignored.
+  - Same-class review: the unpinned copy could reach psql only if the substitution silently failed, and the new grep closes that. Nothing else in `vf` changed.
+  - Proof, both runs with a psql shim first on PATH: `vf` passes all 9 checks with 0 shim calls. A throwaway copy outside the repo that plants a stale CA (the real pinned file) in the scratch HOME stops with "a CA file exists in the scratch HOME" before the pinned entry runs, also with 0 shim calls.
+  - Stack torn down. Report `.ada/claude-report-368.md`.

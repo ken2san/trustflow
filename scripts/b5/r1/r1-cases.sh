@@ -60,18 +60,26 @@ vf)  # Only the right CA and host pass; the production entry refuses before any 
   [[ $("${ps[@]}" "$ok" -XwAtc 'select 1' 2>&1) == 1 ]] || fail "psql with the right CA and host"; pass "psql: right CA and host accepted"
   "${ps[@]}" "${ok/ca.crt/other-ca.crt}" -XwAtc 'select 1' > /dev/null 2>&1 && fail "psql accepted an unrelated CA"; pass "psql: unrelated CA refused"
   "${ps[@]}" "${ok/host=127.0.0.1/host=localhost}" -XwAtc 'select 1' > /dev/null 2>&1 && fail "psql accepted a wrong host"; pass "psql: host not in the certificate refused"
-  nohome="$B5_R1_DIR/vf-home"; rm -rf "$nohome"; mkdir "$nohome"
-  sed 's/^readonly B5_CA_SHA256=.*/readonly B5_CA_SHA256=UNPINNED/' "$R1_REPO/scripts/b5/b5-production.sh" > "$nohome/unpinned.sh"
+  # A fresh, unique HOME (Codex T272); each precondition is checked before the
+  # call that relies on it, so a failed setup can never let a call reach psql.
+  nohome=$(mktemp -d "$B5_R1_DIR/vf-home.XXXXXX") || fail "cannot create the scratch HOME"
+  [[ -d $nohome && -z $(ls -A "$nohome") ]] || fail "the scratch HOME is not a new empty directory"
+  sed 's/^readonly B5_CA_SHA256=.*/readonly B5_CA_SHA256=UNPINNED/' "$R1_REPO/scripts/b5/b5-production.sh" > "$nohome/unpinned.sh" \
+    || fail "cannot write the unpinned copy"
+  grep -qx 'readonly B5_CA_SHA256=UNPINNED' "$nohome/unpinned.sh" || fail "the unpinned copy is not unpinned"
+  no_ca() { [[ ! -e $nohome/.b5/supabase-prod-ca.crt ]] || fail "a CA file exists in the scratch HOME; not running the pinned entry"; }
   out=$(HOME=$nohome PGPASSWORD=unused bash "$nohome/unpinned.sh" run --evidence /dev/null 2>&1); rc=$?
   [[ $rc == 1 && $out == *'CA sha256 is not pinned'* ]] || fail "production entry with an unpinned CA: exit $rc"
   pass "production entry: refuses while the CA is unpinned (exit 1, before any connection)"
+  no_ca
   out=$(HOME=$nohome PGPASSWORD=unused "$R1_REPO/scripts/b5/b5-production.sh" run --evidence /dev/null 2>&1); rc=$?
   [[ $rc == 1 && $out == *"STOP: no CA file at $nohome/.b5/"* ]] || fail "production entry without its CA file: exit $rc"
   pass "production entry: the pin passes its format check; refuses without the CA file (exit 1, before any connection)"
+  no_ca
   out=$(HOME=$nohome PGPASSWORD=unused "$R1_REPO/scripts/b5/b5-production.sh" after /nonexistent 2>&1); rc=$?
   [[ $rc == 1 && $out == *"STOP: no CA file at $nohome/.b5/"* ]] || fail "production after without its CA file: exit $rc"
   pass "production entry: after also refuses without the CA file"
-  rm -rf "$nohome"
+  rm -rf "$nohome" || fail "cannot remove the scratch HOME $nohome"
   ev=$(r1_evidence)
   entry preflight; run=$ENTRY_RUN
   sed -i '' 's/^ca_sha256|.*/ca_sha256|0000000000000000000000000000000000000000000000000000000000000000/' "$run/record"
