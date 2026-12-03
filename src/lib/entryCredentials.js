@@ -659,6 +659,10 @@ export function createCredentialSessionController({
   revokeFn = revokeOwnerCredential,
   markStorage = defaultMarkStorage(),
   issuerKind = 'owner_account',
+  // Optional: false once the identity this controller acts for has changed.
+  // Checked right before any result is applied or the issue mark is touched;
+  // on false the controller invalidates itself and leaves the mark (Codex T253).
+  stillBound = () => true,
   onState = () => {},
 } = {}) {
   const message = reason => credentialErrorMessage(reason, { issuerKind })
@@ -754,6 +758,10 @@ export function createCredentialSessionController({
     emit({ loading: true, listError: null })
     const { grants: rows, reason, counts } = await listFn(contractId)
     if (!isCurrent(gen) || listSeq !== seq) return state
+    if (!stillBound()) {
+      invalidate()
+      return state
+    }
     if (reason) {
       confirmedWriteSeq = null
       return emit({ loading: false, grants: [], counts: null, listError: message(reason) })
@@ -809,6 +817,12 @@ export function createCredentialSessionController({
     // takeover: no reveal, no mark change. No automatic destructive revoke;
     // unseen grants can be revoked later from the agreement's credential list.
     if (!isCurrent(gen)) return { ok: false, discarded: true }
+    // The identity changed while the request was out: the attempt may have
+    // been sent, so its mark stays as it is, and nothing is revealed.
+    if (!stillBound()) {
+      invalidate()
+      return { ok: false, discarded: true }
+    }
     const now = read()
     if (!now.ok || now.record?.attempt !== attempt) {
       emit({ issuing: false, unconfirmedIssue: warningOf(now.ok ? now.record : null) ?? { at: attemptAt } })
@@ -908,6 +922,10 @@ export function createCredentialSessionController({
     emit({ revokingId: grantId, revokeError: null })
     const { revoked, reason } = await revokeFn({ contractId, grantId })
     if (!isCurrent(gen)) return { ok: false, discarded: true }
+    if (!stillBound()) {
+      invalidate()
+      return { ok: false, discarded: true }
+    }
     if (!revoked) {
       emit({ revokingId: null, revokeError: message(reason) })
       return { ok: false, reason }
@@ -1093,6 +1111,7 @@ export function mountCounterpartCredentialSession({
   markStorage,
 } = {}) {
   const ok = typeof auth?.dispatch === 'function' && typeof auth?.binding === 'function'
+    && typeof auth?.subscribe === 'function'
     && [contractId, invite, issuerUserId].every(v => typeof v === 'string' && UUID_RE.test(v))
   // Every call is tied to the verified slot this session was mounted for: its
   // account must be the issuer, and a later slot (another account, or the
@@ -1121,12 +1140,17 @@ export function mountCounterpartCredentialSession({
     return r.ok ? r.value : { revoked: false, reason: r.reason }
   }
 
+  const stillBound = () => {
+    const now = auth.binding()
+    return Boolean(now) && now.userId === binding.userId && now.generation === binding.generation
+  }
   const controller = createCredentialSessionController({
     contractId,
     // The controller's issuer id (named for the owner path): here the
     // counterpart's verified account, which also keys the issue mark.
     ownerUserId: issuerUserId,
     issuerKind: 'counterpart_account',
+    stillBound,
     onState,
     listFn,
     issueFn,
@@ -1134,6 +1158,17 @@ export function mountCounterpartCredentialSession({
     ...(markStorage ? { markStorage } : {}),
   })
   claimLiveController(controller)
+  // A switch, dispose or re-verify ends this session synchronously, not on
+  // React's later cleanup: the reveal is cleared and late results are dropped.
+  const unsubscribe = auth.subscribe(() => {
+    if (!stillBound()) releaseLiveController(controller)
+  })
   controller.start()
-  return { controller, cleanup: () => releaseLiveController(controller) }
+  return {
+    controller,
+    cleanup: () => {
+      unsubscribe()
+      releaseLiveController(controller)
+    },
+  }
 }

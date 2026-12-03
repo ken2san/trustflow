@@ -203,6 +203,14 @@ export function createCounterpartAuth({
   // Each slot (client) gets its own number, so a caller can tie its calls to
   // the slot it was set up for (Codex T251).
   let generations = 0
+  // Told synchronously whenever the current slot stops being the same
+  // verified slot (retired, or its session about to be swapped by a verify).
+  const listeners = new Set()
+  const notify = () => {
+    for (const listener of [...listeners]) {
+      try { listener() } catch { /* a listener must not break retirement */ }
+    }
+  }
 
   const openSlot = () => {
     if (!slot) {
@@ -258,6 +266,7 @@ export function createCounterpartAuth({
   const retireCurrent = () => {
     const s = slot
     slot = null
+    if (s) notify()
     return s ? retire(s) : Promise.resolve({ signOutOk: true })
   }
 
@@ -306,6 +315,15 @@ export function createCounterpartAuth({
       if (disposed) return { user: null, reason: 'superseded' }
       const s = openSlot()
       if (!s) return { user: null, reason: 'not_configured' }
+      // A verify on an already verified slot may swap its session: the old
+      // account and every binding to it end now, before anything is sent.
+      if (s.account.status === 'verified') {
+        s.account = NO_ACCOUNT
+        s.expiresAtMs = Number.NaN
+        s.generation = ++generations
+        notify()
+        onAccount(NO_ACCOUNT)
+      }
 
       const { data, error } = await call(s, auth => auth.verifyOtp({ email: address, token: code, type: 'email' }))
       if (!isCurrent(s)) return { user: null, reason: 'superseded' }
@@ -340,7 +358,8 @@ export function createCounterpartAuth({
       s.account = account
       // The session this account was verified with: dispatch refuses once it
       // is near expiry. Missing or malformed stays NaN, so dispatch refuses.
-      s.expiresAtMs = Number(data?.session?.expires_at) * 1000
+      const expiresAtMs = Number(data?.session?.expires_at) * 1000
+      s.expiresAtMs = Number.isFinite(expiresAtMs) ? expiresAtMs : Number.NaN
       onAccount(account)
       return { user, reason: null }
     },
@@ -364,33 +383,59 @@ export function createCounterpartAuth({
      */
     async dispatch(fn, { nowMs = Date.now(), expect = null } = {}) {
       if (disposed) return { ok: false, reason: 'superseded' }
-      const s = slot
-      if (!s || s.retired || s.account.status !== 'verified') return { ok: false, reason: 'not_verified' }
-      // A caller bound to one verified slot never runs on another, even a
-      // newer slot for a different (or the same) account.
-      if (expect && (expect.generation !== s.generation || expect.userId !== s.account.userId)) {
-        return { ok: false, reason: 'wrong_slot' }
+      // Tests inject a clock; later checks keep the same offset from real time.
+      const skew = nowMs - Date.now()
+      // Every condition a call needs, checked on entry AND again right before
+      // fn runs: the slot may change in between (Codex T253).
+      const refusal = (s) => {
+        if (!s || s.retired || s.account.status !== 'verified') return 'not_verified'
+        // A caller bound to one verified slot never runs on another, even a
+        // newer slot or session for a different (or the same) account.
+        if (expect && (expect.generation !== s.generation || expect.userId !== s.account.userId)) return 'wrong_slot'
+        if (!(Number.isFinite(s.expiresAtMs) && s.expiresAtMs - (Date.now() + skew) > DISPATCH_EXPIRY_MARGIN_MS)) {
+          return 'needs_new_code'
+        }
+        return null
       }
-      if (!(s.expiresAtMs - nowMs > DISPATCH_EXPIRY_MARGIN_MS)) return { ok: false, reason: 'needs_new_code' }
+      const s = slot
+      const before = refusal(s)
+      if (before) return { ok: false, reason: before }
+      const generation = s.generation
       const client = s.client
       // Registered before fn runs, so a switch or dispose that fn itself
       // triggers synchronously still waits for this call (Codex T251).
       let began = false
+      let atStart = null
       const op = Promise.resolve().then(() => {
-        if (!isCurrent(s)) return undefined
+        atStart = !isCurrent(s) ? 'superseded' : refusal(s)
+        if (atStart) return undefined
         began = true
         return fn(client)
       })
       s.ops.add(op)
       op.then(() => s.ops.delete(op), () => s.ops.delete(op))
+      const sameSlot = () => isCurrent(s) && s.generation === generation
       let value
       try {
         value = await op
       } catch {
-        return isCurrent(s) ? { ok: false, reason: 'error' } : { ok: false, reason: 'superseded' }
+        return sameSlot() ? { ok: false, reason: 'error' } : { ok: false, reason: 'superseded' }
       }
-      if (!began || !isCurrent(s)) return { ok: false, reason: 'superseded' }
+      // Refused at its start: nothing was sent.
+      if (!began) return { ok: false, reason: atStart ?? 'superseded' }
+      if (!sameSlot()) return { ok: false, reason: 'superseded' }
       return { ok: true, value }
+    },
+
+    /**
+     * Be told, synchronously, when the current slot stops being the same
+     * verified slot: retired (switch, dispose, a rejected verify) or about to
+     * swap its session (a verify on a verified slot).
+     * @returns {() => void} unsubscribe
+     */
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
     },
 
     /**

@@ -1757,7 +1757,7 @@ describe('S3-3 counterpart credential session', () => {
     expect(record(storage).attempt).toBe(attempt)
   })
 
-  it('counts an issue superseded mid-call as unknown and keeps a warning in the mark', async () => {
+  it('a switch mid-issue ends the session at once: no reveal, the attempt stays and the next mount warns (T253)', async () => {
     const { auth, cpInvoke } = await verifiedCounterpart()
     const storage = memStorage()
     const { controller, cleanup } = mount(auth, storage)
@@ -1766,16 +1766,25 @@ describe('S3-3 counterpart credential session', () => {
     cpInvoke.mockImplementationOnce(() => late.promise)
     const pending = controller.issue(body())
     await flush()
-    // The slot is switched while the session is still mounted (no cleanup yet).
+    const attempt = record(storage).attempt
+    // The slot is switched while the session is still mounted (no React cleanup
+    // yet): the session is invalidated synchronously, before any result.
     const switched = auth.switchAccount()
+    expect(controller.getState()).toMatchObject({ issuing: false, revealed: null })
     late.resolve(created({ grant: cpGrant(), secret: SECRET }))
-    const res = await pending
+    expect(await pending).toEqual({ ok: false, discarded: true })
     await switched
-    expect(res).toMatchObject({ ok: false, outcome: 'unknown', reason: 'superseded' })
     expect(controller.getState().revealed).toBeNull()
-    expect(record(storage)).toMatchObject({ warned: true, attempt: null })
-    expect(controller.getState().unconfirmedIssue).toBeTruthy()
+    // The attempt may have been sent: it is kept, never cleared.
+    expect(record(storage).attempt).toBe(attempt)
     cleanup()
+    // The same account verifying again: the next mount turns it into a warning.
+    expect((await auth.verify('cp@example.com', '123456')).reason).toBeNull()
+    const next = mount(auth, storage)
+    await flush()
+    expect(next.controller.getState().unconfirmedIssue).toBeTruthy()
+    expect(record(storage)).toMatchObject({ warned: true, attempt: null })
+    next.cleanup()
   })
 
   it('a session near expiry sends nothing: not issued, the mark cleared, a new code asked for', async () => {
@@ -1853,17 +1862,57 @@ describe('S3-3 counterpart credential session', () => {
     const { controller, cleanup } = mount(auth, storage)
     await flush()
     const before = cpInvoke.mock.calls.length
-    // A switch and a new verify on the same form, before React has cleaned up.
+    // A switch and a new verify on the same form, before React has cleaned up:
+    // the switch already ended this session (T253), so nothing can be sent.
     await auth.switchAccount()
     expect((await auth.verify('cp@example.com', '123456')).reason).toBeNull()
     await controller.load()
-    expect(controller.getState().listError).toBeTruthy()
-    const res = await controller.issue(body())
-    expect(res).toMatchObject({ ok: false, outcome: 'not_issued', reason: 'wrong_slot' })
-    expect(record(storage)).toBeNull()
+    expect((await controller.issue(body())).ok).toBe(false)
     expect((await controller.revoke(GRANT_ID)).ok).toBe(false)
+    expect(record(storage)).toBeNull()
     expect(cpInvoke.mock.calls.length).toBe(before)
     cleanup()
+  })
+
+  it('a re-verify on the same form mid-issue: the 201 is not revealed and the attempt stays (T253)', async () => {
+    const { auth, cpInvoke } = await verifiedCounterpart()
+    const storage = memStorage()
+    const { controller, cleanup } = mount(auth, storage)
+    await flush()
+    const late = deferred()
+    cpInvoke.mockImplementationOnce(() => late.promise)
+    const pending = controller.issue(body())
+    await flush()
+    const attempt = record(storage).attempt
+    // A verify on the already verified slot swaps the session: same slot
+    // object, new generation. The session ends synchronously.
+    const reverify = auth.verify('cp@example.com', '123456')
+    expect(controller.getState().issuing).toBe(false)
+    late.resolve(created({ grant: cpGrant(), secret: SECRET }))
+    expect(await pending).toEqual({ ok: false, discarded: true })
+    await reverify
+    expect(controller.getState().revealed).toBeNull()
+    expect(record(storage).attempt).toBe(attempt)
+    cleanup()
+  })
+
+  it('the controller re-checks the binding before applying a result even without a slot event (T253)', async () => {
+    let bound = true
+    const storage = memStorage()
+    const issueFn = vi.fn(async () => {
+      bound = false // the identity changes while the request is out
+      return { outcome: 'issued', grant: b4Grant(), token: `${GRANT_ID}.${SECRET}`, reason: null, limit: null }
+    })
+    const ctrl = createCredentialSessionController({
+      contractId: DEAL, ownerUserId: OWNER_ID, markStorage: storage, stillBound: () => bound,
+      listFn: vi.fn().mockResolvedValue({ grants: [], reason: null, counts: null }), issueFn, revokeFn: vi.fn(),
+    })
+    await ctrl.start()
+    const res = await ctrl.issue(body())
+    expect(res).toEqual({ ok: false, discarded: true })
+    expect(ctrl.getState().revealed).toBeNull()
+    // Kept, not cleared: the attempt may have been sent.
+    expect(readMark(DEAL, OWNER_ID, storage).record.attempt).toBeTruthy()
   })
 
   it('mounts nothing when the form has no verified slot or it belongs to another account (T251)', async () => {

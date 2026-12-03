@@ -618,7 +618,7 @@ describe('createCounterpartAuth dispatch', () => {
 
   it('never exposes the client or the expiry outside fn', async () => {
     const auth = await verified()
-    expect(Object.keys(auth).sort()).toEqual(['account', 'binding', 'dispatch', 'dispose', 'requestCode', 'switchAccount', 'verify'])
+    expect(Object.keys(auth).sort()).toEqual(['account', 'binding', 'dispatch', 'dispose', 'requestCode', 'subscribe', 'switchAccount', 'verify'])
     // binding names the slot, never the client or the session.
     expect(Object.keys(auth.binding()).sort()).toEqual(['generation', 'userId'])
     expect(JSON.stringify(auth.account)).not.toMatch(/expires|client|token/)
@@ -808,5 +808,86 @@ describe('createCounterpartAuth dispatch: slot binding and registration order (T
     await switched
     expect(fn).not.toHaveBeenCalled()
     expect(server.of(FN)).toEqual([])
+  })
+})
+
+// ── Codex T253 must-fixes 1 and 2 ───────────────────────────────────────────
+describe('createCounterpartAuth: finite expiry, re-verify generation, start-time checks, slot events (T253)', () => {
+  const FN = '/functions/v1/manage-entry-agent-credential'
+  const listCall = client => client.functions.invoke('manage-entry-agent-credential', { body: { action: 'list' } })
+  const verifiedAs = async (auth, email) => {
+    expect((await auth.verify(email, '12345678')).reason).toBeNull()
+  }
+  const stubAuth = (expiresAt) => {
+    const invoke = vi.fn()
+    const user = userFor('a@example.com')
+    const stub = {
+      auth: {
+        verifyOtp: async () => ({ data: { user, session: { expires_at: expiresAt } }, error: null }),
+        getUser: async () => ({ data: { user }, error: null }),
+        signOut: async () => ({ error: null }),
+      },
+      functions: { invoke },
+    }
+    return { auth: createCounterpartAuth({ makeClient: () => stub }), invoke }
+  }
+
+  it('stores only a finite expiry: Infinity or a huge value is refused like a missing one', async () => {
+    for (const expiresAt of [Infinity, 1e308, '9e999']) {
+      const { auth, invoke } = stubAuth(expiresAt)
+      expect((await auth.verify('a@example.com', '1')).reason).toBeNull()
+      expect(await auth.dispatch(c => c.functions.invoke('x')), String(expiresAt)).toEqual({ ok: false, reason: 'needs_new_code' })
+      expect(invoke).not.toHaveBeenCalled()
+    }
+  })
+
+  it('a verify on a verified slot gives a new generation at once, and the old binding is refused', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    await verifiedAs(auth, 'a@example.com')
+    const old = auth.binding()
+    const pending = auth.verify('a@example.com', '12345678')
+    // Synchronously at its start: no binding while the session is swapped.
+    expect(auth.binding()).toBeNull()
+    await pending
+    expect(auth.binding().generation).not.toBe(old.generation)
+    expect(await auth.dispatch(listCall, { expect: old })).toEqual({ ok: false, reason: 'wrong_slot' })
+    expect(server.of(FN)).toEqual([])
+  })
+
+  it('re-checks at the callback start: a re-verify or the clock passing the margin in between means fn never runs', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    await verifiedAs(auth, 'a@example.com')
+    const fn = vi.fn(listCall)
+    // A re-verify starts after the entry checks, before the callback runs.
+    const first = auth.dispatch(fn, { expect: auth.binding() })
+    const reverify = auth.verify('a@example.com', '12345678')
+    expect(await first).toEqual({ ok: false, reason: 'not_verified' })
+    await reverify
+    // The clock moves past the margin between entry and start.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const second = auth.dispatch(fn, { expect: auth.binding() })
+      vi.setSystemTime(Date.now() + 3600_000)
+      expect(await second).toEqual({ ok: false, reason: 'needs_new_code' })
+    } finally { vi.useRealTimers() }
+    expect(fn).not.toHaveBeenCalled()
+    expect(server.of(FN)).toEqual([])
+  })
+
+  it('tells subscribers synchronously on switch, dispose and a re-verify start, and stops after unsubscribe', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    await verifiedAs(auth, 'a@example.com')
+    const events = []
+    const unsubscribe = auth.subscribe(() => events.push(auth.binding()))
+    auth.verify('a@example.com', '12345678') // not awaited: the event is synchronous
+    expect(events).toEqual([null])
+    await flush(); await flush()
+    const switched = auth.switchAccount()
+    expect(events).toEqual([null, null])
+    await switched
+    unsubscribe()
+    await verifiedAs(auth, 'a@example.com')
+    await auth.dispose()
+    expect(events).toHaveLength(2)
   })
 })
