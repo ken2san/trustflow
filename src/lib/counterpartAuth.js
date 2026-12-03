@@ -203,6 +203,9 @@ export function createCounterpartAuth({
   // Each slot (client) gets its own number, so a caller can tie its calls to
   // the slot it was set up for (Codex T251).
   let generations = 0
+  // Moved by every switch and dispose, even on an empty slot: a verify
+  // reserves its value before any notify, and stops if it has moved (T257).
+  let intent = 0
   // Told synchronously whenever the current slot stops being the same
   // verified slot (retired, or its session about to be swapped by a verify).
   const listeners = new Set()
@@ -315,6 +318,9 @@ export function createCounterpartAuth({
     const expiresAtMs = Number(data?.session?.expires_at) * 1000
     s.expiresAtMs = Number.isFinite(expiresAtMs) ? expiresAtMs : Number.NaN
     onAccount(account)
+    // A switch or dispose inside that notify has already retired this slot:
+    // never hand back a success for an account that is gone (T257).
+    if (!mine()) return { user: null, reason: 'superseded' }
     return { user, reason: null }
   }
 
@@ -361,6 +367,13 @@ export function createCounterpartAuth({
       const address = String(email ?? '').trim()
       const code = String(token ?? '').trim()
       if (disposed) return { user: null, reason: 'superseded' }
+      // One verify at a time per slot: overlapping verifies would share one
+      // client and its session. Checked before reserving anything, so a
+      // refused second verify cannot cancel the first.
+      if (slot?.verifying) return { user: null, reason: 'busy' }
+      // Reserved before any notify: a switch or dispose from a listener moves
+      // `intent`, even when it finds the slot already empty (T257).
+      const ticket = ++intent
       // A verify on an already verified slot would swap the session on a
       // client that running calls still read their bearer from. Retire that
       // slot now, exactly as a switch does (its logout waits for those calls),
@@ -368,19 +381,17 @@ export function createCounterpartAuth({
       if (slot && slot.account.status === 'verified') {
         retireCurrent()
         onAccount(NO_ACCOUNT)
-        // A listener may have disposed the form synchronously.
-        if (disposed) return { user: null, reason: 'superseded' }
       }
+      // A listener may have switched or disposed synchronously: nothing is
+      // opened and nothing is sent.
+      if (disposed || intent !== ticket) return { user: null, reason: 'superseded' }
       const s = openSlot()
       if (!s) return { user: null, reason: 'not_configured' }
-      // One verify at a time per slot: overlapping verifies would share one
-      // client and its session.
-      if (s.verifying) return { user: null, reason: 'busy' }
       const attempt = {}
       s.verifying = attempt
-      // This attempt is still the slot's: checked at each SDK call's start and
-      // after every await.
-      const mine = () => isCurrent(s) && s.verifying === attempt
+      // This attempt is still the slot's and still wanted: checked at each SDK
+      // call's start and after every await.
+      const mine = () => isCurrent(s) && s.verifying === attempt && intent === ticket
       try {
         return await verifyOn(s, address, code, mine)
       } finally {
@@ -483,6 +494,7 @@ export function createCounterpartAuth({
      */
     switchAccount() {
       if (disposed) return Promise.resolve({ signOutOk: true })
+      intent += 1
       const done = retireCurrent()
       onAccount(NO_ACCOUNT)
       return done
@@ -491,6 +503,7 @@ export function createCounterpartAuth({
     /** The form is gone: refuse everything from now on. */
     dispose() {
       disposed = true
+      intent += 1
       return retireCurrent()
     },
   }

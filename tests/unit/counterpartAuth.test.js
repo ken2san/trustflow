@@ -968,3 +968,61 @@ describe('createCounterpartAuth: a new session is a new client; one verify at a 
     expect(server.of('/auth/v1/otp')).toEqual([])
   })
 })
+
+// ── Codex T257: a switch inside a notify cancels the verify ─────────────────
+describe('createCounterpartAuth: switchAccount inside a verify notify (T257)', () => {
+  const verifiedAs = async (auth, email) => {
+    expect((await auth.verify(email, '12345678')).reason).toBeNull()
+  }
+
+  it('a real switchAccount from onAccount(none) during a re-verify: superseded, no request, no new client', async () => {
+    let auth = null
+    let armed = false
+    const clients = vi.fn(makeClient)
+    auth = createCounterpartAuth({
+      makeClient: clients,
+      onAccount: (a) => { if (armed && a.status === 'none') { armed = false; auth.switchAccount() } },
+    })
+    await verifiedAs(auth, 'a@example.com')
+    const verifies = server.of('/auth/v1/verify').length
+    armed = true
+    expect(await auth.verify('a@example.com', '12345678')).toEqual({ user: null, reason: 'superseded' })
+    await flush()
+    expect(server.of('/auth/v1/verify')).toHaveLength(verifies)
+    expect(clients).toHaveBeenCalledTimes(1)
+    expect(auth.binding()).toBeNull()
+    // The form still works afterwards: a fresh verify succeeds on a new client.
+    await verifiedAs(auth, 'a@example.com')
+  })
+
+  it('a real switchAccount from a subscriber during a re-verify: superseded, no request', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    await verifiedAs(auth, 'b@example.com')
+    const verifies = server.of('/auth/v1/verify').length
+    const unsubscribe = auth.subscribe(() => { unsubscribe(); auth.switchAccount() })
+    expect(await auth.verify('b@example.com', '12345678')).toEqual({ user: null, reason: 'superseded' })
+    await flush()
+    expect(server.of('/auth/v1/verify')).toHaveLength(verifies)
+  })
+
+  it('a switchAccount from the success notify: no stale success is returned', async () => {
+    let auth = null
+    let armed = true
+    auth = createCounterpartAuth({
+      makeClient,
+      onAccount: (a) => { if (armed && a.status === 'verified') { armed = false; auth.switchAccount() } },
+    })
+    expect(await auth.verify('a@example.com', '12345678')).toEqual({ user: null, reason: 'superseded' })
+    expect(auth.binding()).toBeNull()
+    expect(auth.account.status).toBe('none')
+  })
+
+  it('a dispose from the success notify: no stale success either', async () => {
+    let auth = null
+    auth = createCounterpartAuth({
+      makeClient,
+      onAccount: (a) => { if (a.status === 'verified') auth.dispose() },
+    })
+    expect(await auth.verify('a@example.com', '12345678')).toEqual({ user: null, reason: 'superseded' })
+  })
+})
