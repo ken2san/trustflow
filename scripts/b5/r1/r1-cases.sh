@@ -2,7 +2,7 @@
 # R1 cases for B5 option A (local Docker only): the write is psql -1 on the
 # verify-full definition. Each case exits nonzero on any wrong exit code,
 # SQLSTATE, outcome, readback or tag.
-#   r1-cases.sh vf|a|bc|d|1c|e|hi|col|f|h1|h2|h3|3b|3b-alive|3b-drop|3b-mismatch|3c-stop
+#   r1-cases.sh vf|a|bc|d|1c|e|hi|col|f|h1|h2|h3|3b|3b-alive|3b-drop|3b-mismatch|3c-stop|launch-gap|run-alive
 # Needs the b5-r1 stack running; r1_relay starts the relay on 127.0.0.1:54399.
 set -uo pipefail
 source "$(dirname "$0")/r1-lib.sh"
@@ -14,7 +14,13 @@ ISSUE='public.issue_entry_agent_credential(uuid,uuid,uuid,text,text,text[],times
 GO="$B5_R1_DIR/go"
 rm -f "$GO" "$B5_R1_DIR/hook-go"
 
-entry() { "$R1_ENTRY" "$@" > "$B5_R1_DIR/entry.out" 2>&1; }
+# Run the entry in the foreground; ENTRY_RUN is the run directory it created (if any).
+entry() {
+  local prev rc=0; prev=$(run_list)
+  "$R1_ENTRY" "$@" > "$B5_R1_DIR/entry.out" 2>&1 || rc=$?
+  ENTRY_RUN=$(comm -13 <(printf '%s\n' "$prev") <(run_list) | head -1)
+  return "$rc"
+}
 issue() {   # $1 contract -> the RPC's result (or the error line), as service_role
   admin -c "set role service_role" -c "select public.issue_entry_agent_credential(gen_random_uuid(), '$1',
     '11111111-1111-1111-1111-111111111111', 'owner_account', md5(random()::text) || md5(random()::text),
@@ -32,7 +38,7 @@ expect_outcome() { [[ $(rec "$1" outcome) == "$2" ]] || fail "outcome '$(rec "$1
 expect_sqlstate() { grep -qx "sqlstate|$2" "$1/apply.facts" || fail "SQLSTATE $2 not reported ($(tr '\n' ' ' < "$1/apply.facts"))"; pass "SQLSTATE $2"; }
 expect_stop() { grep -qF "STOP: $2" "$1/run.log" || fail "not stopped with: $2"; pass "stopped: $2"; }
 # Start the entry in the background; RUN is its own new run directory.
-start_bg() { local prev; prev=$(last_run); "$R1_ENTRY" "$@" > "$B5_R1_DIR/entry.out" 2>&1 & BG=$!; RUN=$(this_run "$prev"); }
+start_bg() { local prev; prev=$(run_list); "$R1_ENTRY" "$@" > "$B5_R1_DIR/entry.out" 2>&1 & BG=$!; RUN=$(this_run "$prev"); }
 wait_log() { until grep -q "$2" "$1/run.log" 2>/dev/null; do kill -0 "$BG" 2>/dev/null || fail "the entry ended before: $2"; sleep 0.2; done; }
 until_apply_waiting() {   # $1 tag
   for _ in $(seq 100); do
@@ -57,7 +63,7 @@ vf)  # Only the right CA and host pass; the production entry refuses an unpinned
   [[ $rc == 1 && $out == *'CA sha256 is not pinned'* ]] || fail "production after with an unpinned CA: exit $rc"
   pass "production entry: after also refuses while the CA is unpinned"
   ev=$(r1_evidence)
-  entry preflight; run=$(last_run)
+  entry preflight; run=$ENTRY_RUN
   sed -i '' 's/^ca_sha256|.*/ca_sha256|0000000000000000000000000000000000000000000000000000000000000000/' "$run/record"
   # Docker's own pg_isready healthcheck connects every few seconds; it is not counted.
   conns=$(docker logs "$R1_DB" 2>&1 | grep 'connection authorized' | grep -vc 'application_name=pg_isready')
@@ -76,7 +82,7 @@ a)  # The settings inside the real apply transaction.
     (select ssl from pg_stat_ssl where pid = pg_backend_pid());
 end \$\$;"
   ev=$(r1_evidence)
-  entry all="$ev"; rc=$?; run=$(last_run)
+  entry all="$ev"; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 2 "throwaway apply"; expect_outcome "$run" unapplied; expect_sqlstate "$run" P0001
   want="R1A lock_timeout=5s statement_timeout=2min user=postgres app=$(rec "$run" tag) iso=read committed ssl=t"
   grep -qF "$want" "$run/apply.raw" || fail "session settings: $(grep -o 'R1A[^(]*' "$run/apply.raw" | head -1)"
@@ -109,7 +115,7 @@ bc)  # (c) 3c blocks on an old call held before its insert; (b) it commits a 6th
   # pre-state, so R1 restores the grant before the next run.
   admin -c "grant execute on function $ISSUE to service_role" > /dev/null
   ev=$(r1_evidence)
-  entry all="$ev"; rc=$?; run=$(last_run)
+  entry all="$ev"; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 2 "(b) apply"; expect_outcome "$run" unapplied; expect_sqlstate "$run" TF016
   [[ $(execute_granted) == f ]] || fail "EXECUTE restored"; pass "EXECUTE still revoked"
   ;;
@@ -145,14 +151,14 @@ d)  # (d) after 3b a new call is refused; a clean run is applied and equal to th
 1c)  # Stale evidence, another target, changed jobs: each stops before any write.
   r1_reset; r1_caps
   ev=$(r1_evidence "$(date -u -v-2d +%Y-%m-%dT%H:%M:%SZ)")
-  entry all="$ev"; rc=$?; run=$(last_run)
+  entry all="$ev"; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 1 "stale evidence"; expect_stop "$run" "1c: the evidence is not from the last 24 h"
   ev=$(r1_evidence); sed -i '' 's/^target|host=127.0.0.1/target|host=db.example/' "$ev"
-  entry all="$ev"; rc=$?; run=$(last_run)
+  entry all="$ev"; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 1 "evidence for another target"; expect_stop "$run" "1c: the evidence is for another target"
   ev=$(r1_evidence)
   admin -c "select cron.schedule('r1-noop', '0 0 1 1 *', 'select 1')" > /dev/null || fail "pg_cron job"
-  entry all="$ev"; rc=$?; run=$(last_run)
+  entry all="$ev"; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 1 "jobs changed after step 1"; expect_stop "$run" "1c: differs from the step 1 evidence"
   grep -q '^job|.*|0 0 1 1 \*|' "$run/1c.records" || fail "the new job is not in the records"; pass "the new job is listed, redacted"
   admin -c "select cron.unschedule('r1-noop')" > /dev/null
@@ -160,10 +166,10 @@ d)  # (d) after 3b a new call is refused; a clean run is applied and equal to th
   entry preflight evidence="$ev"; rc=$?
   expect_exit "$rc" 0 "an admin's evidence taken as another role"
   ev=$(r1_evidence); echo 'vis|PASS' >> "$ev"
-  entry preflight evidence="$ev"; rc=$?; run=$(last_run)
+  entry preflight evidence="$ev"; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 1 "evidence with two visibility rows"; expect_stop "$run" "1c: the evidence does not carry exactly one visibility row"
   ev=$(r1_evidence); echo 'verdict|PASS|someone-else' >> "$ev"
-  entry preflight evidence="$ev"; rc=$?; run=$(last_run)
+  entry preflight evidence="$ev"; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 1 "evidence with two verdicts"; expect_stop "$run" "1c: the evidence needs exactly one admin PASS verdict"
   admin -c "drop extension pg_cron" > /dev/null
   entry onec; rc=$?
@@ -181,7 +187,7 @@ e)  # (e) a changed owner is caught by preflight before any write; injected
           -c "alter function public.list_entry_agent_credentials(uuid,uuid) owner to r1_owner" > /dev/null || fail "owner change"
   }
   own
-  entry preflight; rc=$?; run=$(last_run)
+  entry preflight; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 1 "preflight with a changed owner"; expect_stop "$run" "the current state is not the expected pre-B5 state"
   r1_reset; r1_caps
   ev=$(r1_evidence)
@@ -204,7 +210,7 @@ hi)  # A failing history INSERT rolls back the DDL and the EXECUTE restore.
         -c "create trigger r1_refuse before insert on supabase_migrations.schema_migrations for each row
       when (new.version = '20261201120000') execute function public.r1_refuse_history()" > /dev/null || fail "trigger setup"
   ev=$(r1_evidence)
-  entry all="$ev"; rc=$?; run=$(last_run)
+  entry all="$ev"; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 2 "apply"; expect_outcome "$run" unapplied; expect_sqlstate "$run" R1H01
   [[ $(execute_granted) == f ]] || fail "EXECUTE restored"; pass "EXECUTE restore rolled back (still revoked)"
   bounded_absent || fail "bounded exists"; pass "DDL rolled back (no bounded function, no history row: $(history_has 20261201120000))"
@@ -213,7 +219,7 @@ col)  # A history collision: before the run it stops 4-pre; inside the transacti
   r1_reset; r1_caps
   admin -c "insert into supabase_migrations.schema_migrations (version, name, statements) values ('20261201120000', 'r1_fake', '{}')" > /dev/null
   ev=$(r1_evidence)
-  entry all="$ev"; rc=$?; run=$(last_run)
+  entry all="$ev"; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 1 "collision before the run"; expect_stop "$run" "the history is not exactly the pinned versions"
   [[ $(execute_granted) == t ]] || fail "a write happened"; pass "no write"
   r1_reset; r1_caps
@@ -362,7 +368,7 @@ h1|h2|h3)  # Interrupted apply: h1 kills psql while it waits on the lock; h2 dro
   r1_hold holder supabase_admin
   r1_send holder "begin; select 1;"
   sleep 1
-  B5_R1_GATE_TIMEOUT=10 entry preflight evidence="$ev" revoke gate apply; rc=$?; run=$(last_run)
+  B5_R1_GATE_TIMEOUT=10 entry preflight evidence="$ev" revoke gate apply; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 1 "3c with an open transaction"; expect_stop "$run" "3c: not clear within 10s"
   [[ -n $(rec "$run" revoked) && -z $(rec "$run" apply_pid) ]] || fail "not a 3c stop after a confirmed REVOKE"; pass "the REVOKE was confirmed; the apply never started"
   r1_send holder "rollback;"; r1_close holder
@@ -370,6 +376,42 @@ h1|h2|h3)  # Interrupted apply: h1 kills psql while it waits on the lock; h2 dro
   expect_exit "$rc" 2 "after"; expect_outcome "$run" revoke_applied
   grep -q '^revoke_ended|' "$run/record" && grep -q '^revoke_candidates_gone|' "$run/record" || fail "the end was not proven before comparing"
   pass "the REVOKE's end and its backend's end proven before the comparison"
+  ;;
+launch-gap)  # The entry dies between psql's launch and its pid record. after must
+             # never take the 3b-only path: UNKNOWN while the orphaned psql lives,
+             # then the apply's own verdict.
+  r1_reset; r1_caps
+  ev=$(r1_evidence)
+  B5_R1_HOOK=after_apply_launch start_bg preflight evidence="$ev" revoke gate wait="$GO" apply
+  wait_log "$RUN" 'waiting for'
+  r1_hold holder supabase_admin
+  r1_send holder "begin; lock table public.entry_agent_credentials in share mode;"; sleep 1; touch "$GO"
+  wait_log "$RUN" 'hook after_apply_launch: waiting'
+  kill -KILL "$BG"; wait "$BG" 2>/dev/null
+  [[ -n $(rec "$RUN" apply_launch_intent) && -z $(rec "$RUN" apply_pid) && -z $(rec "$RUN" runner_exit) ]] || fail "not the launch gap"
+  pass "entry killed after the launch, before apply_pid was recorded"
+  entry after="$RUN"; rc=$?
+  expect_exit "$rc" 3 "after while the orphaned apply psql waits on the lock"
+  grep -qE 'STOP: UNKNOWN: (a process of this run.s apply is still alive|a backend of this run is still present)' "$RUN/run.log" || fail "not stopped on the live apply"
+  [[ -z $(rec "$RUN" outcome) ]] || fail "an outcome was judged"; pass "UNKNOWN, nothing judged, no 3b verdict"
+  r1_send holder "commit;"; r1_close holder
+  for _ in $(seq 60); do pgrep -f "application_name=$(rec "$RUN" tag) " > /dev/null || break; sleep 0.5; done
+  pkill -f 'application_name=b5-monitor ' 2>/dev/null; sleep 1   # the dead entry's orphaned monitor
+  entry after="$RUN"; rc=$?
+  expect_exit "$rc" 2 "after once the orphaned apply has ended"; expect_outcome "$RUN" applied
+  ;;
+run-alive)  # after while the original run is still alive must be UNKNOWN.
+  r1_reset; r1_caps
+  ev=$(r1_evidence)
+  B5_R1_HOOK=after_apply_launch start_bg preflight evidence="$ev" revoke gate apply
+  wait_log "$RUN" 'hook after_apply_launch: waiting'
+  entry after="$RUN"; rc=$?
+  expect_exit "$rc" 3 "after while the original run is alive"
+  grep -q 'STOP: UNKNOWN: the original run is still alive' "$RUN/run.log" || fail "not stopped on the live run"
+  pass "stopped: the original run is still alive"
+  touch "$B5_R1_DIR/hook-go"
+  wait $BG; rc=$?
+  expect_exit "$rc" 0 "the original run, once released"; expect_outcome "$RUN" applied
   ;;
 *) echo "unknown case"; exit 64 ;;
 esac

@@ -12,8 +12,14 @@ sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 fail() { echo "FAIL: $*"; exit 1; }
 pass() { echo "PASS: $*"; }
 last_run() { ls -td "$B5_R1_DIR"/runs/*/ 2>/dev/null | head -1; }
-# The run directory a just-started entry creates (not the previous one).
-this_run() { local r; until r=$(last_run) && [[ -n $r && $r != "$1" ]]; do sleep 0.2; done; echo "$r"; }
+# The run directory a just-started entry creates: the one that was not there
+# before it started ($1: the listing taken before). Not by mtime, which ties.
+run_list() { ls -d "$B5_R1_DIR"/runs/*/ 2>/dev/null | sort; }
+this_run() {
+  local r
+  until r=$(comm -13 <(printf '%s\n' "$1") <(run_list) | head -1) && [[ -n $r ]]; do sleep 0.2; done
+  echo "$r"
+}
 rec() { grep "^$2|" "$1/record" | tail -1 | cut -d'|' -f2-; }
 
 # A local CA and a server certificate valid for IP 127.0.0.1 only, so

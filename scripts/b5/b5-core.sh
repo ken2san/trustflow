@@ -67,6 +67,10 @@ start_run() {
   record migration "$B5_MIGRATION $B5_MIGRATION_SHA256"
   record ca_sha256 "$B5_CA_SHA256"
   record tag "$B5_TAG"
+  # This entry process: after must prove it has ended (it is the only thing
+  # that could still launch the apply).
+  record runner_pid "$$|$(ps -o lstart= -p "$$" 2>/dev/null | tr -s ' ')"
+  trap on_exit EXIT
   record psql "$(command -v "${B5_PSQL[0]}") $("${B5_PSQL[@]}" --version 2>/dev/null | head -1)"
   record started "$(date -u +%FT%TZ)"
   log "run $B5_RUN_DIR"
@@ -340,6 +344,12 @@ monitor_sound() {
   (( $(date +%s) - last <= 3 )) || { echo "no heartbeat for over 3 s"; return 1; }
   return 0
 }
+on_exit() {
+  local rc=$?
+  stop_monitor
+  [[ -n $B5_RUN_DIR && -f $B5_RUN_DIR/record ]] && record runner_exit "$rc $(date -u +%FT%TZ)"
+  return 0
+}
 stop_monitor() {
   [[ ${B5_MON_PID:-0} != 0 ]] || return 0
   kill -TERM "$B5_MON_PID" 2>/dev/null || true
@@ -364,15 +374,17 @@ apply() {
   record apply_sql_sha256 "$(shasum -a 256 "$B5_RUN_DIR/apply.sql" | cut -d' ' -f1)"
   monitor_query "$B5_TAG" "$t0" | "${B5_PSQL[@]}" "$(conninfo b5-monitor)" -X -w -q -At > "$B5_RUN_DIR/monitor" 2>&1 &
   B5_MON_PID=$!
-  trap stop_monitor EXIT
   local n=0
   for _ in $(seq 20); do n=$(grep -c '^H|.*|true$' "$B5_RUN_DIR/monitor" || true); (( n >= 2 )) && break; sleep 0.5; done
   (( n >= 2 )) || stop "the monitor did not start"
   record monitor_started "$(date -u +%FT%TZ)"
   log "apply: tag $B5_TAG, T0 $t0, monitor running"
   local raw; raw=$(mktemp "$B5_RUN_DIR/.raw.XXXXXX")
+  # From here on, after treats this run as one that may have written.
+  record apply_launch_intent "$(date -u +%FT%TZ)"
   "${B5_PSQL[@]}" "$(conninfo "$B5_TAG")" -X -w -1 -q -v ON_ERROR_STOP=1 -f - < "$B5_RUN_DIR/apply.sql" > "$raw" 2>&1 &
   local pid=$!
+  b5_hook after_apply_launch
   record apply_pid "$pid|$(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ')"
   local rc=0 lost='' why deadline=$((SECONDS + B5_APPLY_TIMEOUT))
   while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do
@@ -451,9 +463,31 @@ candidates_gone() {   # $1 seconds to wait
   return 0
 }
 
+# 0 no local process carries the tag; 1 one does; 2 cannot tell.
+tag_process_gone() {
+  local out rc=0
+  out=$(pgrep -f -- "application_name=$1( |'|$)" 2>/dev/null) || rc=$?
+  (( rc == 1 )) && return 0
+  (( rc == 0 )) && { log "a local process still carries $1: $(tr '\n' ' ' <<< "$out")"; return 1; }
+  return 2
+}
+
 after_abnormal() {
-  local e=0; proc_ended apply || e=$?
-  (( e == 0 )) || { (( e == 1 )) && stop "UNKNOWN: the run's psql is still alive" 3; stop "UNKNOWN: the psql's end cannot be proven" 3; }
+  local e=0
+  if [[ -n $(rec apply_pid) ]]; then
+    proc_ended apply || e=$?
+    (( e == 0 )) || { (( e == 1 )) && stop "UNKNOWN: the run's psql is still alive" 3; stop "UNKNOWN: the psql's end cannot be proven" 3; }
+  else
+    # Launched before its pid was recorded: only a dead runner plus no process
+    # carrying the tag proves no psql of this run can still connect.
+    if [[ -z $(rec runner_exit) ]]; then
+      local r=0; proc_ended runner || r=$?
+      (( r == 0 )) || stop "UNKNOWN: the apply psql's pid was never recorded and the run's end is not proven" 3
+    fi
+    log "after: the apply was launched without a recorded pid; checking by its tag"
+  fi
+  e=0; tag_process_gone "$(rec tag)" || e=$?
+  (( e == 0 )) || { (( e == 1 )) && stop "UNKNOWN: a process of this run's apply is still alive" 3; stop "UNKNOWN: cannot search the processes for this run's tag" 3; }
   record apply_ended "$(date -u +%FT%TZ)"
   log "after: the run's psql has ended"
   local g=0; candidates_gone 180 || g=$?
@@ -506,11 +540,20 @@ resume_after() {   # $1 run dir
   [[ $(rec ca_sha256) == "$B5_CA_SHA256" ]] || stop "the run record's CA is not the pinned one" 3
   [[ $(shasum -a 256 "$B5_CA" | cut -d' ' -f1) == "$B5_CA_SHA256" ]] || stop "the CA file is not the pinned one" 3
   log "after: re-checking run $(rec tag)"
+  [[ -n $(rec tag) && -n $(rec runner_pid) ]] || stop "UNKNOWN: the run record lacks its tag or runner identity" 3
+  # The original run must be over: while it lives it could still launch the apply.
+  if [[ -z $(rec runner_exit) ]]; then
+    local r=0; proc_ended runner || r=$?
+    (( r == 0 )) || { (( r == 1 )) && stop "UNKNOWN: the original run is still alive" 3; stop "UNKNOWN: the original run's end cannot be proven" 3; }
+  fi
   session_check
-  # The REVOKE started but the apply never did (an unconfirmed or unread 3b,
-  # a stop at 3c, a run that died): the strict 3b comparison, nothing else.
-  if [[ -n $(rec revoke_pid) && -z $(rec apply_pid) ]]; then compare_revoke; fi
-  [[ -n $(rec apply_pid) ]] || stop "UNKNOWN: the run never recorded its apply psql; nothing to judge" 3
+  # A launched (or about to be launched) apply goes to the apply path, never the 3b-only path.
+  if [[ -z $(rec apply_launch_intent) ]]; then
+    # The REVOKE started but no apply was launched (an unconfirmed or unread
+    # 3b, a stop at 3c, a run that died): the strict 3b comparison.
+    [[ -n $(rec revoke_pid) ]] && compare_revoke
+    stop "UNKNOWN: this run never started a write; nothing to judge" 3
+  fi
   grep -q '^monitor_lost|' "$B5_RUN_DIR/record" && log "after: this run lost monitoring; re-proving from new connections"
   after_abnormal
 }
