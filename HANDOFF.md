@@ -1352,3 +1352,13 @@ Kept as constraints, not stories.
     - Code path: lines 13–43 of the entry never invoke psql; line 39 only assigns the array.
     - `vf` ran alone with a `psql` shim first on PATH (it logs each call and exits 99): all 9 checks PASS and the shim was never called. A control run confirmed the shim does log calls.
   - The throwaway `b5-r1` stack and relay are torn down; the unrelated containers were not touched. Report `.ada/claude-report-366.md`.
+- 2026-12-03 T367 (Claude, docs only): Kenji's sheet for tonight, `.ada/b5-kenji-tonight.md` (not in git). It covers PATH for psql, 1c, step 2, 2v, 4-pre/4, what 棟梁 does between steps, and the stop signs.
+  - **1c:** there is no production helper; `onec` exists only in the R1 entry. The sheet gives a read-only psql block that runs the same queries as `onec_records` and writes `.ada/b5-1c-evidence.txt`. Kenji clears each job in the SQL Editor and then adds `verdict|PASS|kenji`.
+  - **Gate:** the Edge secret `ENTRY_CREDENTIAL_ISSUANCE`. The written sentence for step 2 names `cli_login_postgres`.
+  - **Flagged in the sheet:**
+    - The runbook says to share a nodename class and a cleared yes/no per job. The code keeps the raw nodename and has no cleared column, and the sheet follows the code.
+    - The runbook's "each effective role" is only `postgres` in the code.
+    - The runbook's 4-pre/4 rows still describe the CLI path; option A replaced it.
+    - `!` may time out during a run of up to about 8 minutes, so the sheet recommends a normal terminal.
+    - The direct host has an AAAA record only, so the run needs IPv6. I checked DNS only.
+  - No production access, no psql, no scripts run or edited. Report `.ada/claude-report-367.md`.
