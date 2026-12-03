@@ -1025,4 +1025,29 @@ describe('createCounterpartAuth: switchAccount inside a verify notify (T257)', (
     })
     expect(await auth.verify('a@example.com', '12345678')).toEqual({ user: null, reason: 'superseded' })
   })
+
+  // Codex T258: the switch runs after verifyOn's own check, before verify resolves.
+  it('a switchAccount the success notify schedules in a microtask: no stale success', async () => {
+    let auth = null
+    let armed = true
+    auth = createCounterpartAuth({
+      makeClient,
+      onAccount: (a) => {
+        if (armed && a.status === 'verified') { armed = false; queueMicrotask(() => auth.switchAccount()) }
+      },
+    })
+    expect(await auth.verify('a@example.com', '12345678')).toEqual({ user: null, reason: 'superseded' })
+    expect(auth.binding()).toBeNull()
+    expect(auth.account.status).toBe('none')
+  })
+
+  it('a dispose the success notify schedules in a microtask: no stale success', async () => {
+    let auth = null
+    auth = createCounterpartAuth({
+      makeClient,
+      onAccount: (a) => { if (a.status === 'verified') queueMicrotask(() => auth.dispose()) },
+    })
+    expect(await auth.verify('a@example.com', '12345678')).toEqual({ user: null, reason: 'superseded' })
+    expect(auth.binding()).toBeNull()
+  })
 })

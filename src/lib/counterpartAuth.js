@@ -393,7 +393,12 @@ export function createCounterpartAuth({
       // call's start and after every await.
       const mine = () => isCurrent(s) && s.verifying === attempt && intent === ticket
       try {
-        return await verifyOn(s, address, code, mine)
+        const result = await verifyOn(s, address, code, mine)
+        // This await resumes a microtask after verifyOn settles: a switch or
+        // dispose the success notify scheduled may have run in between. Only a
+        // success is turned into 'superseded'; other reasons stay (Codex T258).
+        if (result.user && !mine()) return { user: null, reason: 'superseded' }
+        return result
       } finally {
         if (s.verifying === attempt) s.verifying = null
       }
