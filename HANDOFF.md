@@ -1375,3 +1375,14 @@ Kept as constraints, not stories.
   2. **1-a halts on any failure.** Any old evidence and `.ok` are removed first. `cd`, the credential lookup, psql, the timestamp and every query are checked explicitly. The file is written to a temp name, moved into place, then marked `.ok`, and each block prints `…_exit`. 4-pre gets the same `cd` and credential checks, plus `.ok` and verdict checks, and exits 90 before the script starts if any fails.
   3. **One branch for the gate.** If `ENTRY_CREDENTIAL_ISSUANCE` is already absent: STOP and report the state. The attestation is written only after a confirmed deletion.
   - The cautions are kept and the 棟梁 table is updated. Every bash block and heredoc body passes `bash -n`. On a local throwaway postgres:17 with a fake `cron.job`, the SQL Editor query's `set_sha` equals the file-side hash. No production access, no scripts changed. Report `.ada/claude-report-369.md`.
+- 2026-12-03 T370 (Claude, docs only): fixed Codex T275's three must-fixes in `.ada/b5-kenji-tonight.md` (not in git).
+  1. The three outer blocks no longer have `< /dev/null` after `<<'EOF'`. It had made every block read an empty script and exit 0, a bug I introduced in T369. `< /dev/null` now sits only on `op read`, the psql calls and the final `exec`.
+  2. 1-a builds the whole payload in memory, writes it once, reads it back, and only then publishes the evidence and its `.ok` mark. If publishing the mark fails, the evidence is removed.
+  3. 1-c stages the signed file and its mark, drops the old mark, then publishes both. On any failure it invalidates the pair, so no PASS is left behind.
+  - Proven by behavior with `/bin/bash` 3.2, a fake HOME, and fake `psql`/`op`/`sort`/`mv`/`cp` on a PATH without Homebrew (the sheet's libpq path was swapped for the shim dir):
+    - 1-a: 9 forced failures (cd, psql version, op fail, op empty, each of the 5 queries) and 3 mid-write failures all STOP with nothing published.
+    - 1-c: 7 refusals and 3 finalization failures all leave no PASS; the happy path signs once and refuses a second run.
+    - The real `onec_check` (from `b5-core.sh`, with `onec_records` faked and psql replaced by `false`) accepts the happy file and refuses a changed job set and an unsigned file.
+    - 4-pre: 7 failures exit 90 before the stub entry; the happy path runs the stub with the right args and empty stdin.
+    - The old form, run on the same setup, exited 0 without running the entry, which confirms Codex's finding.
+  - No production, no real psql or 1Password, no scripts changed. Report `.ada/claude-report-370.md`.
