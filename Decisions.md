@@ -15,6 +15,17 @@ _Last updated: 2026-11-30_
 
 ## Current scope
 
+### [2026-12-03] — B5: R1 approved, G accepted in writing, one batched production OK
+
+**Decision, by the owner** (Kenji, 2026-12-03, in chat, after Codex T270 GO on `667d831`). **Status:** recorded in T363; no production step has run yet. Runbook: `.ada/claude-report-353.md`, with step 4 now the psql Option A script (`scripts/b5/`).
+
+- **R1 approved:** all 20 local cases (T362), Codex-reviewed (T270).
+- **G accepted in writing, without the signed-in E2E old-list check** (Kenji 2:31 PM ET: 「G は書面で受け入れる」). **Accepted risk:** an old-list view on E2E was never checked before the migration.
+- **One batched production OK for Claude's steps 1, 2v, 5, 5v, 6 and 7** (Kenji 2:28 PM ET: 「一括OKで、もうええやろ」), under the runbook's stop conditions: stop at the first failed condition, no retry, only listed steps run, a refused command means stop and report.
+- **Still separate OKs:** 8a (gate on, which accepts the old-tab duplicate risk), 8b, every rollback, and any action after an abnormal step 4.
+- **Still Kenji's own steps:** 1c, step 2 (gate off and the written confirmation), the step 4 script, `smoke:prod`.
+- **Why:** R1 and Codex review cover the write path; the E2E old-list check would have needed two E2E Edge deploys for a risk Kenji judged acceptable; batching Claude's read-only and frozen steps avoids an approval round per step while the stop conditions keep each step bounded.
+
 ### [2026-11-30] — Row 10 counterpart auth runs on a private in-memory client; owner auth back to pre-Row-10
 
 **Decision, by the owner** (Kenji, 2026-11-30 13:38 ET; design `docs/row10-auth-design-v2.md`, Codex T225 GO with changes). **Status:** built locally in T297 (`ee43c65`..`8b91a8a`), not pushed, flag off. Response body cap on the private client (256 KiB, Codex T228 prerequisite for Slice 3) built locally in T310 (`4a4cb12`), not pushed.
