@@ -1,168 +1,196 @@
-# B5 core (runbook .ada/claude-report-353.md, fixes from Codex T264).
-# Sourced only by an entry: b5-production.sh or r1/b5-r1.sh. The entry fixes
-# the target as readonly constants before sourcing; nothing here reads a
-# target, client or option from the environment except PGPASSWORD.
+# B5 core (runbook .ada/claude-report-353.md; option A after Codex T265).
+# The write is one `psql -X -w -1` on the pinned verify-full definition: the
+# pinned migration and its history row in one transaction. No Supabase CLI.
+# Sourced only by an entry (b5-production.sh or r1/b5-r1.sh), which fixes the
+# target as readonly constants; nothing here reads a target, client or option
+# from the environment except PGPASSWORD.
 #
-# Exit codes: 0 applied and verified; 1 stopped before any write, or a
+# Exit codes: 0 applied and verified; 1 stopped, no write by this run or a
 # precondition failed; 2 outcome determined after an abnormal end (applied /
-# unapplied / mixed); 3 outcome unknown.
+# unapplied / mixed, or 3b's own outcome); 3 outcome unknown.
 [[ ${B5_ENTRY:-} == production || ${B5_ENTRY:-} == r1 ]] || { echo "b5-core: source it from an entry" >&2; exit 64; }
 set +x
 set -euo pipefail
 umask 077
-unset B5_QDB
 
-readonly B5_CLI_VERSION=2.105.0
 readonly B5_ISSUE='public.issue_entry_agent_credential(uuid,uuid,uuid,text,text,text[],timestamptz,text)'
 readonly B5_LIST='public.list_entry_agent_credentials(uuid,uuid)'
 readonly B5_BOUNDED='public.list_entry_agent_credentials_bounded(uuid,uuid)'
-readonly B5_VERSION=20261201120000
-# The migration session's settings: the same text in the psql conninfo and the CLI URL.
 readonly B5_SESSION_OPTIONS='-c lock_timeout=5s -c statement_timeout=2min'
-readonly B5_SESSION_OPTIONS_URL='-c%20lock_timeout%3D5s%20-c%20statement_timeout%3D2min'
-readonly B5_KNOWN_APPS="'b5-monitor','b5-script','b5-dry'${B5_EXTRA_KNOWN_APPS:-}"
+readonly B5_KNOWN_APPS="'b5-monitor','b5-script'${B5_EXTRA_KNOWN_APPS:-}"
+readonly B5_EVIDENCE_MAX_AGE=86400
 
-# Nothing in the environment may redirect psql or carry a password into a
-# definition; PGPASSWORD alone carries the password.
 unset PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGSSLMODE PGSSLROOTCERT PGSERVICE \
-  PGSERVICEFILE PGOPTIONS PGAPPNAME PGPASSFILE PGSSLCERT PGSSLKEY PGTARGETSESSIONATTRS
+  PGSERVICEFILE PGOPTIONS PGAPPNAME PGPASSFILE PGSSLCERT PGSSLKEY PGTARGETSESSIONATTRS PGCHANNELBINDING
 : "${PGPASSWORD:?PGPASSWORD must be set}"
 for v in B5_HOST B5_PORT B5_DB B5_USER B5_CA B5_CA_SHA256 B5_WORKDIR B5_MIGRATION B5_MIGRATION_SHA256 \
-         B5_RUN_ROOT B5_EXPECT_APPLIED B5_GATE_TIMEOUT B5_PUSH_TIMEOUT; do
+         B5_STATEMENTS B5_STATEMENTS_SHA256 B5_PIN B5_RUN_ROOT B5_EXPECT_PRE B5_EXPECT_APPLIED \
+         B5_GATE_TIMEOUT B5_APPLY_TIMEOUT; do
   [[ -n ${!v:-} ]] || { echo "b5-core: $v not fixed by the entry" >&2; exit 64; }
 done
 [[ ${#B5_PSQL[@]} -gt 0 ]] || { echo "b5-core: B5_PSQL not fixed by the entry" >&2; exit 64; }
 [[ $B5_USER =~ ^[a-z_]+$ && $B5_DB =~ ^[a-z_]+$ && $B5_PORT =~ ^[0-9]+$ && $B5_HOST =~ ^[A-Za-z0-9.-]+$ ]] \
   || { echo "b5-core: malformed target" >&2; exit 64; }
 [[ $B5_CA =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "b5-core: malformed CA path" >&2; exit 64; }
+[[ $B5_MIGRATION =~ ^([0-9]{14})_([a-z0-9_]+)\.sql$ ]] || { echo "b5-core: malformed migration name" >&2; exit 64; }
+readonly B5_VERSION=${BASH_REMATCH[1]} B5_NAME=${BASH_REMATCH[2]}
+readonly B5_TARGET="host=$B5_HOST port=$B5_PORT dbname=$B5_DB user=$B5_USER sslmode=verify-full"
 
 B5_RUN_DIR=''
+B5_MON_PID=0
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$B5_RUN_DIR/run.log" >&2; }
 record() { printf '%s|%s\n' "$1" "$2" >> "$B5_RUN_DIR/record"; }
+rec() { grep "^$1|" "$B5_RUN_DIR/record" | tail -1 | cut -d'|' -f2-; }
 stop() { log "STOP: $1"; record stop "$(date -u +%FT%TZ) $1"; exit "${2:-1}"; }
 
-# The one connection definition. psql gets it as a conninfo, the CLI as a URL.
-conninfo() {   # $1 application_name, $2 optional dbname override
+# The one connection definition, for every session of the run.
+conninfo() {   # $1 application_name, $2 optional dbname (1c only)
   printf "host=%s port=%s dbname=%s user=%s sslmode=verify-full sslrootcert=%s application_name=%s options='%s'" \
     "$B5_HOST" "$B5_PORT" "${2:-$B5_DB}" "$B5_USER" "$B5_CA" "$1" "$B5_SESSION_OPTIONS"
 }
-cli_url() {   # $1 application_name
-  printf 'postgresql://%s@%s:%s/%s?sslmode=verify-full&sslrootcert=%s&options=%s&application_name=%s' \
-    "$B5_USER" "$B5_HOST" "$B5_PORT" "$B5_DB" "$B5_CA" "$B5_SESSION_OPTIONS_URL" "$1"
-}
-q() {   # $1 application_name; the rest go to psql. Output is our own query rows.
-  local app=$1; shift
-  "${B5_PSQL[@]}" "$(conninfo "$app" "${B5_QDB:-}")" -X -q -At -v ON_ERROR_STOP=1 "$@"
+# psql, never prompting; callers check the exit code explicitly.
+q() {   # $1 application_name; $2 dbname or ''; the rest go to psql
+  local app=$1 db=$2; shift 2
+  "${B5_PSQL[@]}" "$(conninfo "$app" "$db")" -X -w -q -At -v ON_ERROR_STOP=1 "$@"
 }
 
-# The CLI's raw output never reaches a log: only allowlisted facts are kept.
-# R1 keeps the raw file for its assertions; production deletes it.
-cli_facts() {   # $1 label, $2 raw file
-  {
-    grep -q 'Finished supabase db push' "$2" && echo 'finished|yes' || echo 'finished|no'
-    { grep -oE 'SQLSTATE [0-9A-Z]{5}' "$2" || true; } | sort -u | sed 's/^SQLSTATE /sqlstate|/'
-    { grep -oE '[0-9]{14}_[a-z0-9_]+\.sql' "$2" || true; } | sort -u | sed 's/^/file|/'
-  } > "$B5_RUN_DIR/$1.facts"
-  if [[ ${B5_KEEP_RAW:-0} == 1 ]]; then mv "$2" "$B5_RUN_DIR/$1.raw"; else rm -f "$2"; fi
+# A command with a wall-clock limit; 124 if it had to be ended.
+with_deadline() {   # $1 seconds, rest: the command
+  local secs=$1; shift
+  "$@" & local pid=$! n=0
+  while kill -0 "$pid" 2>/dev/null; do
+    (( n >= secs * 5 )) && { kill -TERM "$pid" 2>/dev/null; sleep 2; kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 124; }
+    sleep 0.2; n=$((n + 1))
+  done
+  wait "$pid"
 }
 
 start_run() {
-  B5_TAG="b5-push-$(uuidgen | tr 'A-Z' 'a-z')"
+  B5_TAG="b5-apply-$(uuidgen | tr 'A-Z' 'a-z')"
   B5_RUN_DIR="$B5_RUN_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-$B5_TAG"
   mkdir -p "$B5_RUN_DIR"
-  local cli; cli=$(command -v supabase)
   record entry "$B5_ENTRY"
-  record target "host=$B5_HOST port=$B5_PORT dbname=$B5_DB user=$B5_USER sslmode=verify-full"
-  record ca_sha256 "$B5_CA_SHA256"
+  record target "$B5_TARGET"
+  record pin "$B5_PIN"
   record migration "$B5_MIGRATION $B5_MIGRATION_SHA256"
+  record ca_sha256 "$B5_CA_SHA256"
   record tag "$B5_TAG"
-  record cli "$cli $(supabase --version 2>/dev/null | tail -1) sha256=$(shasum -a 256 "$(readlink -f "$cli")" | cut -d' ' -f1)"
+  record psql "$(command -v "${B5_PSQL[0]}") $("${B5_PSQL[@]}" --version 2>/dev/null | head -1)"
   record started "$(date -u +%FT%TZ)"
   log "run $B5_RUN_DIR"
 }
 
+# Versions the history must hold before the write: every pinned migration but the target.
+expected_versions() {
+  local f out=()
+  for f in "$B5_WORKDIR"/supabase/migrations/*.sql; do
+    f=${f##*/}
+    [[ $f =~ ^([0-9]{14})_ ]] || continue
+    [[ ${BASH_REMATCH[1]} == "$B5_VERSION" ]] || out+=("${BASH_REMATCH[1]}")
+  done
+  (IFS=,; echo "${out[*]}")
+}
+
+# Target, TLS, role, isolation and both timeouts, on the pinned definition.
+session_check() {
+  local s
+  s=$(q b5-script '' -c "select current_database() || ',' || current_user || ',' || (select ssl from pg_stat_ssl where pid = pg_backend_pid())
+    || ',' || current_setting('transaction_isolation') || ',' || current_setting('lock_timeout') || ',' || current_setting('statement_timeout')") \
+    || stop "cannot connect with the pinned definition"
+  [[ $s == "$B5_DB,$B5_USER,true,read committed,5s,2min" ]] || stop "session check: $s"
+  record session "$s"
+}
+
 preflight() {
   log "4-pre: preflight"
-  [[ $(supabase --version 2>/dev/null | tail -1) == "$B5_CLI_VERSION" ]] || stop "supabase CLI is not $B5_CLI_VERSION"
   [[ $(shasum -a 256 "$B5_CA" | cut -d' ' -f1) == "$B5_CA_SHA256" ]] || stop "the CA file is not the pinned one"
-  local f="$B5_WORKDIR/supabase/migrations/$B5_MIGRATION"
-  [[ -f $f && $(shasum -a 256 "$f" | cut -d' ' -f1) == "$B5_MIGRATION_SHA256" ]] || stop "$B5_MIGRATION is not the pinned file"
-  local s
-  s=$(q b5-script -c "select current_setting('lock_timeout') || ',' || current_setting('statement_timeout') || ','
-    || current_setting('default_transaction_isolation') || ',' || current_user || ',' || current_database()
-    || ',' || (select ssl from pg_stat_ssl where pid = pg_backend_pid())") || stop "cannot connect with the pinned definition"
-  [[ $s == "5s,2min,read committed,$B5_USER,$B5_DB,true" ]] || stop "session check: $s"
-  record session "$s"
-  local dry; dry=$(mktemp "$B5_RUN_DIR/.raw.XXXXXX")
-  supabase db push --dry-run --db-url "$(cli_url b5-dry)" --workdir "$B5_WORKDIR" > "$dry" 2>&1 || { cli_facts dry "$dry"; stop "dry run failed"; }
-  cli_facts dry "$dry"
-  [[ $(grep '^file|' "$B5_RUN_DIR/dry.facts") == "file|$B5_MIGRATION" ]] || stop "the dry run does not list exactly $B5_MIGRATION"
+  [[ $(shasum -a 256 "$B5_WORKDIR/supabase/migrations/$B5_MIGRATION" | cut -d' ' -f1) == "$B5_MIGRATION_SHA256" ]] || stop "$B5_MIGRATION is not the pinned file"
+  [[ $(shasum -a 256 "$B5_STATEMENTS" | cut -d' ' -f1) == "$B5_STATEMENTS_SHA256" ]] || stop "the statements file is not the pinned one"
+  session_check
+  local have want
+  have=$(q b5-script '' -c "select coalesce(string_agg(version, ',' order by version), '') from supabase_migrations.schema_migrations") \
+    || stop "cannot read the history"
+  want=$(expected_versions)
+  [[ $have == "$want" ]] || stop "the history is not exactly the pinned versions before $B5_VERSION"
+  snapshot > "$B5_RUN_DIR/pre.snapshot" || stop "cannot read the pre snapshot"
+  cmp -s <(grep -v '^#' "$B5_EXPECT_PRE") "$B5_RUN_DIR/pre.snapshot" || stop "the current state is not the expected pre-B5 state"
   log "4-pre: passed"
 }
 
-# 1c (T353 section 1) against the pinned target, redacted: no command text.
-onec() {
-  local cron_db pre ext
-  cron_db=$(q b5-script -c "select coalesce(current_setting('cron.database_name', true), '')")
-  echo "target|$B5_DB"
+# 1c (T353 section 1, Codex T265 point 2). Redacted; fails closed.
+onec_records() {
+  local cron_db pre ext cols v jobs
+  cron_db=$(q b5-script '' -c "select coalesce(current_setting('cron.database_name', true), '')") || stop "1c: cannot read cron.database_name"
   if [[ -z $cron_db ]]; then
-    pre=$(q b5-script -c "select case when position('pg_cron' in current_setting('shared_preload_libraries')) > 0 then 'yes' else 'no' end" 2>/dev/null || echo unreadable)
-    echo "cron_db|-"; echo "preload|$pre"; return
+    pre=$(q b5-script '' -c "select position('pg_cron' in current_setting('shared_preload_libraries')) > 0") \
+      || stop "1c: pg_cron's absence cannot be proven (shared_preload_libraries unreadable)"
+    [[ $pre == f ]] || stop "1c: pg_cron is preloaded but cron.database_name is empty"
+    echo "cron|not-loaded"; return
   fi
   echo "cron_db|$cron_db"
-  ext=$(B5_QDB=$cron_db q b5-script -c "select coalesce((select extversion from pg_extension where extname = 'pg_cron'), 'absent')")
+  ext=$(q b5-script "$cron_db" -c "select coalesce((select extversion from pg_extension where extname = 'pg_cron'), '')") || stop "1c: cannot read $cron_db"
+  [[ -n $ext ]] || stop "1c: pg_cron is loaded but its extension is absent in $cron_db"
   echo "ext|$ext"
-  [[ $ext == absent ]] && return
-  B5_QDB=$cron_db q b5-script <<'SQL'
-select 'columns|' || string_agg(attname, ',' order by attname) from pg_attribute
-  where attrelid = 'cron.job'::regclass and attnum > 0 and not attisdropped
-    and attname in ('jobid','schedule','command','nodename','nodeport','database','username','active');
-select 'vis|' || current_user || '|' || concat_ws(',', r.rolsuper, r.rolbypassrls, c.relrowsecurity, c.relforcerowsecurity,
-         pg_has_role(current_user, c.relowner, 'USAGE'), has_table_privilege('cron.job', 'SELECT')) || '|'
-       || case when has_table_privilege('cron.job', 'SELECT') and (not c.relrowsecurity or r.rolsuper or r.rolbypassrls
-            or (pg_has_role(current_user, c.relowner, 'USAGE') and not c.relforcerowsecurity)) then 'PASS' else 'FAIL' end
-  from pg_class c join pg_roles r on r.rolname = current_user where c.oid = 'cron.job'::regclass;
-select 'job|' || concat_ws('|', jobid, username, database, nodename, nodeport, schedule,
-         encode(sha256(convert_to(command, 'UTF8')), 'hex'))
-  from cron.job where active order by jobid;
-SQL
+  cols=$(q b5-script "$cron_db" -c "select string_agg(attname, ',' order by attname) from pg_attribute
+    where attrelid = 'cron.job'::regclass and attnum > 0 and not attisdropped
+      and attname in ('jobid','schedule','command','nodename','nodeport','database','username','active')") || stop "1c: cannot read cron.job's columns"
+  [[ $cols == active,command,database,jobid,nodename,nodeport,schedule,username ]] || stop "1c: cron.job's columns are not as expected"
+  v=$(q b5-script "$cron_db" -c "select current_user || '|' || case when has_table_privilege('cron.job', 'SELECT') and (not c.relrowsecurity
+      or r.rolsuper or r.rolbypassrls or (pg_has_role(current_user, c.relowner, 'USAGE') and not c.relforcerowsecurity))
+      then 'PASS' else 'FAIL' end from pg_class c join pg_roles r on r.rolname = current_user where c.oid = 'cron.job'::regclass") \
+    || stop "1c: cannot read the visibility row"
+  [[ $v == "$B5_USER|PASS" ]] || stop "1c: no PASS visibility for $B5_USER ($v)"
+  echo "vis|$v"
+  jobs=$(q b5-script "$cron_db" -c "select concat_ws('|', 'job', jobid, username, database, nodename, nodeport, schedule,
+      encode(sha256(convert_to(command, 'UTF8')), 'hex')) from cron.job where active") || stop "1c: cannot list the jobs"
+  [[ -n $jobs ]] && printf '%s\n' "$jobs" | LC_ALL=C sort
+  return 0
 }
-onec_check() {   # $1 the step 1 evidence file (redacted records + verdict|PASS)
+onec_check() {   # $1 the step 1 evidence file
   log "4-pre: 1c"
-  onec > "$B5_RUN_DIR/1c.records"
-  local r="$B5_RUN_DIR/1c.records"
-  grep -q '^preload|unreadable' "$r" && stop "1c: pg_cron's presence cannot be proven"
-  grep -q '^vis|.*|FAIL$' "$r" && stop "1c: this role cannot see every cron.job row"
-  if grep -q '^ext|' "$r" && ! grep -q '^ext|absent' "$r"; then
-    grep -qx 'columns|active,command,database,jobid,nodename,nodeport,schedule,username' "$r" || stop "1c: cron.job columns are not as expected"
-  fi
   [[ -f $1 ]] || stop "1c: no step 1 evidence file"
-  grep -qx 'verdict|PASS' "$1" || stop "1c: the step 1 evidence has no PASS verdict"
-  cmp -s <(grep -v -e '^#' -e '^verdict|' "$1") "$r" || stop "1c: differs from the step 1 evidence"
+  onec_records > "$B5_RUN_DIR/1c.records"
+  [[ $(grep '^target|' "$1") == "target|$B5_TARGET" ]] || stop "1c: the evidence is for another target"
+  local taken now
+  taken=$(grep '^taken|' "$1" | cut -d'|' -f2)
+  taken=$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$taken" +%s 2>/dev/null || date -u -d "$taken" +%s 2>/dev/null || echo 0)
+  now=$(date -u +%s)
+  (( taken > 0 && taken <= now && now - taken <= B5_EVIDENCE_MAX_AGE )) || stop "1c: the evidence is not from the last 24 h"
+  grep -qE '^verdict\|PASS\|[^|]+$' "$1" || stop "1c: the evidence has no admin PASS verdict"
+  cmp -s <(grep -v -e '^#' -e '^target|' -e '^taken|' -e '^verdict|' "$1" | LC_ALL=C sort) <(LC_ALL=C sort "$B5_RUN_DIR/1c.records") \
+    || stop "1c: differs from the step 1 evidence"
   log "4-pre: 1c matches the step 1 evidence"
 }
 
 revoke() {
   log "3b: revoke EXECUTE on issue from service_role"
-  q b5-script -c "revoke execute on function $B5_ISSUE from service_role" || stop "3b failed"
+  record revoke_started "$(date -u +%FT%TZ)"
+  if ! with_deadline 30 q b5-script '' -c "revoke execute on function $B5_ISSUE from service_role"; then
+    record revoke_unknown "$(date -u +%FT%TZ)"
+    stop "UNKNOWN: 3b did not confirm; nothing more runs until the revoked state is compared (after RUN_DIR)" 3
+  fi
   record revoked "$(date -u +%FT%TZ)"
-  [[ $(q b5-script -c "select has_function_privilege('service_role', '$B5_ISSUE', 'EXECUTE')") == f ]] || stop "EXECUTE still granted after 3b"
-  snapshot > "$B5_RUN_DIR/post-revoke.snapshot" || stop "cannot read the post-revoke snapshot"
+  local x; x=$(q b5-script '' -c "select has_function_privilege('service_role', '$B5_ISSUE', 'EXECUTE')") || stop "UNKNOWN: cannot read EXECUTE after 3b" 3
+  [[ $x == f ]] || stop "EXECUTE still granted after 3b"
+  snapshot > "$B5_RUN_DIR/post-revoke.snapshot" || stop "UNKNOWN: cannot read the post-revoke snapshot" 3
 }
 
+# 0 visible, 1 not, 2 the query failed.
 visible() {
-  [[ $(q b5-monitor -c "select (r.rolsuper or pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')) from pg_roles r where r.rolname = current_user") == t ]]
+  local v; v=$(q b5-monitor '' -c "select (r.rolsuper or pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')) from pg_roles r where r.rolname = current_user") || return 2
+  [[ $v == t ]] && return 0 || return 1
 }
 
 gate() {
-  local t_r; t_r=$(q b5-script -c "select clock_timestamp()")
+  local t_r open x; t_r=$(q b5-script '' -c "select clock_timestamp()") || stop "3c: cannot read t_R"
   record t_r "$t_r"; log "3c: t_R $t_r"
-  local deadline=$((SECONDS + B5_GATE_TIMEOUT)) open
+  local deadline=$((SECONDS + B5_GATE_TIMEOUT))
   while :; do
     visible || stop "3c: backend visibility not proven"
-    [[ $(q b5-script -c "select has_function_privilege('service_role', '$B5_ISSUE', 'EXECUTE')") == f ]] || stop "3c: EXECUTE is granted again"
-    open=$(q b5-script -c "select pid || ' ' || usename || ' ' || coalesce(application_name, '') || ' ' || coalesce(state, '')
-      from pg_stat_activity where pid <> pg_backend_pid() and xact_start <= '$t_r'::timestamptz")
+    x=$(q b5-script '' -c "select has_function_privilege('service_role', '$B5_ISSUE', 'EXECUTE')") || stop "3c: cannot read EXECUTE"
+    [[ $x == f ]] || stop "3c: EXECUTE is granted again"
+    open=$(q b5-script '' -c "select pid || ' ' || usename || ' ' || coalesce(application_name, '') || ' ' || coalesce(state, '')
+      from pg_stat_activity where pid <> pg_backend_pid() and xact_start <= '$t_r'::timestamptz") || stop "3c: cannot read the backends"
     [[ -z $open ]] && { log "3c: passed"; record gate_passed "$(date -u +%FT%TZ)"; return 0; }
     log "3c: waiting on $(tr '\n' ';' <<< "$open")"
     (( SECONDS < deadline )) || stop "3c: not clear within ${B5_GATE_TIMEOUT}s"
@@ -170,18 +198,22 @@ gate() {
   done
 }
 
-# One read-only snapshot: exact history rows, each function's full definition,
-# owner and effective ACL, index definitions and validity, the old list's shape
-# and the bounded list's keys (both called as service_role).
+# One read-only snapshot: exact history rows; each function's definition
+# digest, owner, raw ACL with grant options, and effective EXECUTE (and WITH
+# GRANT OPTION) per role; index definitions and validity; the old list's shape
+# and the bounded list's keys, both called as service_role.
 snapshot() {
-  q b5-script <<SQL
+  q b5-script '' <<SQL
 begin isolation level repeatable read read only;
 select 'history|' || coalesce(string_agg(version || ':' || coalesce(name, '') || ':' || md5(array_to_string(statements, E'\n')), ',' order by version), '')
   from supabase_migrations.schema_migrations where version >= '20261201000000';
 select f.label || '|' || case when p.oid is null then 'absent' else
     md5(pg_get_functiondef(p.oid)) || '|' || pg_get_userbyid(p.proowner) || '|' ||
-    (select string_agg(case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end || ':' || a.privilege_type, ',' order by 1)
-       from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a) end
+    (select string_agg(case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end || ':' || a.privilege_type
+       || ':' || a.is_grantable, ',' order by 1) from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a) || '|' ||
+    (select string_agg(r || '=' || has_function_privilege(r, p.oid, 'EXECUTE')::text || '/'
+       || has_function_privilege(r, p.oid, 'EXECUTE WITH GRANT OPTION')::text, ',' order by r)
+       from unnest(array['anon', 'authenticated', 'postgres', 'service_role']) r) end
   from (values (1, 'issue', '$B5_ISSUE'), (2, 'list', '$B5_LIST'), (3, 'bounded', '$B5_BOUNDED')) f(n, label, sig)
   left join pg_proc p on p.oid = to_regprocedure(f.sig) order by f.n;
 select 'index|' || c.relname || '|' || md5(pg_get_indexdef(i.indexrelid)) || '|' || i.indisvalid || ',' || i.indisready
@@ -200,8 +232,6 @@ commit;
 SQL
 }
 
-# applied: equal to the fixed expectation; unapplied: equal to this run's
-# post-revoke snapshot; anything else: mixed.
 judge() {   # $1 normal|abnormal
   snapshot > "$B5_RUN_DIR/after.snapshot" || stop "UNKNOWN: the readback snapshot failed" 3
   record judged "$(date -u +%FT%TZ)"
@@ -216,6 +246,42 @@ judge() {   # $1 normal|abnormal
     record outcome mixed
     stop "OUTCOME mixed: touch nothing, escalate" 2
   fi
+}
+
+# The transaction psql runs with -1: session checks, the history lock and
+# version set, the pinned file's bytes, then its history row.
+apply_script() {
+  local want json; want=$(expected_versions); json=$(cat "$B5_STATEMENTS")
+  [[ $json != *'$b5json$'* ]] || stop "the statements file contains the quote tag"
+  cat <<SQL
+\\set VERBOSITY verbose
+reset all;
+set local lock_timeout = '5s';
+set local statement_timeout = '2min';
+do \$b5\$ begin
+  if current_setting('transaction_isolation') <> 'read committed' or current_setting('lock_timeout') <> '5s'
+     or current_setting('statement_timeout') <> '2min' or current_user <> '$B5_USER' or current_database() <> '$B5_DB'
+     or current_setting('application_name') <> '$B5_TAG'
+     or not coalesce((select ssl from pg_stat_ssl where pid = pg_backend_pid()), false) then
+    raise exception 'B5: the apply session is not as pinned' using errcode = 'B5S01';
+  end if;
+end \$b5\$;
+lock table supabase_migrations.schema_migrations in exclusive mode;
+do \$b5\$ begin
+  if exists (select 1 from supabase_migrations.schema_migrations where version = '$B5_VERSION') then
+    raise exception 'B5: version $B5_VERSION is already in the history' using errcode = 'B5V02';
+  end if;
+  if (select coalesce(string_agg(version, ',' order by version), '') from supabase_migrations.schema_migrations) <> '$want' then
+    raise exception 'B5: the history is not exactly the pinned versions' using errcode = 'B5V01';
+  end if;
+end \$b5\$;
+SQL
+  cat "$B5_WORKDIR/supabase/migrations/$B5_MIGRATION"
+  cat <<SQL
+
+insert into supabase_migrations.schema_migrations (version, name, statements)
+select '$B5_VERSION', '$B5_NAME', array(select jsonb_array_elements_text(\$b5json\$$json\$b5json\$::jsonb));
+SQL
 }
 
 monitor_query() {   # $1 tag, $2 T0
@@ -233,8 +299,6 @@ where pid <> pg_backend_pid()
 SQL
 }
 
-# Monitoring is sound only while heartbeats keep coming with visibility and
-# every row carries its identity fields.
 monitor_sound() {
   local m=$B5_RUN_DIR/monitor last
   kill -0 "$B5_MON_PID" 2>/dev/null || { echo "monitor process ended"; return 1; }
@@ -244,53 +308,6 @@ monitor_sound() {
   (( $(date +%s) - last <= 3 )) || { echo "no heartbeat for over 3 s"; return 1; }
   return 0
 }
-
-push() {
-  visible || stop "the monitor role lacks effective pg_read_all_stats"
-  B5_T0=$(q b5-monitor -c "select clock_timestamp()")
-  record t0 "$B5_T0"
-  monitor_query "$B5_TAG" "$B5_T0" | "${B5_PSQL[@]}" "$(conninfo b5-monitor)" -X -q -At > "$B5_RUN_DIR/monitor" 2>&1 &
-  B5_MON_PID=$!
-  trap stop_monitor EXIT
-  local n=0
-  for _ in $(seq 20); do n=$(grep -c '^H|.*|true$' "$B5_RUN_DIR/monitor" || true); (( n >= 2 )) && break; sleep 0.5; done
-  (( n >= 2 )) || stop "the monitor did not start"
-  record monitor_started "$(date -u +%FT%TZ)"
-  log "push: tag $B5_TAG, T0 $B5_T0, monitor running"
-  local raw; raw=$(mktemp "$B5_RUN_DIR/.raw.XXXXXX")
-  supabase db push --db-url "$(cli_url "$B5_TAG")" --workdir "$B5_WORKDIR" --yes > "$raw" 2>&1 &
-  B5_CLI_PID=$!
-  B5_CLI_START=$(ps -o lstart= -p "$B5_CLI_PID" 2>/dev/null | tr -s ' ')
-  record cli_pid "$B5_CLI_PID|$B5_CLI_START"
-  local rc=0 lost='' deadline=$((SECONDS + B5_PUSH_TIMEOUT)) why
-  while kill -0 "$B5_CLI_PID" 2>/dev/null && (( SECONDS < deadline )); do
-    [[ -z $lost ]] && { why=$(monitor_sound) || lost=$why; }
-    sleep 0.5
-  done
-  if kill -0 "$B5_CLI_PID" 2>/dev/null; then
-    log "push: CLI still running after ${B5_PUSH_TIMEOUT}s; ending it"
-    kill -TERM "$B5_CLI_PID" 2>/dev/null || true; sleep 5; kill -KILL "$B5_CLI_PID" 2>/dev/null || true
-  fi
-  wait "$B5_CLI_PID" || rc=$?
-  record cli_exit "$rc $(date -u +%FT%TZ)"
-  cli_facts push "$raw"
-  [[ -z $lost ]] && { why=$(monitor_sound) || lost=$why; }
-  if [[ -n $lost ]]; then
-    record monitor_lost "$lost"
-    stop_monitor
-    stop "UNKNOWN: monitoring was lost ($lost); nothing more runs" 3
-  fi
-  if (( rc == 0 )) && grep -qx 'finished|yes' "$B5_RUN_DIR/push.facts"; then
-    log "push: the CLI reports finished"
-    candidates_gone normal || { stop_monitor; stop "UNKNOWN: a backend of this push is still present" 3; }
-    stop_monitor
-    judge normal
-  else
-    log "push: abnormal end (exit $rc)"
-    after_abnormal
-  fi
-}
-
 stop_monitor() {
   [[ ${B5_MON_PID:-0} != 0 ]] || return 0
   kill -TERM "$B5_MON_PID" 2>/dev/null || true
@@ -300,30 +317,95 @@ stop_monitor() {
   B5_MON_PID=0
 }
 
-# The CLI process of this run, by pid and start time (a reused pid differs).
-cli_alive() {
-  local pid start; IFS='|' read -r pid start <<< "$(grep '^cli_pid|' "$B5_RUN_DIR/record" | tail -1 | cut -d'|' -f2-)"
-  [[ -n $pid && $(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ') == "$start" ]]
+# psql's facts: exit code and SQLSTATEs (VERBOSITY verbose), never its text.
+apply_facts() {   # $1 raw file
+  local codes; codes=$(grep -oE 'ERROR:  [0-9A-Z]{5}:' "$1" | grep -oE '[0-9A-Z]{5}' | sort -u || true)
+  if [[ -n $codes ]]; then printf '%s\n' "$codes" | sed 's/^/sqlstate|/'; fi > "$B5_RUN_DIR/apply.facts"
+  if [[ ${B5_KEEP_RAW:-0} == 1 ]]; then mv "$1" "$B5_RUN_DIR/apply.raw"; else rm -f "$1"; fi
+}
+
+apply() {
+  visible || stop "the monitor role lacks effective pg_read_all_stats"
+  local t0; t0=$(q b5-monitor '' -c "select clock_timestamp()") || stop "cannot read T0"
+  record t0 "$t0"
+  apply_script > "$B5_RUN_DIR/apply.sql"
+  record apply_sql_sha256 "$(shasum -a 256 "$B5_RUN_DIR/apply.sql" | cut -d' ' -f1)"
+  monitor_query "$B5_TAG" "$t0" | "${B5_PSQL[@]}" "$(conninfo b5-monitor)" -X -w -q -At > "$B5_RUN_DIR/monitor" 2>&1 &
+  B5_MON_PID=$!
+  trap stop_monitor EXIT
+  local n=0
+  for _ in $(seq 20); do n=$(grep -c '^H|.*|true$' "$B5_RUN_DIR/monitor" || true); (( n >= 2 )) && break; sleep 0.5; done
+  (( n >= 2 )) || stop "the monitor did not start"
+  record monitor_started "$(date -u +%FT%TZ)"
+  log "apply: tag $B5_TAG, T0 $t0, monitor running"
+  local raw; raw=$(mktemp "$B5_RUN_DIR/.raw.XXXXXX")
+  "${B5_PSQL[@]}" "$(conninfo "$B5_TAG")" -X -w -1 -q -v ON_ERROR_STOP=1 -f - < "$B5_RUN_DIR/apply.sql" > "$raw" 2>&1 &
+  local pid=$!
+  record psql_pid "$pid|$(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ')"
+  local rc=0 lost='' why deadline=$((SECONDS + B5_APPLY_TIMEOUT))
+  while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do
+    [[ -z $lost ]] && { why=$(monitor_sound) || lost=$why; }
+    sleep 0.5
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    log "apply: psql still running after ${B5_APPLY_TIMEOUT}s; ending it"
+    kill -TERM "$pid" 2>/dev/null || true; sleep 5; kill -KILL "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" || rc=$?
+  record psql_exit "$rc $(date -u +%FT%TZ)"
+  apply_facts "$raw"
+  [[ -z $lost ]] && { why=$(monitor_sound) || lost=$why; }
+  if [[ -n $lost ]]; then
+    record monitor_lost "$lost"
+    stop_monitor
+    stop "UNKNOWN: monitoring was lost ($lost); nothing more runs" 3
+  fi
+  if (( rc == 0 )); then
+    log "apply: psql committed"
+    local g=0; candidates_gone 30 || g=$?
+    stop_monitor
+    (( g == 0 )) || stop "UNKNOWN: a backend of this run is still present or could not be checked" 3
+    judge normal
+  else
+    log "apply: abnormal end (psql exit $rc)"
+    after_abnormal
+  fi
+}
+
+# Has the run's psql ended? 0 ended (proven), 1 alive, 2 unknown.
+psql_ended() {
+  [[ -n $(rec psql_exit) ]] && return 0   # this run's own wait returned
+  local p pid start now err
+  p=$(rec psql_pid); pid=${p%%|*}; start=${p#*|}
+  [[ $pid =~ ^[0-9]+$ && -n $start ]] || return 2
+  if err=$(kill -0 "$pid" 2>&1); then
+    now=$(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ') || return 2
+    [[ -n $now ]] || return 2
+    [[ $now == "$start" ]] && return 1 || return 0   # same start: alive; else a reused pid
+  fi
+  [[ $err == *"No such process"* ]] && return 0 || return 2
 }
 
 # No backend with the tag, none of the logged (pid, backend_start) pairs, no
 # untagged backend of the role since T0, and no prepared transaction.
-candidates_gone() {   # $1 normal|abnormal: how long to wait
-  local tag t0 pairs left limit=180
-  tag=$(grep '^tag|' "$B5_RUN_DIR/record" | cut -d'|' -f2)
-  t0=$(grep '^t0|' "$B5_RUN_DIR/record" | cut -d'|' -f2)
-  [[ $1 == normal ]] && limit=30
+# 0 gone, 1 still present at the deadline, 2 a query failed.
+candidates_gone() {   # $1 seconds to wait
+  local tag t0 pairs left one prep pid start
+  tag=$(rec tag); t0=$(rec t0)
+  [[ -n $tag && -n $t0 ]] || return 2
   pairs=$(grep '^B|' "$B5_RUN_DIR/monitor" 2>/dev/null | cut -d'|' -f2,3 | sort -u || true)
   record seen_backends "$(tr '\n' ';' <<< "${pairs:-none}")"
-  local deadline=$((SECONDS + limit))
+  local deadline=$((SECONDS + $1)) v
   while :; do
-    visible || { log "monitoring visibility not proven"; return 1; }
-    left=$(q b5-monitor -c "select pid || '|' || backend_start || '|' || coalesce(application_name, '') from pg_stat_activity
+    v=0; visible || v=$?
+    (( v == 0 )) || return 2
+    left=$(q b5-monitor '' -c "select pid || '|' || backend_start || '|' || coalesce(application_name, '') from pg_stat_activity
       where pid <> pg_backend_pid() and (application_name = '$tag' or (usename = '$B5_USER'
-        and backend_start >= '$t0'::timestamptz and coalesce(application_name, '') not in ($B5_KNOWN_APPS)))")
+        and backend_start >= '$t0'::timestamptz and coalesce(application_name, '') not in ($B5_KNOWN_APPS)))") || return 2
     if [[ -n $pairs ]]; then
       while IFS='|' read -r pid start; do
-        left+=$(q b5-monitor -c "select pid || '|' || backend_start from pg_stat_activity where pid = $pid and backend_start = '$start'::timestamptz")
+        one=$(q b5-monitor '' -c "select pid || '|' || backend_start from pg_stat_activity where pid = $pid and backend_start = '$start'::timestamptz") || return 2
+        left+=$one
       done <<< "$pairs"
     fi
     [[ -z $left ]] && break
@@ -331,38 +413,57 @@ candidates_gone() {   # $1 normal|abnormal: how long to wait
     (( SECONDS < deadline )) || return 1
     sleep 15
   done
-  [[ -z $(q b5-monitor -c "select gid from pg_prepared_xacts where database = current_database()") ]] \
-    || { log "a prepared transaction exists"; return 1; }
+  prep=$(q b5-monitor '' -c "select coalesce(string_agg(gid, ','), '') from pg_prepared_xacts where database = current_database()") || return 2
+  [[ -z $prep ]] || { log "prepared transaction(s): $prep"; return 1; }
   record candidates_gone "$(date -u +%FT%TZ)"
   return 0
 }
 
 after_abnormal() {
-  cli_alive && stop "UNKNOWN: the original CLI process is still alive" 3
-  record cli_ended "$(date -u +%FT%TZ)"
-  log "after: the original CLI has ended"
-  candidates_gone abnormal || { stop_monitor 2>/dev/null; stop "UNKNOWN: a backend of this push is still present; ending it needs Kenji's separate approval" 3; }
-  stop_monitor 2>/dev/null || true
+  local e=0; psql_ended || e=$?
+  (( e == 0 )) || { (( e == 1 )) && stop "UNKNOWN: the run's psql is still alive" 3; stop "UNKNOWN: the psql's end cannot be proven" 3; }
+  record psql_ended "$(date -u +%FT%TZ)"
+  log "after: the run's psql has ended"
+  local g=0; candidates_gone 180 || g=$?
+  stop_monitor
+  (( g == 0 )) || { (( g == 1 )) && stop "UNKNOWN: a backend of this run is still present; ending it needs Kenji's separate approval" 3; stop "UNKNOWN: a monitoring or prepared-transaction query failed" 3; }
   log "after: no backend, no prepared transaction; reading a new snapshot"
   judge abnormal
 }
 
-# Re-judge an earlier run (read-only), e.g. after an approved termination.
+# After a 3b that did not confirm: what did it leave? Nothing else runs.
+compare_revoke() {
+  snapshot > "$B5_RUN_DIR/after-revoke.snapshot" || stop "UNKNOWN: cannot read the state" 3
+  if cmp -s "$B5_RUN_DIR/pre.snapshot" "$B5_RUN_DIR/after-revoke.snapshot"; then
+    record outcome revoke_unapplied; stop "3b OUTCOME unapplied: nothing changed; a re-run needs Kenji's approval" 2
+  fi
+  local x; x=$(q b5-script '' -c "select has_function_privilege('service_role', '$B5_ISSUE', 'EXECUTE')") || stop "UNKNOWN: cannot read EXECUTE" 3
+  if [[ $x == f ]] && cmp -s <(grep -v '^issue|' "$B5_RUN_DIR/pre.snapshot") <(grep -v '^issue|' "$B5_RUN_DIR/after-revoke.snapshot"); then
+    record outcome revoke_applied; stop "3b OUTCOME applied: EXECUTE revoked, nothing else changed; continuing needs Kenji's approval" 2
+  fi
+  record outcome revoke_mixed; stop "3b OUTCOME mixed: touch nothing, escalate" 2
+}
+
+# Re-judge this entry's earlier run (read-only), e.g. after an approved termination.
 resume_after() {   # $1 run dir
-  B5_RUN_DIR=$1
-  [[ -f $B5_RUN_DIR/record ]] || { echo "no run record in $1" >&2; exit 64; }
-  B5_MON_PID=0
-  log "after: re-checking run $(grep '^tag|' "$B5_RUN_DIR/record" | cut -d'|' -f2)"
-  # Even after a monitoring loss: everything is re-proven from new connections.
+  [[ -f $1/record ]] || { echo "STOP: no run record in $1" >&2; exit 3; }
+  B5_RUN_DIR=${1%/}
+  [[ $(rec entry) == "$B5_ENTRY" && $(rec target) == "$B5_TARGET" && $(rec pin) == "$B5_PIN" \
+     && $(rec migration) == "$B5_MIGRATION $B5_MIGRATION_SHA256" && -n $(rec tag) ]] \
+    || stop "UNKNOWN: the run record is not this entry's run (target, pin, migration, tag)" 3
+  log "after: re-checking run $(rec tag)"
+  session_check
+  if [[ -n $(rec revoke_unknown) ]]; then compare_revoke; fi
+  [[ -n $(rec psql_pid) ]] || stop "UNKNOWN: the run never recorded its psql; nothing to judge" 3
   grep -q '^monitor_lost|' "$B5_RUN_DIR/record" && log "after: this run lost monitoring; re-proving from new connections"
   after_abnormal
 }
 
-# The only write path: every precondition before 3b, then 3b, 3c and the push.
+# The only write path.
 run_all() {   # $1 the step 1 evidence file
   preflight
   onec_check "$1"
   revoke
   gate
-  push
+  apply
 }

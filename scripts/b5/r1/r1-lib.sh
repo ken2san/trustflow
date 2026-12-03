@@ -57,6 +57,9 @@ r1_reset() {
   r1_tls
   admin -c "alter system set log_connections = on" -c "select pg_reload_conf()" > /dev/null
   admin < "$R1_REPO/scripts/b5/r1/seed.sql" > /dev/null
+  # pg_cron is preloaded here with cron.database_name = postgres; 1c requires
+  # the extension in that database (Codex T265), as production must show.
+  admin -c "create extension if not exists pg_cron" > /dev/null
 }
 
 # The caps file exactly as pinned at b709e52, checked against the pinned sha256.
@@ -64,17 +67,25 @@ r1_caps() {
   git -C "$R1_REPO" show "b709e52:supabase/migrations/$R1_CAPS" > "$B5_R1_DIR/supabase/migrations/$R1_CAPS"
   [[ $(sha "$B5_R1_DIR/supabase/migrations/$R1_CAPS") == "$R1_CAPS_SHA256" ]] || fail "the caps file is not the pinned one"
 }
-r1_throwaway() {   # $1 file name, $2 SQL; exports the R1 migration override
-  printf '%s\n' "$2" > "$B5_R1_DIR/supabase/migrations/$1"
-  export B5_R1_MIGRATION=$1 B5_R1_MIGRATION_SHA256; B5_R1_MIGRATION_SHA256=$(sha "$B5_R1_DIR/supabase/migrations/$1")
+r1_throwaway() {   # $1 file name, $2 SQL; exports the R1 migration and statements overrides
+  local f="$B5_R1_DIR/supabase/migrations/$1"
+  printf '%s\n' "$2" > "$f"
+  python3 -I -c 'import json,sys; print(json.dumps([open(sys.argv[1]).read()]))' "$f" > "$B5_R1_DIR/throwaway-statements.json"
+  export B5_R1_MIGRATION=$1 B5_R1_MIGRATION_SHA256 B5_R1_STATEMENTS="$B5_R1_DIR/throwaway-statements.json" B5_R1_STATEMENTS_SHA256
+  B5_R1_MIGRATION_SHA256=$(sha "$f"); B5_R1_STATEMENTS_SHA256=$(sha "$B5_R1_STATEMENTS")
 }
 
-# Step 1's 1c evidence, as Kenji or an admin would record it: the redacted
-# records plus their verdict.
-r1_evidence() {
-  "$R1_ENTRY" onec 2>/dev/null > "$B5_R1_DIR/evidence" || fail "1c records"
-  echo 'verdict|PASS' >> "$B5_R1_DIR/evidence"
-  echo "$B5_R1_DIR/evidence"
+# Step 1's 1c evidence, as Kenji or an admin would record it: the target, when
+# it was taken, the redacted records, and the admin's verdict.
+r1_evidence() {   # $1 optional "taken" override
+  local e="$B5_R1_DIR/evidence"
+  {
+    echo "target|host=127.0.0.1 port=54399 dbname=postgres user=postgres sslmode=verify-full"
+    echo "taken|${1:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+    "$R1_ENTRY" onec 2>/dev/null || fail "1c records"
+    echo 'verdict|PASS|r1-admin'
+  } > "$e"
+  echo "$e"
 }
 
 # A session kept open on a FIFO: r1_hold NAME ROLE; r1_send NAME "sql"; r1_close NAME.

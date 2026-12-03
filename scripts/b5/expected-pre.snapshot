@@ -1,0 +1,9 @@
+# B5: the exact pre-B5 state (R1, T357). preflight compares a new snapshot to these lines; '#' lines are ignored.
+history|
+issue|d09783b3896815f829945be524307a62|postgres|postgres:EXECUTE:false,service_role:EXECUTE:false|anon=false/false,authenticated=false/false,postgres=true/true,service_role=true/false
+list|2b4f7cea485fd69b01a53d1ed75ae334|postgres|postgres:EXECUTE:false,service_role:EXECUTE:false|anon=false/false,authenticated=false/false,postgres=true/true,service_role=true/false
+bounded|absent
+index|entry_agent_credentials_pkey|85923c9f466cc9546371ed4c2146307b|true,true
+index|entry_agent_credentials_secret_hash_key|a513f022063511c81ffa2e34106c249b|true,true
+list_shape|array
+bounded_shape|absent
