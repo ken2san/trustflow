@@ -1,0 +1,11 @@
+# B5: the exact state after a successful apply (R1, T356, CLI 2.105.0, pinned file 68c615ed...6bfd).
+# judge() compares a new snapshot to these lines exactly; '#' lines are ignored.
+history|20261201120000:entry_credential_caps:f14821cc12f0f0242b0b8f9dd3a430e0
+issue|84f48bef8b7a26351065987103b05df2|postgres|postgres:EXECUTE,service_role:EXECUTE
+list|3dc523008b7e75292cd8383b2586f188|postgres|postgres:EXECUTE,service_role:EXECUTE
+bounded|2ab5882a3a4515b6fe118b7fe4166cb8|postgres|postgres:EXECUTE,service_role:EXECUTE
+index|entry_agent_credentials_pair_created|bbabbd1c2b3d8571b2ef6ceb3cbd86a5|true,true
+index|entry_agent_credentials_pkey|85923c9f466cc9546371ed4c2146307b|true,true
+index|entry_agent_credentials_secret_hash_key|a513f022063511c81ffa2e34106c249b|true,true
+list_shape|array
+bounded_shape|grants,inactive_omitted,live_count,live_omitted
