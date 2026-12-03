@@ -1,6 +1,8 @@
 # TrustFlow Roadmap
 
 _The canonical roadmap. Rebuilt 2026-11-18; maintained by 棟梁 (Kenji, 2026-11-20).
+**Update 2026-12-03 (棟梁):** Row 10 is built locally (Slices 1–3; Slice 3 code GO, Codex T260 on `3fec0e6`), nothing pushed, production untouched. The B5 production release of the 17 local commits (pin `b709e52`) has runbook GO and a passed local rehearsal; the apply script is being reworked to `psql -1` with `verify-full` (Kenji OK 2026-12-03 10:09 ET) and is back in Codex review. Still needed from Kenji: E2E G(a) check, S3-6 browser run, batched production OK. About 7 days ahead of M2 `2026-12-07`; M2 not claimed.
+
 Last updated **2026-11-29**, against `docs/schedule.md` rev 3 and HANDOFF through **Row 9 P1–P4(d) done on production. P4(d) agent docs published and verified 2026-11-29 16:57 ET (`36bc3cd`, live docs byte-identical to `public/`). About 8 calendar days ahead of M2 `2026-12-07`; M2 not claimed. Recorded prod gaps remain.**_
 
 `HANDOFF.md` holds the current state and `Decisions.md` holds the reasons. If this file
