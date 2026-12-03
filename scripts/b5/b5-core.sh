@@ -45,9 +45,12 @@ stop() { log "STOP: $1"; record stop "$(date -u +%FT%TZ) $1"; exit "${2:-1}"; }
 
 # The one connection definition, for every session of the run.
 conninfo() {   # $1 application_name, $2 optional dbname (1c only)
-  printf "host=%s port=%s dbname=%s user=%s sslmode=verify-full sslrootcert=%s application_name=%s options='%s'" \
+  printf "host=%s port=%s dbname=%s user=%s sslmode=verify-full sslrootcert=%s connect_timeout=10 application_name=%s options='%s'" \
     "$B5_HOST" "$B5_PORT" "${2:-$B5_DB}" "$B5_USER" "$B5_CA" "$1" "$B5_SESSION_OPTIONS"
 }
+# A pause point R1 can override to act between two steps; a no-op here and in production.
+b5_hook() { :; }
+
 # psql, never prompting; callers check the exit code explicitly.
 q() {   # $1 application_name; $2 dbname or ''; the rest go to psql
   local app=$1 db=$2; shift 2
@@ -190,9 +193,18 @@ revoke() {
     record revoke_unknown "$(date -u +%FT%TZ)"
     stop "UNKNOWN: 3b did not confirm; nothing more runs until the revoked state is compared (after RUN_DIR)" 3
   fi
+  record revoke_psql_ok "$(date -u +%FT%TZ)"
+  b5_hook after_revoke_psql
+  # 3b counts as done only once the read-back equals the exact expected state.
+  if ! snapshot > "$B5_RUN_DIR/post-revoke.snapshot"; then
+    record revoke_unknown "$(date -u +%FT%TZ)"
+    stop "UNKNOWN: 3b's read-back failed; nothing more runs until the revoked state is compared (after RUN_DIR)" 3
+  fi
+  if ! cmp -s <(expected_post_revoke) "$B5_RUN_DIR/post-revoke.snapshot"; then
+    record revoke_unknown "$(date -u +%FT%TZ)"
+    stop "UNKNOWN: 3b's read-back is not the exact expected state; nothing more runs until it is compared (after RUN_DIR)" 3
+  fi
   record revoked "$(date -u +%FT%TZ)"
-  snapshot > "$B5_RUN_DIR/post-revoke.snapshot" || stop "UNKNOWN: cannot read the post-revoke snapshot" 3
-  cmp -s <(expected_post_revoke) "$B5_RUN_DIR/post-revoke.snapshot" || stop "UNKNOWN: 3b left more than the intended change" 3
 }
 
 # 0 visible, 1 not, 2 the query failed.
@@ -261,7 +273,7 @@ judge() {   # $1 normal|abnormal
     stop "OUTCOME applied: a new resume approval is needed for step 5" 2
   elif [[ -f $B5_RUN_DIR/post-revoke.snapshot ]] && cmp -s "$B5_RUN_DIR/post-revoke.snapshot" "$B5_RUN_DIR/after.snapshot"; then
     record outcome unapplied
-    stop "OUTCOME unapplied: B5 stops here; the only next step is RB-Grant under its own Kenji OK (no retry)" 2
+    stop "OUTCOME unapplied: B5 stops here; RB-Grant only, under its own Kenji OK" 2
   else
     record outcome mixed
     stop "OUTCOME mixed: touch nothing, escalate" 2
@@ -476,10 +488,10 @@ compare_revoke() {
   record revoke_candidates_gone "$(date -u +%FT%TZ)"
   snapshot > "$B5_RUN_DIR/after-revoke.snapshot" || stop "UNKNOWN: cannot read the state" 3
   if cmp -s "$B5_RUN_DIR/pre.snapshot" "$B5_RUN_DIR/after-revoke.snapshot"; then
-    record outcome revoke_unapplied; stop "3b OUTCOME unapplied: nothing changed; B5 may start again only under a new Kenji OK" 2
+    record outcome revoke_unapplied; stop "3b OUTCOME unapplied: nothing changed; B5 stops here" 2
   fi
   if cmp -s <(expected_post_revoke) "$B5_RUN_DIR/after-revoke.snapshot"; then
-    record outcome revoke_applied; stop "3b OUTCOME applied: only service_role's EXECUTE on issue is gone; RB-Grant or continuing each need Kenji's OK" 2
+    record outcome revoke_applied; stop "3b OUTCOME applied: only service_role's EXECUTE on issue is gone; B5 stops here; RB-Grant only, under its own Kenji OK" 2
   fi
   record outcome revoke_mixed; stop "3b OUTCOME mixed: touch nothing, escalate" 2
 }
@@ -495,8 +507,9 @@ resume_after() {   # $1 run dir
   [[ $(shasum -a 256 "$B5_CA" | cut -d' ' -f1) == "$B5_CA_SHA256" ]] || stop "the CA file is not the pinned one" 3
   log "after: re-checking run $(rec tag)"
   session_check
-  # 3b unconfirmed, whether the run said so or died before it could.
-  if [[ -n $(rec revoke_unknown) || ( -n $(rec revoke_pid) && -z $(rec revoked) ) ]]; then compare_revoke; fi
+  # The REVOKE started but the apply never did (an unconfirmed or unread 3b,
+  # a stop at 3c, a run that died): the strict 3b comparison, nothing else.
+  if [[ -n $(rec revoke_pid) && -z $(rec apply_pid) ]]; then compare_revoke; fi
   [[ -n $(rec apply_pid) ]] || stop "UNKNOWN: the run never recorded its apply psql; nothing to judge" 3
   grep -q '^monitor_lost|' "$B5_RUN_DIR/record" && log "after: this run lost monitoring; re-proving from new connections"
   after_abnormal

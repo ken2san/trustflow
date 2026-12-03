@@ -2,7 +2,7 @@
 # R1 cases for B5 option A (local Docker only): the write is psql -1 on the
 # verify-full definition. Each case exits nonzero on any wrong exit code,
 # SQLSTATE, outcome, readback or tag.
-#   r1-cases.sh vf|a|bc|d|1c|e|hi|col|f|h1|h2|h3|3b|3b-alive
+#   r1-cases.sh vf|a|bc|d|1c|e|hi|col|f|h1|h2|h3|3b|3b-alive|3b-drop|3b-mismatch|3c-stop
 # Needs the b5-r1 stack running; r1_relay starts the relay on 127.0.0.1:54399.
 set -uo pipefail
 source "$(dirname "$0")/r1-lib.sh"
@@ -12,7 +12,7 @@ A='aaaaaaaa-0000-0000-0000-00000000000a'
 B='bbbbbbbb-0000-0000-0000-00000000000b'
 ISSUE='public.issue_entry_agent_credential(uuid,uuid,uuid,text,text,text[],timestamptz,text)'
 GO="$B5_R1_DIR/go"
-rm -f "$GO"
+rm -f "$GO" "$B5_R1_DIR/hook-go"
 
 entry() { "$R1_ENTRY" "$@" > "$B5_R1_DIR/entry.out" 2>&1; }
 issue() {   # $1 contract -> the RPC's result (or the error line), as service_role
@@ -59,11 +59,12 @@ vf)  # Only the right CA and host pass; the production entry refuses an unpinned
   ev=$(r1_evidence)
   entry preflight; run=$(last_run)
   sed -i '' 's/^ca_sha256|.*/ca_sha256|0000000000000000000000000000000000000000000000000000000000000000/' "$run/record"
-  conns=$(docker logs "$R1_DB" 2>&1 | grep -c 'connection authorized')
+  # Docker's own pg_isready healthcheck connects every few seconds; it is not counted.
+  conns=$(docker logs "$R1_DB" 2>&1 | grep 'connection authorized' | grep -vc 'application_name=pg_isready')
   entry after="$run"; rc=$?
   expect_exit "$rc" 3 "after with a run record naming another CA"; expect_stop "$run" "the run record's CA is not the pinned one"
   sleep 1
-  [[ $(docker logs "$R1_DB" 2>&1 | grep -c 'connection authorized') == "$conns" ]] || fail "after connected before checking the CA"
+  [[ $(docker logs "$R1_DB" 2>&1 | grep 'connection authorized' | grep -vc 'application_name=pg_isready') == "$conns" ]] || fail "after connected before checking the CA"
   pass "after stopped before any connection"
   ;;
 a)  # The settings inside the real apply transaction.
@@ -126,7 +127,7 @@ d)  # (d) after 3b a new call is refused; a clean run is applied and equal to th
   tag=$(rec "$RUN" tag)
   docker logs --since "$since" "$R1_DB" 2>&1 | grep 'connection authorized: user=postgres' > "$RUN/connections.log"
   tagged=$(grep -c "application_name=$tag\b" "$RUN/connections.log")
-  other=$(grep -v "application_name=$tag\b" "$RUN/connections.log" | grep -cv -E 'application_name=(b5-monitor|b5-script|pg_isready)\b')
+  other=$(grep -v "application_name=$tag\b" "$RUN/connections.log" | grep -cv -E 'application_name=(b5-monitor|b5-script|pg_isready|b5-revoke-[0-9a-f-]+)\b')
   [[ $tagged == 1 && $other == 0 ]] || fail "tag coverage: $tagged tagged, $other other"
   pass "tag coverage: one apply connection, tagged; no other"
   [[ $(issue "$A") == *'"kind": "live", "status": "limit"'* ]] || fail "pair A not refused with kind live"; pass "pair A (5 live): limit, live"
@@ -332,6 +333,43 @@ h1|h2|h3)  # Interrupted apply: h1 kills psql while it waits on the lock; h2 dro
   expect_exit "$rc" 3 "after while the REVOKE is alive"; expect_stop "$RUN" "UNKNOWN: the original REVOKE's psql is still alive"
   [[ -z $(rec "$RUN" outcome) ]] || fail "an outcome was judged"; pass "no outcome judged"
   r1_send holder "rollback;"; r1_close holder
+  ;;
+3b-drop|3b-mismatch)  # psql's REVOKE exits normally; then the network drops (3b-drop)
+                     # or the state changes (3b-mismatch) before the read-back.
+  r1_reset; r1_caps
+  ev=$(r1_evidence)
+  B5_R1_HOOK=after_revoke_psql start_bg preflight evidence="$ev" revoke gate apply
+  wait_log "$RUN" 'hook after_revoke_psql: waiting'
+  [[ -n $(rec "$RUN" revoke_exit) && -n $(rec "$RUN" revoke_psql_ok) ]] || fail "psql did not exit normally"
+  if [[ $CASE == 3b-drop ]]; then
+    docker pause b5-r1-relay > /dev/null; pass "REVOKE psql exited normally; relay paused before the read-back"
+  else
+    admin -c "grant execute on function $ISSUE to anon" > /dev/null; pass "REVOKE psql exited normally; an extra grant before the read-back"
+  fi
+  touch "$B5_R1_DIR/hook-go"
+  wait $BG; rc=$?
+  expect_exit "$rc" 3 "read-back $([[ $CASE == 3b-drop ]] && echo failed || echo mismatched)"
+  [[ -n $(rec "$RUN" revoke_unknown) && -z $(rec "$RUN" revoked) ]] || fail "3b recorded as done"; pass "3b not recorded as done"
+  [[ -z $(grep -E '^(gate_passed|apply_pid)\|' "$RUN/record") ]] || fail "a later step ran"; pass "3c and the apply never ran"
+  [[ $CASE == 3b-drop ]] && { docker unpause b5-r1-relay > /dev/null; sleep 3; }
+  entry after="$RUN"; rc=$?
+  expect_exit "$rc" 2 "after"
+  if [[ $CASE == 3b-drop ]]; then expect_outcome "$RUN" revoke_applied; else expect_outcome "$RUN" revoke_mixed; fi
+  ;;
+3c-stop)  # 3c stops on an open transaction after the REVOKE committed.
+  r1_reset; r1_caps
+  ev=$(r1_evidence)
+  r1_hold holder supabase_admin
+  r1_send holder "begin; select 1;"
+  sleep 1
+  B5_R1_GATE_TIMEOUT=10 entry preflight evidence="$ev" revoke gate apply; rc=$?; run=$(last_run)
+  expect_exit "$rc" 1 "3c with an open transaction"; expect_stop "$run" "3c: not clear within 10s"
+  [[ -n $(rec "$run" revoked) && -z $(rec "$run" apply_pid) ]] || fail "not a 3c stop after a confirmed REVOKE"; pass "the REVOKE was confirmed; the apply never started"
+  r1_send holder "rollback;"; r1_close holder
+  entry after="$run"; rc=$?
+  expect_exit "$rc" 2 "after"; expect_outcome "$run" revoke_applied
+  grep -q '^revoke_ended|' "$run/record" && grep -q '^revoke_candidates_gone|' "$run/record" || fail "the end was not proven before comparing"
+  pass "the REVOKE's end and its backend's end proven before the comparison"
   ;;
 *) echo "unknown case"; exit 64 ;;
 esac
