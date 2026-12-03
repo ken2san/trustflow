@@ -224,15 +224,20 @@ export function createCounterpartAuth({
   const isCurrent = (s) => !disposed && slot === s && !s.retired
 
   // Run one SDK call on the slot's client, tracked so retirement can wait.
-  // A throw becomes { error }, like an SDK error return.
-  const call = (s, fn) => {
-    const op = (async () => {
+  // A throw becomes { error }, like an SDK error return. The op is registered
+  // before the SDK call starts and re-checks the slot (and the caller's own
+  // condition) at its start: a slot retired in between never starts the call
+  // (Codex T255).
+  const NOT_STARTED = Object.freeze({ error: Object.freeze({ message: 'superseded' }), notStarted: true })
+  const call = (s, fn, stillWanted = () => true) => {
+    const op = Promise.resolve().then(async () => {
+      if (!isCurrent(s) || !stillWanted()) return NOT_STARTED
       try {
         return (await fn(s.client.auth)) ?? {}
       } catch (error) {
         return { error: error ?? new Error('failed') }
       }
-    })()
+    })
     s.ops.add(op)
     op.finally(() => s.ops.delete(op))
     return op
@@ -268,6 +273,49 @@ export function createCounterpartAuth({
     slot = null
     if (s) notify()
     return s ? retire(s) : Promise.resolve({ signOutOk: true })
+  }
+
+  // The verify itself, on one slot, for one attempt: `mine` says the slot is
+  // still current and this attempt still owns it, checked at each SDK call's
+  // start and after every await.
+  const verifyOn = async (s, address, code, mine) => {
+    const { data, error } = await call(s, auth => auth.verifyOtp({ email: address, token: code, type: 'email' }), mine)
+    if (!mine()) return { user: null, reason: 'superseded' }
+    // A session may have been saved on this client: anything short of a
+    // confirmed account retires the slot, which asks to revoke it.
+    const reject = (reason) => {
+      if (slot === s) retireCurrent()
+      return { user: null, reason }
+    }
+    if (error) {
+      // Only the server's own refusal of the code (a 4xx answer) proves no
+      // session was saved. A timeout, a network failure or a throw may come
+      // after the save, so it retires the slot (Codex T226).
+      const status = typeof error.status === 'number' ? error.status : 0
+      if (status < 400 || status >= 500) return reject('needs_new_code')
+      const message = String(error.message ?? '').toLowerCase()
+      if (message.includes('expired')) return { user: null, reason: 'expired_code' }
+      if (status === 403 || message.includes('invalid')) return { user: null, reason: 'invalid_code' }
+      return { user: null, reason: 'error' }
+    }
+    const otpUser = data?.user ?? null
+    // From here the server accepted the code, so it is used up.
+    if (!otpUser?.id) return reject('needs_new_code')
+
+    const live = await call(s, auth => auth.getUser(), mine)
+    if (!mine()) return { user: null, reason: 'superseded' }
+    const user = live.error ? null : (live.data?.user ?? null)
+    if (!user || user.id !== otpUser.id) return reject('needs_new_code')
+    const account = counterpartAccountFromUser(user)
+    if (account.status !== 'verified' || !sameAddress(account.email, address)) return reject('unconfirmed')
+
+    s.account = account
+    // The session this account was verified with: dispatch refuses once it
+    // is near expiry. Missing or malformed stays NaN, so dispatch refuses.
+    const expiresAtMs = Number(data?.session?.expires_at) * 1000
+    s.expiresAtMs = Number.isFinite(expiresAtMs) ? expiresAtMs : Number.NaN
+    onAccount(account)
+    return { user, reason: null }
   }
 
   return {
@@ -313,55 +361,31 @@ export function createCounterpartAuth({
       const address = String(email ?? '').trim()
       const code = String(token ?? '').trim()
       if (disposed) return { user: null, reason: 'superseded' }
+      // A verify on an already verified slot would swap the session on a
+      // client that running calls still read their bearer from. Retire that
+      // slot now, exactly as a switch does (its logout waits for those calls),
+      // and verify on a new slot with a new client (Codex T255).
+      if (slot && slot.account.status === 'verified') {
+        retireCurrent()
+        onAccount(NO_ACCOUNT)
+        // A listener may have disposed the form synchronously.
+        if (disposed) return { user: null, reason: 'superseded' }
+      }
       const s = openSlot()
       if (!s) return { user: null, reason: 'not_configured' }
-      // A verify on an already verified slot may swap its session: the old
-      // account and every binding to it end now, before anything is sent.
-      if (s.account.status === 'verified') {
-        s.account = NO_ACCOUNT
-        s.expiresAtMs = Number.NaN
-        s.generation = ++generations
-        notify()
-        onAccount(NO_ACCOUNT)
+      // One verify at a time per slot: overlapping verifies would share one
+      // client and its session.
+      if (s.verifying) return { user: null, reason: 'busy' }
+      const attempt = {}
+      s.verifying = attempt
+      // This attempt is still the slot's: checked at each SDK call's start and
+      // after every await.
+      const mine = () => isCurrent(s) && s.verifying === attempt
+      try {
+        return await verifyOn(s, address, code, mine)
+      } finally {
+        if (s.verifying === attempt) s.verifying = null
       }
-
-      const { data, error } = await call(s, auth => auth.verifyOtp({ email: address, token: code, type: 'email' }))
-      if (!isCurrent(s)) return { user: null, reason: 'superseded' }
-      // A session may have been saved on this client: anything short of a
-      // confirmed account retires the slot, which asks to revoke it.
-      const reject = (reason) => {
-        if (slot === s) retireCurrent()
-        return { user: null, reason }
-      }
-      if (error) {
-        // Only the server's own refusal of the code (a 4xx answer) proves no
-        // session was saved. A timeout, a network failure or a throw may come
-        // after the save, so it retires the slot (Codex T226).
-        const status = typeof error.status === 'number' ? error.status : 0
-        if (status < 400 || status >= 500) return reject('needs_new_code')
-        const message = String(error.message ?? '').toLowerCase()
-        if (message.includes('expired')) return { user: null, reason: 'expired_code' }
-        if (status === 403 || message.includes('invalid')) return { user: null, reason: 'invalid_code' }
-        return { user: null, reason: 'error' }
-      }
-      const otpUser = data?.user ?? null
-      // From here the server accepted the code, so it is used up.
-      if (!otpUser?.id) return reject('needs_new_code')
-
-      const live = await call(s, auth => auth.getUser())
-      if (!isCurrent(s)) return { user: null, reason: 'superseded' }
-      const user = live.error ? null : (live.data?.user ?? null)
-      if (!user || user.id !== otpUser.id) return reject('needs_new_code')
-      const account = counterpartAccountFromUser(user)
-      if (account.status !== 'verified' || !sameAddress(account.email, address)) return reject('unconfirmed')
-
-      s.account = account
-      // The session this account was verified with: dispatch refuses once it
-      // is near expiry. Missing or malformed stays NaN, so dispatch refuses.
-      const expiresAtMs = Number(data?.session?.expires_at) * 1000
-      s.expiresAtMs = Number.isFinite(expiresAtMs) ? expiresAtMs : Number.NaN
-      onAccount(account)
-      return { user, reason: null }
     },
 
     /**

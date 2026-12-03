@@ -861,7 +861,8 @@ describe('createCounterpartAuth: finite expiry, re-verify generation, start-time
     // A re-verify starts after the entry checks, before the callback runs.
     const first = auth.dispatch(fn, { expect: auth.binding() })
     const reverify = auth.verify('a@example.com', '12345678')
-    expect(await first).toEqual({ ok: false, reason: 'not_verified' })
+    // The re-verify retired the slot (T255): the call's slot is gone.
+    expect(await first).toEqual({ ok: false, reason: 'superseded' })
     await reverify
     // The clock moves past the margin between entry and start.
     vi.useFakeTimers({ toFake: ['Date'] })
@@ -889,5 +890,81 @@ describe('createCounterpartAuth: finite expiry, re-verify generation, start-time
     await verifiedAs(auth, 'a@example.com')
     await auth.dispose()
     expect(events).toHaveLength(2)
+  })
+})
+
+// ── Codex T255 must-fixes 1 and 2 ───────────────────────────────────────────
+describe('createCounterpartAuth: a new session is a new client; one verify at a time (T255)', () => {
+  const FN = '/functions/v1/manage-entry-agent-credential'
+  const verifiedAs = async (auth, email) => {
+    expect((await auth.verify(email, '12345678')).reason).toBeNull()
+  }
+
+  it('a call running while a re-verify completes never sends the new session bearer', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    await verifiedAs(auth, 'a@example.com') // at-1
+    let reverify = null
+    const pending = auth.dispatch(async (client) => {
+      // A re-verify on the same form starts and completes while this call
+      // has not yet read its bearer.
+      reverify = auth.verify('a@example.com', '12345678')
+      expect((await reverify).reason).toBeNull() // at-2, on a new client
+      return client.functions.invoke('manage-entry-agent-credential', { body: { action: 'list' } })
+    })
+    expect(await pending).toEqual({ ok: false, reason: 'superseded' })
+    await flush(); await flush()
+    const calls = server.of(FN)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].auth).toBe('Bearer at-1')
+    expect(calls.map(c => c.auth)).not.toContain('Bearer at-2')
+    // The old session is logged out only after that call settled.
+    const order = server.calls.map(c => `${c.path}:${c.auth}`).filter(x => x.startsWith(FN) || x.startsWith('/auth/v1/logout'))
+    expect(order).toEqual([`${FN}:Bearer at-1`, '/auth/v1/logout:Bearer at-1'])
+    // The new account works on its own bearer.
+    expect((await auth.dispatch(c => c.functions.invoke('manage-entry-agent-credential', { body: { action: 'list' } }))).ok).toBe(true)
+    expect(server.of(FN)[1].auth).toBe('Bearer at-2')
+  })
+
+  it('refuses a second verify while one is in flight on the slot, with no second request', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    const release = server.park('verify')
+    const first = auth.verify('a@example.com', '12345678')
+    await flush()
+    expect(await auth.verify('b@example.com', '87654321')).toEqual({ user: null, reason: 'busy' })
+    expect(server.of('/auth/v1/verify')).toHaveLength(1)
+    release()
+    expect((await first).reason).toBeNull()
+    expect(auth.binding().userId).toBe('user-a@example.com')
+  })
+
+  it('starts no OTP when a listener disposes or switches synchronously during a re-verify', async () => {
+    let auth = null
+    let armed = false
+    const clients = vi.fn(makeClient)
+    auth = createCounterpartAuth({ makeClient: clients, onAccount: (a) => { if (armed && a.status === 'none') auth.dispose() } })
+    await verifiedAs(auth, 'a@example.com')
+    const verifies = server.of('/auth/v1/verify').length
+    armed = true
+    expect(await auth.verify('a@example.com', '12345678')).toEqual({ user: null, reason: 'superseded' })
+    expect(server.of('/auth/v1/verify')).toHaveLength(verifies)
+    // No new client is even built for a form disposed during the notify.
+    expect(clients).toHaveBeenCalledTimes(1)
+
+    const other = createCounterpartAuth({ makeClient })
+    await verifiedAs(other, 'b@example.com')
+    const before = server.of('/auth/v1/verify').length
+    const unsubscribe = other.subscribe(() => { other.dispose() })
+    expect(await other.verify('b@example.com', '12345678')).toEqual({ user: null, reason: 'superseded' })
+    unsubscribe()
+    expect(server.of('/auth/v1/verify')).toHaveLength(before)
+  })
+
+  it('an SDK call whose slot is retired before it starts never starts', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    const pending = auth.requestCode('a@example.com')
+    // The send is registered but has not started: a switch retires the slot.
+    auth.switchAccount()
+    expect(await pending).toEqual({ ok: false, reason: 'superseded' })
+    expect(server.of('/auth/v1/otp')).toEqual([])
   })
 })
