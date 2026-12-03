@@ -49,19 +49,29 @@ until_apply_waiting() {   # $1 tag
 }
 
 case $CASE in
-vf)  # Only the right CA and host pass; the production entry refuses an unpinned CA.
+vf)  # Only the right CA and host pass; the production entry refuses before any connection.
+  # Every production-entry call below stops before the entry's first psql call
+  # (its psql version check): an unpinned copy at the pin check, the pinned entry
+  # at the CA-file check, under an empty HOME that holds no CA and no worktree.
+  # Never call the production entry here in a way that can reach psql.
   r1_reset
   ps=(docker run --rm -i --network host -e PGPASSWORD=postgres -v "$B5_R1_DIR/tls:$B5_R1_DIR/tls:ro" postgres:17 psql)
   ok="host=127.0.0.1 port=54399 dbname=postgres user=postgres sslmode=verify-full sslrootcert=$B5_R1_DIR/tls/ca.crt"
   [[ $("${ps[@]}" "$ok" -XwAtc 'select 1' 2>&1) == 1 ]] || fail "psql with the right CA and host"; pass "psql: right CA and host accepted"
   "${ps[@]}" "${ok/ca.crt/other-ca.crt}" -XwAtc 'select 1' > /dev/null 2>&1 && fail "psql accepted an unrelated CA"; pass "psql: unrelated CA refused"
   "${ps[@]}" "${ok/host=127.0.0.1/host=localhost}" -XwAtc 'select 1' > /dev/null 2>&1 && fail "psql accepted a wrong host"; pass "psql: host not in the certificate refused"
-  out=$(PGPASSWORD=unused "$R1_REPO/scripts/b5/b5-production.sh" run --evidence /dev/null 2>&1); rc=$?
+  nohome="$B5_R1_DIR/vf-home"; rm -rf "$nohome"; mkdir "$nohome"
+  sed 's/^readonly B5_CA_SHA256=.*/readonly B5_CA_SHA256=UNPINNED/' "$R1_REPO/scripts/b5/b5-production.sh" > "$nohome/unpinned.sh"
+  out=$(HOME=$nohome PGPASSWORD=unused bash "$nohome/unpinned.sh" run --evidence /dev/null 2>&1); rc=$?
   [[ $rc == 1 && $out == *'CA sha256 is not pinned'* ]] || fail "production entry with an unpinned CA: exit $rc"
   pass "production entry: refuses while the CA is unpinned (exit 1, before any connection)"
-  out=$(PGPASSWORD=unused "$R1_REPO/scripts/b5/b5-production.sh" after /nonexistent 2>&1); rc=$?
-  [[ $rc == 1 && $out == *'CA sha256 is not pinned'* ]] || fail "production after with an unpinned CA: exit $rc"
-  pass "production entry: after also refuses while the CA is unpinned"
+  out=$(HOME=$nohome PGPASSWORD=unused "$R1_REPO/scripts/b5/b5-production.sh" run --evidence /dev/null 2>&1); rc=$?
+  [[ $rc == 1 && $out == *"STOP: no CA file at $nohome/.b5/"* ]] || fail "production entry without its CA file: exit $rc"
+  pass "production entry: the pin passes its format check; refuses without the CA file (exit 1, before any connection)"
+  out=$(HOME=$nohome PGPASSWORD=unused "$R1_REPO/scripts/b5/b5-production.sh" after /nonexistent 2>&1); rc=$?
+  [[ $rc == 1 && $out == *"STOP: no CA file at $nohome/.b5/"* ]] || fail "production after without its CA file: exit $rc"
+  pass "production entry: after also refuses without the CA file"
+  rm -rf "$nohome"
   ev=$(r1_evidence)
   entry preflight; run=$ENTRY_RUN
   sed -i '' 's/^ca_sha256|.*/ca_sha256|0000000000000000000000000000000000000000000000000000000000000000/' "$run/record"

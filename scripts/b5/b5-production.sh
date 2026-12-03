@@ -19,7 +19,8 @@ readonly B5_PORT=5432
 readonly B5_DB=postgres
 readonly B5_USER=postgres
 readonly B5_CA="$HOME/.b5/supabase-prod-ca.crt"
-# Pinned when Kenji downloads the project's CA (step 1); refuses while unset.
+# Pinned (T365): Supabase Root 2021 CA from Supabase's documented public URL,
+# fetched by agy T33; hash cross-checked by Claude T365.
 readonly B5_CA_SHA256=700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7
 readonly B5_PIN=b709e5253643588763f1041e2706a4c32121211e
 readonly B5_PROD_BASE=f8668cc
