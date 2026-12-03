@@ -618,7 +618,9 @@ describe('createCounterpartAuth dispatch', () => {
 
   it('never exposes the client or the expiry outside fn', async () => {
     const auth = await verified()
-    expect(Object.keys(auth).sort()).toEqual(['account', 'dispatch', 'dispose', 'requestCode', 'switchAccount', 'verify'])
+    expect(Object.keys(auth).sort()).toEqual(['account', 'binding', 'dispatch', 'dispose', 'requestCode', 'switchAccount', 'verify'])
+    // binding names the slot, never the client or the session.
+    expect(Object.keys(auth.binding()).sort()).toEqual(['generation', 'userId'])
     expect(JSON.stringify(auth.account)).not.toMatch(/expires|client|token/)
   })
 
@@ -731,5 +733,80 @@ describe('createCounterpartAuth dispatch', () => {
     await one.dispatch(listCall)
     await two.dispatch(listCall)
     expect(server.of(FN).map(c => c.auth)).toEqual(['Bearer at-1', 'Bearer at-2'])
+  })
+})
+
+// ── Codex T251 must-fixes 2 and 3 ───────────────────────────────────────────
+describe('createCounterpartAuth dispatch: slot binding and registration order (T251)', () => {
+  const FN = '/functions/v1/manage-entry-agent-credential'
+  const listCall = client => client.functions.invoke('manage-entry-agent-credential', { body: { action: 'list' } })
+  const verifiedAs = async (auth, email) => {
+    expect((await auth.verify(email, '12345678')).reason).toBeNull()
+  }
+
+  it('binding names the verified slot, and is null without one', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    expect(auth.binding()).toBeNull()
+    await verifiedAs(auth, 'a@example.com')
+    const first = auth.binding()
+    expect(first).toEqual({ userId: 'user-a@example.com', generation: expect.any(Number) })
+    await auth.switchAccount()
+    expect(auth.binding()).toBeNull()
+    await verifiedAs(auth, 'a@example.com')
+    // The same account verified again is a new slot with a new generation.
+    expect(auth.binding().generation).not.toBe(first.generation)
+    await auth.dispose()
+    expect(auth.binding()).toBeNull()
+  })
+
+  it('refuses a call bound to another slot before sending, for another account or the same one verified again', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    await verifiedAs(auth, 'a@example.com')
+    const bound = auth.binding()
+    await auth.switchAccount()
+    await verifiedAs(auth, 'b@example.com')
+    const fn = vi.fn(listCall)
+    expect(await auth.dispatch(fn, { expect: bound })).toEqual({ ok: false, reason: 'wrong_slot' })
+    await auth.switchAccount()
+    await verifiedAs(auth, 'a@example.com')
+    expect(await auth.dispatch(fn, { expect: bound })).toEqual({ ok: false, reason: 'wrong_slot' })
+    expect(fn).not.toHaveBeenCalled()
+    expect(server.of(FN)).toEqual([])
+    // Bound to the current slot, it runs on that slot's bearer.
+    expect((await auth.dispatch(listCall, { expect: auth.binding() })).ok).toBe(true)
+    expect(server.of(FN)[0].auth).toBe('Bearer at-3')
+  })
+
+  it('registers the call before fn runs: a switch fn makes synchronously still waits for its request', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    await verifiedAs(auth, 'a@example.com')
+    const release = server.park('manage-entry-agent-credential')
+    let switched = null
+    const pending = auth.dispatch((client) => {
+      const request = client.functions.invoke('manage-entry-agent-credential', { body: { action: 'list' } })
+      switched = auth.switchAccount() // synchronous re-entry, after the request left
+      return request
+    })
+    await flush()
+    expect(server.of(FN)).toHaveLength(1)
+    // Retirement waits for the registered call: no logout while it is in flight.
+    expect(server.of('/auth/v1/logout')).toEqual([])
+    release()
+    expect(await pending).toEqual({ ok: false, reason: 'superseded' })
+    await switched
+    const order = server.calls.map(c => c.path).filter(p => p === FN || p === '/auth/v1/logout')
+    expect(order).toEqual([FN, '/auth/v1/logout'])
+  })
+
+  it('does not run fn when the slot changed between the call and its start', async () => {
+    const auth = createCounterpartAuth({ makeClient })
+    await verifiedAs(auth, 'a@example.com')
+    const fn = vi.fn(listCall)
+    const pending = auth.dispatch(fn)
+    const switched = auth.switchAccount() // before the registered op gets to run
+    expect(await pending).toEqual({ ok: false, reason: 'superseded' })
+    await switched
+    expect(fn).not.toHaveBeenCalled()
+    expect(server.of(FN)).toEqual([])
   })
 })

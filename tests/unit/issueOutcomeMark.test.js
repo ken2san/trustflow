@@ -84,3 +84,21 @@ describe('issue outcome mark (sessionStorage, non-secret)', () => {
     expect(defaultMarkStorage()).toBeNull()
   })
 })
+
+describe('issue outcome mark: owner and counterpart kinds are separate (T251)', () => {
+  it('keeps the owner key exactly as before, and gives the counterpart its own', () => {
+    expect(markKey(DEAL, OWNER)).toBe(`tf.credentialIssue.v2:${DEAL}:${OWNER}`)
+    expect(markKey(DEAL, OWNER, 'owner_account')).toBe(`tf.credentialIssue.v2:${DEAL}:${OWNER}`)
+    expect(markKey(DEAL, OWNER, 'counterpart_account')).toBe(`tf.credentialIssue.v2:counterpart:${DEAL}:${OWNER}`)
+  })
+
+  it('the same account and deal under the two kinds never see each other', () => {
+    const storage = memStorage()
+    expect(writeMark(DEAL, OWNER, inFlight, storage)).toBe(true)
+    expect(readMark(DEAL, OWNER, storage, 'counterpart_account')).toEqual({ ok: true, record: null })
+    expect(writeMark(DEAL, OWNER, warning, storage, 'counterpart_account')).toBe(true)
+    expect(readMark(DEAL, OWNER, storage).record).toEqual(inFlight)
+    expect(clearMark(DEAL, OWNER, storage, 'counterpart_account')).toBe(true)
+    expect(readMark(DEAL, OWNER, storage).record).toEqual(inFlight)
+  })
+})

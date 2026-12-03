@@ -200,12 +200,15 @@ export function createCounterpartAuth({
 } = {}) {
   let slot = null
   let disposed = false
+  // Each slot (client) gets its own number, so a caller can tie its calls to
+  // the slot it was set up for (Codex T251).
+  let generations = 0
 
   const openSlot = () => {
     if (!slot) {
       const client = makeClient()
       if (!client) return null
-      slot = { client, ops: new Set(), retired: false, account: NO_ACCOUNT, expiresAtMs: Number.NaN }
+      slot = { client, ops: new Set(), retired: false, account: NO_ACCOUNT, expiresAtMs: Number.NaN, generation: ++generations }
     }
     return slot
   }
@@ -347,7 +350,8 @@ export function createCounterpartAuth({
      * issue, list and revoke; design §2.2). The client reaches only `fn`.
      *
      * Refused without running `fn`: a disposed form ('superseded'); no slot, a
-     * retired one, or no verified account ('not_verified'); a session within
+     * retired one, or no verified account ('not_verified'); a slot other than
+     * the one `expect` names ('wrong_slot'); a session within
      * DISPATCH_EXPIRY_MARGIN_MS of expiry ('needs_new_code'). The call is
      * tracked, so retirement waits for it before asking to revoke the session.
      * `fn` must bound its own duration (the credential helpers do: 30 s).
@@ -358,13 +362,25 @@ export function createCounterpartAuth({
      * @param {(client: object) => Promise<T>} fn
      * @returns {Promise<{ ok: true, value: T } | { ok: false, reason: 'superseded'|'not_verified'|'needs_new_code'|'error' }>}
      */
-    async dispatch(fn, { nowMs = Date.now() } = {}) {
+    async dispatch(fn, { nowMs = Date.now(), expect = null } = {}) {
       if (disposed) return { ok: false, reason: 'superseded' }
       const s = slot
       if (!s || s.retired || s.account.status !== 'verified') return { ok: false, reason: 'not_verified' }
+      // A caller bound to one verified slot never runs on another, even a
+      // newer slot for a different (or the same) account.
+      if (expect && (expect.generation !== s.generation || expect.userId !== s.account.userId)) {
+        return { ok: false, reason: 'wrong_slot' }
+      }
       if (!(s.expiresAtMs - nowMs > DISPATCH_EXPIRY_MARGIN_MS)) return { ok: false, reason: 'needs_new_code' }
       const client = s.client
-      const op = (async () => fn(client))()
+      // Registered before fn runs, so a switch or dispose that fn itself
+      // triggers synchronously still waits for this call (Codex T251).
+      let began = false
+      const op = Promise.resolve().then(() => {
+        if (!isCurrent(s)) return undefined
+        began = true
+        return fn(client)
+      })
       s.ops.add(op)
       op.then(() => s.ops.delete(op), () => s.ops.delete(op))
       let value
@@ -373,8 +389,19 @@ export function createCounterpartAuth({
       } catch {
         return isCurrent(s) ? { ok: false, reason: 'error' } : { ok: false, reason: 'superseded' }
       }
-      if (!isCurrent(s)) return { ok: false, reason: 'superseded' }
+      if (!began || !isCurrent(s)) return { ok: false, reason: 'superseded' }
       return { ok: true, value }
+    },
+
+    /**
+     * The current slot's verified account and generation, or null. A caller
+     * captures it once and passes it as `expect` to every dispatch.
+     * @returns {{ userId: string, generation: number } | null}
+     */
+    binding() {
+      const s = slot
+      if (disposed || !s || s.retired || s.account.status !== 'verified') return null
+      return { userId: s.account.userId, generation: s.generation }
     },
 
     /**

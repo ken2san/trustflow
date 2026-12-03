@@ -1684,13 +1684,13 @@ describe('S3-3 counterpart credential session', () => {
   const listOk = rows => ({ data: { grants: rows, live_count: rows.length, inactive_omitted: 0 }, error: null, response: new Response(null, { status: 200 }) })
 
   // The real createCounterpartAuth on a stub client, so S3-2's dispatch rules run.
-  async function verifiedCounterpart({ secondsLeft = 3600 } = {}) {
+  async function verifiedCounterpart({ secondsLeft = 3600, userId = CP_USER } = {}) {
     const cpInvoke = vi.fn(async (name, { body }) => {
       if (body.action === 'list') return listOk([])
       if (body.action === 'revoke') return { data: { status: 'revoked' }, error: null, response: new Response(null, { status: 200 }) }
       return created({ grant: cpGrant(), secret: SECRET })
     })
-    const user = { id: CP_USER, email: 'cp@example.com', email_confirmed_at: '2026-11-30T00:00:00Z', is_anonymous: false }
+    const user = { id: userId, email: 'cp@example.com', email_confirmed_at: '2026-11-30T00:00:00Z', is_anonymous: false }
     const client = {
       auth: {
         verifyOtp: async () => ({ data: { user, session: { expires_at: Math.floor(Date.now() / 1000) + secondsLeft } }, error: null }),
@@ -1707,7 +1707,7 @@ describe('S3-3 counterpart credential session', () => {
     auth, contractId: DEAL, invite: CP_INVITE, issuerUserId: CP_USER, markStorage: storage, ...over,
   })
   const actions = cpInvoke => cpInvoke.mock.calls.map(c => c[1].body.action)
-  const record = (storage, issuer = CP_USER) => readMark(DEAL, issuer, storage).record
+  const record = (storage, issuer = CP_USER, kind = 'counterpart_account') => readMark(DEAL, issuer, storage, kind).record
   const body = () => ({ scopes: ['read'], expiresAt: expiry() })
 
   it('runs list, issue and revoke on the counterpart client only, with the invite captured at mount', async () => {
@@ -1802,7 +1802,7 @@ describe('S3-3 counterpart credential session', () => {
     cleanup()
   })
 
-  it('keys the mark by the counterpart account, never the owner', async () => {
+  it('keys the mark by the counterpart account under its own kind, never the owner key', async () => {
     const { auth, cpInvoke } = await verifiedCounterpart()
     const storage = memStorage()
     const { controller, cleanup } = mount(auth, storage)
@@ -1810,9 +1810,67 @@ describe('S3-3 counterpart credential session', () => {
     cpInvoke.mockResolvedValueOnce(httpError(500, { error: 'issue_failed' }))
     await controller.issue(body())
     expect(record(storage)).toMatchObject({ warned: true })
-    expect(record(storage, OWNER_ID)).toBeNull()
-    expect(markKey(DEAL, CP_USER)).toBe(`tf.credentialIssue.v2:${DEAL}:${CP_USER}`)
+    // Not under the owner key, for the counterpart's id or the owner's.
+    expect(record(storage, CP_USER, 'owner_account')).toBeNull()
+    expect(record(storage, OWNER_ID, 'owner_account')).toBeNull()
+    expect(markKey(DEAL, CP_USER, 'counterpart_account')).toBe(`tf.credentialIssue.v2:counterpart:${DEAL}:${CP_USER}`)
     cleanup()
+  })
+
+  it('the same user and deal: a counterpart mount leaves the owner controller and its in-flight mark alone (T251)', async () => {
+    const storage = memStorage()
+    const pendingOwner = deferred()
+    const authClient = { onAuthStateChange: () => ({ data: { subscription: { unsubscribe: () => {} } } }) }
+    const owner = mountCredentialPanelSession({
+      authClient, contractId: DEAL, ownerUserId: OWNER_ID, markStorage: storage,
+      listFn: vi.fn().mockResolvedValue({ grants: [], reason: null, counts: null }),
+      issueFn: () => pendingOwner.promise, revokeFn: vi.fn(),
+    })
+    await flush()
+    const ownerIssue = owner.controller.issue(body())
+    const ownerRecord = readMark(DEAL, OWNER_ID, storage).record
+    expect(ownerRecord.attempt).toBeTruthy()
+
+    // The same account opens its own invite and verifies as the counterpart.
+    const { auth } = await verifiedCounterpart({ userId: OWNER_ID })
+    const cp = mountCounterpartCredentialSession({ auth, contractId: DEAL, invite: CP_INVITE, issuerUserId: OWNER_ID, markStorage: storage })
+    await flush()
+    expect(owner.controller.getState().issuing).toBe(true)
+    expect(readMark(DEAL, OWNER_ID, storage).record).toEqual(ownerRecord)
+    expect(cp.controller.getState().unconfirmedIssue).toBeNull()
+    expect(readMark(DEAL, OWNER_ID, storage, 'counterpart_account').record).toBeNull()
+
+    pendingOwner.resolve({ outcome: 'not_issued', grant: null, token: null, reason: 'not_authorized', limit: null })
+    expect((await ownerIssue).outcome).toBe('not_issued')
+    expect(readMark(DEAL, OWNER_ID, storage).record).toBeNull()
+    cp.cleanup()
+    owner.cleanup()
+  })
+
+  it('a session mounted for one slot sends nothing once the form verifies again, for list, issue or revoke (T251)', async () => {
+    const { auth, cpInvoke } = await verifiedCounterpart()
+    const storage = memStorage()
+    const { controller, cleanup } = mount(auth, storage)
+    await flush()
+    const before = cpInvoke.mock.calls.length
+    // A switch and a new verify on the same form, before React has cleaned up.
+    await auth.switchAccount()
+    expect((await auth.verify('cp@example.com', '123456')).reason).toBeNull()
+    await controller.load()
+    expect(controller.getState().listError).toBeTruthy()
+    const res = await controller.issue(body())
+    expect(res).toMatchObject({ ok: false, outcome: 'not_issued', reason: 'wrong_slot' })
+    expect(record(storage)).toBeNull()
+    expect((await controller.revoke(GRANT_ID)).ok).toBe(false)
+    expect(cpInvoke.mock.calls.length).toBe(before)
+    cleanup()
+  })
+
+  it('mounts nothing when the form has no verified slot or it belongs to another account (T251)', async () => {
+    const { auth } = await verifiedCounterpart()
+    expect(mount(auth, memStorage(), { issuerUserId: OWNER_ID }).controller).toBeNull()
+    await auth.switchAccount()
+    expect(mount(auth, memStorage()).controller).toBeNull()
   })
 
   it('mounts nothing and sends nothing on a missing or malformed argument', async () => {

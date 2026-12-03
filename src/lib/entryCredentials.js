@@ -699,14 +699,14 @@ export function createCredentialSessionController({
   }
 
   const isCurrent = (gen) => active && gen === generation
-  const read = () => readMark(contractId, ownerUserId, markStorage)
+  const read = () => readMark(contractId, ownerUserId, markStorage, issuerKind)
   const write = (record) => {
     writeSeq += 1
-    return writeMark(contractId, ownerUserId, record, markStorage)
+    return writeMark(contractId, ownerUserId, record, markStorage, issuerKind)
   }
   const clear = () => {
     writeSeq += 1
-    return clearMark(contractId, ownerUserId, markStorage)
+    return clearMark(contractId, ownerUserId, markStorage, issuerKind)
   }
   const warningOf = record => (record?.warned ? { at: record.warnAt } : null)
 
@@ -926,7 +926,7 @@ export function createCredentialSessionController({
   const getState = () => state
 
   return {
-    key: `${contractId}:${ownerUserId}`,
+    key: `${issuerKind}:${contractId}:${ownerUserId}`,
     getState,
     start,
     load,
@@ -1073,14 +1073,17 @@ export function mountCredentialPanelSession({
  * account change, switch or dispose (an invite change is a remount by key),
  * which clears a reveal and drops late results.
  *
- * Outcome of a refused dispatch on issue: `needs_new_code` and `not_verified`
- * are refused before the call runs, so nothing was sent (not issued);
+ * Outcome of a refused dispatch on issue: `needs_new_code`, `not_verified` and
+ * `wrong_slot` are refused before the call runs, so nothing was sent (not issued);
  * `superseded` and `error` may come after the call ran, so the outcome is
  * unknown and the issue mark is kept.
  *
  * @returns {{ controller: object|null, cleanup: () => void }} a null
  *   controller (nothing sent) when an argument is missing or malformed.
  */
+// Dispatch refusals that happen before the call runs: nothing was sent.
+const NOT_SENT = new Set(['needs_new_code', 'not_verified', 'wrong_slot'])
+
 export function mountCounterpartCredentialSession({
   auth,
   contractId,
@@ -1089,27 +1092,32 @@ export function mountCounterpartCredentialSession({
   onState,
   markStorage,
 } = {}) {
-  const ok = typeof auth?.dispatch === 'function'
+  const ok = typeof auth?.dispatch === 'function' && typeof auth?.binding === 'function'
     && [contractId, invite, issuerUserId].every(v => typeof v === 'string' && UUID_RE.test(v))
-  if (!ok) return { controller: null, cleanup: () => {} }
+  // Every call is tied to the verified slot this session was mounted for: its
+  // account must be the issuer, and a later slot (another account, or the
+  // same one verified again) is refused before anything is sent (Codex T251).
+  const binding = ok ? auth.binding() : null
+  if (!binding || binding.userId !== issuerUserId) return { controller: null, cleanup: () => {} }
+  const run = fn => auth.dispatch(fn, { expect: binding })
 
   const capturedInvite = invite
   const listFn = async (id) => {
-    const r = await auth.dispatch(client => listCounterpartCredentials({ contractId: id, client }))
+    const r = await run(client => listCounterpartCredentials({ contractId: id, client }))
     return r.ok ? r.value : { grants: null, reason: r.reason, counts: null }
   }
   const issueFn = async ({ scopes, expiresAt }) => {
-    const r = await auth.dispatch(client => issueCounterpartCredential({
+    const r = await run(client => issueCounterpartCredential({
       contractId, invite: capturedInvite, scopes, expiresAt, issuerUserId, client,
     }))
     if (r.ok) return r.value
-    if (r.reason === 'needs_new_code' || r.reason === 'not_verified') {
+    if (NOT_SENT.has(r.reason)) {
       return { outcome: 'not_issued', grant: null, token: null, reason: r.reason, limit: null }
     }
     return { outcome: 'unknown', grant: null, token: null, reason: r.reason, limit: null }
   }
   const revokeFn = async ({ grantId }) => {
-    const r = await auth.dispatch(client => revokeCounterpartCredential({ contractId, grantId, client }))
+    const r = await run(client => revokeCounterpartCredential({ contractId, grantId, client }))
     return r.ok ? r.value : { revoked: false, reason: r.reason }
   }
 

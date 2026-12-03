@@ -15,7 +15,15 @@
 const PREFIX = 'tf.credentialIssue.v2:'
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
-export const markKey = (contractId, issuerId) => `${PREFIX}${contractId}:${issuerId}`
+// The owner key is unchanged from B4, so marks already in a tab stay readable.
+// A counterpart's mark lives under its own key: the same account may hold the
+// owner side of one deal and the counterpart side of another, and the client
+// cannot know the server will refuse both sides on one deal (Codex T251).
+export const markKey = (contractId, issuerId, kind = 'owner_account') => (
+  kind === 'counterpart_account'
+    ? `${PREFIX}counterpart:${contractId}:${issuerId}`
+    : `${PREFIX}${contractId}:${issuerId}`
+)
 
 export function defaultMarkStorage() {
   try {
@@ -51,11 +59,11 @@ function parseRecord(raw) {
  * @returns {{ ok: true, record: null | { warned: boolean, warnAt: string|null, attempt: string|null, attemptAt: string|null } } | { ok: false }}
  *   `ok: false` means the mark could not be read, so the caller must not send.
  */
-export function readMark(contractId, issuerId, storage = defaultMarkStorage()) {
+export function readMark(contractId, issuerId, storage = defaultMarkStorage(), kind = 'owner_account') {
   if (!storage) return { ok: false }
   let raw
   try {
-    raw = storage.getItem(markKey(contractId, issuerId))
+    raw = storage.getItem(markKey(contractId, issuerId, kind))
   } catch {
     return { ok: false }
   }
@@ -64,7 +72,7 @@ export function readMark(contractId, issuerId, storage = defaultMarkStorage()) {
 }
 
 /** Write the record and read it back. Returns false if either step fails. */
-export function writeMark(contractId, issuerId, record, storage = defaultMarkStorage()) {
+export function writeMark(contractId, issuerId, record, storage = defaultMarkStorage(), kind = 'owner_account') {
   if (!storage) return false
   const value = JSON.stringify({
     v: 2,
@@ -73,7 +81,7 @@ export function writeMark(contractId, issuerId, record, storage = defaultMarkSto
     attempt: record.attempt,
     attemptAt: record.attemptAt,
   })
-  const key = markKey(contractId, issuerId)
+  const key = markKey(contractId, issuerId, kind)
   try {
     storage.setItem(key, value)
     return storage.getItem(key) === value
@@ -83,9 +91,9 @@ export function writeMark(contractId, issuerId, record, storage = defaultMarkSto
 }
 
 /** Remove the record and confirm it is gone. */
-export function clearMark(contractId, issuerId, storage = defaultMarkStorage()) {
+export function clearMark(contractId, issuerId, storage = defaultMarkStorage(), kind = 'owner_account') {
   if (!storage) return false
-  const key = markKey(contractId, issuerId)
+  const key = markKey(contractId, issuerId, kind)
   try {
     storage.removeItem(key)
     return storage.getItem(key) === null
