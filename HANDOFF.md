@@ -1391,3 +1391,10 @@ Kept as constraints, not stories.
      - Found and fixed in testing: when both the final check and the cleanup `rm` failed, `set -e` exited silently. The `rm` is now `|| true`, and `left()` reports the state.
   2. **Every job is accounted for.** New required input `REVIEWED` (distinct jobs whose full command was read) must equal `N`. 1-b has a checklist: fewer rows than `n_jobs`, or a truncated, unreadable or blank command, means STOP.
   - **Behavior tests** (bash 3.2, shims, stub entry): 9 refusals, the staging failure, a failed first publish of `.ok`, a failed final `mv` after `.ok` is published (4-pre exits 90 on the mismatch; a 1-c re-run refuses), a failed final check with working cleanup, and a failed final check with failing cleanup (PASS reported as on disk; 4-pre exits 90). The happy path passes, the real `onec_check` accepts the result, and all blocks pass `bash -n`. Report `.ada/claude-report-371.md`.
+- 2026-12-03 T372 (Claude, docs only): fixed Codex T277's one must-fix in `.ada/b5-kenji-tonight.md` (not in git). In 1-c the signed rename is now the commit point.
+  - Every fallible check runs before it, while the canonical file is still unsigned: the staged bytes, exactly one `verdict|PASS|kenji` in the staged file, and the published `.ok` (its content, and that its hash matches the staged file). A failed `.ok` check removes the `.ok` (`|| true`) and STOPs with `left()`'s state, which is still unsigned.
+  - After the same-directory `mv` of the signed file, the block only prints `1C OK`; there is no later check or STOP.
+  - Shim tests (bash 3.2): 18 cases, including the `.ok` verification failing (with and without its removal failing) and the final `mv` failing after `.ok` is published. No failing run leaves a PASS on disk.
+    - The only STOP alongside a PASS is a second 1-c run after a successful one, refusing with "a verdict is already there". That PASS was committed by the earlier `1C OK`.
+    - Damaging the file after the commit gives `1C OK`, and 4-pre then refuses on the mismatch.
+  - The real `onec_check` accepts the happy file, and all four blocks pass `bash -n`. Report `.ada/claude-report-372.md`.
