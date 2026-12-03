@@ -54,17 +54,6 @@ q() {   # $1 application_name; $2 dbname or ''; the rest go to psql
   "${B5_PSQL[@]}" "$(conninfo "$app" "$db")" -X -w -q -At -v ON_ERROR_STOP=1 "$@"
 }
 
-# A command with a wall-clock limit; 124 if it had to be ended.
-with_deadline() {   # $1 seconds, rest: the command
-  local secs=$1; shift
-  "$@" & local pid=$! n=0
-  while kill -0 "$pid" 2>/dev/null; do
-    (( n >= secs * 5 )) && { kill -TERM "$pid" 2>/dev/null; sleep 2; kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 124; }
-    sleep 0.2; n=$((n + 1))
-  done
-  wait "$pid"
-}
-
 start_run() {
   B5_TAG="b5-apply-$(uuidgen | tr 'A-Z' 'a-z')"
   B5_RUN_DIR="$B5_RUN_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-$B5_TAG"
@@ -127,6 +116,7 @@ onec_records() {
     [[ $pre == f ]] || stop "1c: pg_cron is preloaded but cron.database_name is empty"
     echo "cron|not-loaded"; return
   fi
+  [[ $cron_db =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || stop "1c: cron.database_name is not a plain database name"
   echo "cron_db|$cron_db"
   ext=$(q b5-script "$cron_db" -c "select coalesce((select extversion from pg_extension where extname = 'pg_cron'), '')") || stop "1c: cannot read $cron_db"
   [[ -n $ext ]] || stop "1c: pg_cron is loaded but its extension is absent in $cron_db"
@@ -140,7 +130,9 @@ onec_records() {
       then 'PASS' else 'FAIL' end from pg_class c join pg_roles r on r.rolname = current_user where c.oid = 'cron.job'::regclass") \
     || stop "1c: cannot read the visibility row"
   [[ $v == "$B5_USER|PASS" ]] || stop "1c: no PASS visibility for $B5_USER ($v)"
-  echo "vis|$v"
+  # The role is checked above; the record carries only the verdict, so an
+  # admin's evidence taken as another role compares equal (Codex T266).
+  echo "vis|PASS"
   jobs=$(q b5-script "$cron_db" -c "select concat_ws('|', 'job', jobid, username, database, nodename, nodeport, schedule,
       encode(sha256(convert_to(command, 'UTF8')), 'hex')) from cron.job where active") || stop "1c: cannot list the jobs"
   [[ -n $jobs ]] && printf '%s\n' "$jobs" | LC_ALL=C sort
@@ -156,23 +148,51 @@ onec_check() {   # $1 the step 1 evidence file
   taken=$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$taken" +%s 2>/dev/null || date -u -d "$taken" +%s 2>/dev/null || echo 0)
   now=$(date -u +%s)
   (( taken > 0 && taken <= now && now - taken <= B5_EVIDENCE_MAX_AGE )) || stop "1c: the evidence is not from the last 24 h"
-  grep -qE '^verdict\|PASS\|[^|]+$' "$1" || stop "1c: the evidence has no admin PASS verdict"
-  cmp -s <(grep -v -e '^#' -e '^target|' -e '^taken|' -e '^verdict|' "$1" | LC_ALL=C sort) <(LC_ALL=C sort "$B5_RUN_DIR/1c.records") \
-    || stop "1c: differs from the step 1 evidence"
+  [[ $(grep -c '^verdict|' "$1") == 1 ]] && grep -qE '^verdict\|PASS\|[^|]+$' "$1" || stop "1c: the evidence needs exactly one admin PASS verdict"
+  # Visibility, checked on each side on its own: one PASS when pg_cron is
+  # there, none when it is not loaded.
+  local want_vis=0; grep -q '^cron_db|' "$B5_RUN_DIR/1c.records" && want_vis=1
+  [[ $(grep -c '^vis|' "$B5_RUN_DIR/1c.records") == "$want_vis" ]] || stop "1c: my visibility check is not exactly one PASS"
+  [[ $(grep -c '^vis|' "$1") == "$want_vis" ]] || stop "1c: the evidence does not carry exactly one visibility row"
+  (( want_vis == 0 )) || grep -qE '^vis\|([^|]+\|)?PASS$' "$1" || stop "1c: the evidence's visibility row is not PASS"
+  cmp -s <(grep -v -e '^#' -e '^target|' -e '^taken|' -e '^verdict|' "$1" | sed -E 's/^vis\|([^|]+\|)?PASS$/vis|PASS/' | LC_ALL=C sort) \
+         <(LC_ALL=C sort "$B5_RUN_DIR/1c.records") || stop "1c: differs from the step 1 evidence"
   log "4-pre: 1c matches the step 1 evidence"
+}
+
+# A psql run in the background as itself (its real pid and start time are
+# recorded), with a deadline; its end is recorded only when our wait returns.
+tracked_psql() {   # $1 key, $2 application_name, $3 seconds; rest: psql args; stdin passes through
+  local key=$1 app=$2 secs=$3 pid rc=0 n=0; shift 3
+  "${B5_PSQL[@]}" "$(conninfo "$app")" -X -w -q -At -v ON_ERROR_STOP=1 "$@" &
+  pid=$!
+  record "${key}_pid" "$pid|$(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ')"
+  while kill -0 "$pid" 2>/dev/null && (( n < secs * 5 )); do sleep 0.2; n=$((n + 1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true; sleep 2; kill -KILL "$pid" 2>/dev/null || true; rc=124
+  fi
+  wait "$pid" || { (( rc == 124 )) || rc=$?; }
+  record "${key}_exit" "$rc $(date -u +%FT%TZ)"
+  return "$rc"
+}
+
+# The state 3b must leave: the pre snapshot with only the issue function's
+# service_role EXECUTE gone (its definition, owner and other ACL entries kept).
+expected_post_revoke() {
+  sed -E '/^issue\|/{ s/,service_role:EXECUTE:false//; s/\|service_role:EXECUTE:false,/|/; s/service_role=true\/false/service_role=false\/false/; }' "$B5_RUN_DIR/pre.snapshot"
 }
 
 revoke() {
   log "3b: revoke EXECUTE on issue from service_role"
-  record revoke_started "$(date -u +%FT%TZ)"
-  if ! with_deadline 30 q b5-script '' -c "revoke execute on function $B5_ISSUE from service_role"; then
+  local tag; tag="b5-revoke-$(uuidgen | tr 'A-Z' 'a-z')"
+  record revoke_tag "$tag"
+  if ! tracked_psql revoke "$tag" 30 -c "revoke execute on function $B5_ISSUE from service_role"; then
     record revoke_unknown "$(date -u +%FT%TZ)"
     stop "UNKNOWN: 3b did not confirm; nothing more runs until the revoked state is compared (after RUN_DIR)" 3
   fi
   record revoked "$(date -u +%FT%TZ)"
-  local x; x=$(q b5-script '' -c "select has_function_privilege('service_role', '$B5_ISSUE', 'EXECUTE')") || stop "UNKNOWN: cannot read EXECUTE after 3b" 3
-  [[ $x == f ]] || stop "EXECUTE still granted after 3b"
   snapshot > "$B5_RUN_DIR/post-revoke.snapshot" || stop "UNKNOWN: cannot read the post-revoke snapshot" 3
+  cmp -s <(expected_post_revoke) "$B5_RUN_DIR/post-revoke.snapshot" || stop "UNKNOWN: 3b left more than the intended change" 3
 }
 
 # 0 visible, 1 not, 2 the query failed.
@@ -241,7 +261,7 @@ judge() {   # $1 normal|abnormal
     stop "OUTCOME applied: a new resume approval is needed for step 5" 2
   elif [[ -f $B5_RUN_DIR/post-revoke.snapshot ]] && cmp -s "$B5_RUN_DIR/post-revoke.snapshot" "$B5_RUN_DIR/after.snapshot"; then
     record outcome unapplied
-    stop "OUTCOME unapplied: re-run (re-gated) or RB-Grant, each its own approval" 2
+    stop "OUTCOME unapplied: B5 stops here; the only next step is RB-Grant under its own Kenji OK (no retry)" 2
   else
     record outcome mixed
     stop "OUTCOME mixed: touch nothing, escalate" 2
@@ -341,7 +361,7 @@ apply() {
   local raw; raw=$(mktemp "$B5_RUN_DIR/.raw.XXXXXX")
   "${B5_PSQL[@]}" "$(conninfo "$B5_TAG")" -X -w -1 -q -v ON_ERROR_STOP=1 -f - < "$B5_RUN_DIR/apply.sql" > "$raw" 2>&1 &
   local pid=$!
-  record psql_pid "$pid|$(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ')"
+  record apply_pid "$pid|$(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ')"
   local rc=0 lost='' why deadline=$((SECONDS + B5_APPLY_TIMEOUT))
   while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do
     [[ -z $lost ]] && { why=$(monitor_sound) || lost=$why; }
@@ -352,7 +372,7 @@ apply() {
     kill -TERM "$pid" 2>/dev/null || true; sleep 5; kill -KILL "$pid" 2>/dev/null || true
   fi
   wait "$pid" || rc=$?
-  record psql_exit "$rc $(date -u +%FT%TZ)"
+  record apply_exit "$rc $(date -u +%FT%TZ)"
   apply_facts "$raw"
   [[ -z $lost ]] && { why=$(monitor_sound) || lost=$why; }
   if [[ -n $lost ]]; then
@@ -372,11 +392,11 @@ apply() {
   fi
 }
 
-# Has the run's psql ended? 0 ended (proven), 1 alive, 2 unknown.
-psql_ended() {
-  [[ -n $(rec psql_exit) ]] && return 0   # this run's own wait returned
+# Has the run's psql for $1 (apply|revoke) ended? 0 ended (proven), 1 alive, 2 unknown.
+proc_ended() {
+  [[ -n $(rec "${1}_exit") ]] && return 0   # this run's own wait returned
   local p pid start now err
-  p=$(rec psql_pid); pid=${p%%|*}; start=${p#*|}
+  p=$(rec "${1}_pid"); pid=${p%%|*}; start=${p#*|}
   [[ $pid =~ ^[0-9]+$ && -n $start ]] || return 2
   if err=$(kill -0 "$pid" 2>&1); then
     now=$(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ') || return 2
@@ -420,9 +440,9 @@ candidates_gone() {   # $1 seconds to wait
 }
 
 after_abnormal() {
-  local e=0; psql_ended || e=$?
+  local e=0; proc_ended apply || e=$?
   (( e == 0 )) || { (( e == 1 )) && stop "UNKNOWN: the run's psql is still alive" 3; stop "UNKNOWN: the psql's end cannot be proven" 3; }
-  record psql_ended "$(date -u +%FT%TZ)"
+  record apply_ended "$(date -u +%FT%TZ)"
   log "after: the run's psql has ended"
   local g=0; candidates_gone 180 || g=$?
   stop_monitor
@@ -431,15 +451,35 @@ after_abnormal() {
   judge abnormal
 }
 
-# After a 3b that did not confirm: what did it leave? Nothing else runs.
+# After a 3b that did not confirm: prove the REVOKE's psql has ended and
+# nothing of it remains, then compare a new snapshot with the pre state and
+# the exact post-revoke state. Nothing else runs.
 compare_revoke() {
+  local e=0 tag left prep deadline=$((SECONDS + 180)) v
+  proc_ended revoke || e=$?
+  (( e == 0 )) || { (( e == 1 )) && stop "UNKNOWN: the original REVOKE's psql is still alive" 3; stop "UNKNOWN: the REVOKE's end cannot be proven" 3; }
+  record revoke_ended "$(date -u +%FT%TZ)"
+  tag=$(rec revoke_tag); [[ -n $tag ]] || stop "UNKNOWN: no REVOKE tag recorded" 3
+  while :; do
+    v=0; visible || v=$?
+    (( v == 0 )) || stop "UNKNOWN: monitoring visibility not proven" 3
+    left=$(q b5-monitor '' -c "select pid || '|' || backend_start from pg_stat_activity where application_name = '$tag'") \
+      || stop "UNKNOWN: cannot read the backends" 3
+    [[ -z $left ]] && break
+    log "REVOKE backend still present: $(tr '\n' ';' <<< "$left")"
+    (( SECONDS < deadline )) || stop "UNKNOWN: the REVOKE's backend is still present; ending it needs Kenji's separate approval" 3
+    sleep 15
+  done
+  prep=$(q b5-monitor '' -c "select coalesce(string_agg(gid, ','), '') from pg_prepared_xacts where database = current_database()") \
+    || stop "UNKNOWN: cannot read prepared transactions" 3
+  [[ -z $prep ]] || stop "UNKNOWN: prepared transaction(s) exist" 3
+  record revoke_candidates_gone "$(date -u +%FT%TZ)"
   snapshot > "$B5_RUN_DIR/after-revoke.snapshot" || stop "UNKNOWN: cannot read the state" 3
   if cmp -s "$B5_RUN_DIR/pre.snapshot" "$B5_RUN_DIR/after-revoke.snapshot"; then
-    record outcome revoke_unapplied; stop "3b OUTCOME unapplied: nothing changed; a re-run needs Kenji's approval" 2
+    record outcome revoke_unapplied; stop "3b OUTCOME unapplied: nothing changed; B5 may start again only under a new Kenji OK" 2
   fi
-  local x; x=$(q b5-script '' -c "select has_function_privilege('service_role', '$B5_ISSUE', 'EXECUTE')") || stop "UNKNOWN: cannot read EXECUTE" 3
-  if [[ $x == f ]] && cmp -s <(grep -v '^issue|' "$B5_RUN_DIR/pre.snapshot") <(grep -v '^issue|' "$B5_RUN_DIR/after-revoke.snapshot"); then
-    record outcome revoke_applied; stop "3b OUTCOME applied: EXECUTE revoked, nothing else changed; continuing needs Kenji's approval" 2
+  if cmp -s <(expected_post_revoke) "$B5_RUN_DIR/after-revoke.snapshot"; then
+    record outcome revoke_applied; stop "3b OUTCOME applied: only service_role's EXECUTE on issue is gone; RB-Grant or continuing each need Kenji's OK" 2
   fi
   record outcome revoke_mixed; stop "3b OUTCOME mixed: touch nothing, escalate" 2
 }
@@ -451,10 +491,13 @@ resume_after() {   # $1 run dir
   [[ $(rec entry) == "$B5_ENTRY" && $(rec target) == "$B5_TARGET" && $(rec pin) == "$B5_PIN" \
      && $(rec migration) == "$B5_MIGRATION $B5_MIGRATION_SHA256" && -n $(rec tag) ]] \
     || stop "UNKNOWN: the run record is not this entry's run (target, pin, migration, tag)" 3
+  [[ $(rec ca_sha256) == "$B5_CA_SHA256" ]] || stop "the run record's CA is not the pinned one" 3
+  [[ $(shasum -a 256 "$B5_CA" | cut -d' ' -f1) == "$B5_CA_SHA256" ]] || stop "the CA file is not the pinned one" 3
   log "after: re-checking run $(rec tag)"
   session_check
-  if [[ -n $(rec revoke_unknown) ]]; then compare_revoke; fi
-  [[ -n $(rec psql_pid) ]] || stop "UNKNOWN: the run never recorded its psql; nothing to judge" 3
+  # 3b unconfirmed, whether the run said so or died before it could.
+  if [[ -n $(rec revoke_unknown) || ( -n $(rec revoke_pid) && -z $(rec revoked) ) ]]; then compare_revoke; fi
+  [[ -n $(rec apply_pid) ]] || stop "UNKNOWN: the run never recorded its apply psql; nothing to judge" 3
   grep -q '^monitor_lost|' "$B5_RUN_DIR/record" && log "after: this run lost monitoring; re-proving from new connections"
   after_abnormal
 }
