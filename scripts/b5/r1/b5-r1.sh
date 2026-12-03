@@ -27,9 +27,9 @@ readonly B5_PSQL=(docker run --rm -i --init --network host -e PGPASSWORD -v "$B5
 readonly B5_EXTRA_KNOWN_APPS=",'pg_isready'" B5_KEEP_RAW=1
 export PGPASSWORD=postgres   # the local stack's fixed development password
 source "$R1_REPO/scripts/b5/b5-core.sh"
-# R1 only: B5_R1_HOOK names a pause point; the entry waits there for hook-go.
+# R1 only: B5_R1_HOOK lists pause points (space-separated); each waits for hook-go.
 b5_hook() {
-  [[ ${B5_R1_HOOK:-} == "$1" ]] || return 0
+  [[ " ${B5_R1_HOOK:-} " == *" $1 "* ]] || return 0
   log "hook $1: waiting"
   until [[ -e $B5_R1_DIR/hook-go ]]; do sleep 0.2; done
 }

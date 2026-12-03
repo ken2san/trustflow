@@ -2,7 +2,7 @@
 # R1 cases for B5 option A (local Docker only): the write is psql -1 on the
 # verify-full definition. Each case exits nonzero on any wrong exit code,
 # SQLSTATE, outcome, readback or tag.
-#   r1-cases.sh vf|a|bc|d|1c|e|hi|col|f|h1|h2|h3|3b|3b-alive|3b-drop|3b-mismatch|3c-stop|launch-gap|run-alive
+#   r1-cases.sh vf|a|bc|d|1c|e|hi|col|f|h1|h2|h3|3b|3b-alive|3b-drop|3b-mismatch|3c-stop|launch-gap|run-alive|child-gap
 # Needs the b5-r1 stack running; r1_relay starts the relay on 127.0.0.1:54399.
 set -uo pipefail
 source "$(dirname "$0")/r1-lib.sh"
@@ -377,9 +377,8 @@ h1|h2|h3)  # Interrupted apply: h1 kills psql while it waits on the lock; h2 dro
   grep -q '^revoke_ended|' "$run/record" && grep -q '^revoke_candidates_gone|' "$run/record" || fail "the end was not proven before comparing"
   pass "the REVOKE's end and its backend's end proven before the comparison"
   ;;
-launch-gap)  # The entry dies between psql's launch and its pid record. after must
-             # never take the 3b-only path: UNKNOWN while the orphaned psql lives,
-             # then the apply's own verdict.
+launch-gap)  # The entry dies between psql's launch and its pid record: after
+             # never classifies (T269 option a), before or after the orphan commits.
   r1_reset; r1_caps
   ev=$(r1_evidence)
   B5_R1_HOOK=after_apply_launch start_bg preflight evidence="$ev" revoke gate wait="$GO" apply
@@ -391,14 +390,14 @@ launch-gap)  # The entry dies between psql's launch and its pid record. after mu
   [[ -n $(rec "$RUN" apply_launch_intent) && -z $(rec "$RUN" apply_pid) && -z $(rec "$RUN" runner_exit) ]] || fail "not the launch gap"
   pass "entry killed after the launch, before apply_pid was recorded"
   entry after="$RUN"; rc=$?
-  expect_exit "$rc" 3 "after while the orphaned apply psql waits on the lock"
-  grep -qE 'STOP: UNKNOWN: (a process of this run.s apply is still alive|a backend of this run is still present)' "$RUN/run.log" || fail "not stopped on the live apply"
-  [[ -z $(rec "$RUN" outcome) ]] || fail "an outcome was judged"; pass "UNKNOWN, nothing judged, no 3b verdict"
+  expect_exit "$rc" 3 "after while the orphaned apply waits"; expect_stop "$RUN" "UNKNOWN: the apply was launched without a recorded identity"
   r1_send holder "commit;"; r1_close holder
   for _ in $(seq 60); do pgrep -f "application_name=$(rec "$RUN" tag) " > /dev/null || break; sleep 0.5; done
   pkill -f 'application_name=b5-monitor ' 2>/dev/null; sleep 1   # the dead entry's orphaned monitor
+  [[ $(history_has 20261201120000) == 1 ]] || fail "the orphan did not commit"; pass "the orphan committed after the parent died"
   entry after="$RUN"; rc=$?
-  expect_exit "$rc" 2 "after once the orphaned apply has ended"; expect_outcome "$RUN" applied
+  expect_exit "$rc" 3 "after once the orphan has committed"
+  [[ -z $(rec "$RUN" outcome) ]] || fail "an outcome was judged"; pass "still UNKNOWN: no automatic verdict, Kenji decides"
   ;;
 run-alive)  # after while the original run is still alive must be UNKNOWN.
   r1_reset; r1_caps
@@ -412,6 +411,33 @@ run-alive)  # after while the original run is still alive must be UNKNOWN.
   touch "$B5_R1_DIR/hook-go"
   wait $BG; rc=$?
   expect_exit "$rc" 0 "the original run, once released"; expect_outcome "$RUN" applied
+  ;;
+child-gap)  # The parent dies after the child exists but before the child execs
+            # psql: no tag in any argv, no DB connection. after must not classify;
+            # released, the child would still write, which is why.
+  r1_reset; r1_caps
+  ev=$(r1_evidence)
+  B5_R1_HOOK="after_apply_launch child_pre_exec" start_bg preflight evidence="$ev" revoke gate apply
+  wait_log "$RUN" 'hook child_pre_exec: waiting'
+  wait_log "$RUN" 'hook after_apply_launch: waiting'
+  tag=$(rec "$RUN" tag)
+  kill -KILL "$BG"; wait "$BG" 2>/dev/null
+  [[ -n $(rec "$RUN" apply_launch_intent) && -z $(rec "$RUN" apply_pid) ]] || fail "not the child gap"
+  pgrep -f "application_name=$tag " > /dev/null && fail "the tag is already in an argv"
+  [[ $(admin -c "select count(*) from pg_stat_activity where application_name = '$tag'") == 0 ]] || fail "already connected"
+  pass "parent killed; the child exists, no tag in any argv, no DB connection"
+  entry after="$RUN"; rc=$?
+  expect_exit "$rc" 3 "after in the child gap"; expect_stop "$RUN" "UNKNOWN: the apply was launched without a recorded identity"
+  [[ -z $(rec "$RUN" outcome) ]] || fail "an outcome was judged"; pass "no verdict"
+  touch "$B5_R1_DIR/hook-go"
+  for _ in $(seq 60); do [[ $(history_has 20261201120000) == 1 ]] && break; sleep 0.5; done
+  [[ $(history_has 20261201120000) == 1 ]] || fail "the released child did not write"
+  pass "released, the orphaned child exec'd psql and committed: classifying would have been wrong"
+  for _ in $(seq 60); do pgrep -f "application_name=$tag " > /dev/null || break; sleep 0.5; done
+  pkill -f 'application_name=b5-monitor ' 2>/dev/null; sleep 1
+  entry after="$RUN"; rc=$?
+  expect_exit "$rc" 3 "after once the child has written"
+  [[ -z $(rec "$RUN" outcome) ]] || fail "an outcome was judged"; pass "still UNKNOWN: Kenji decides"
   ;;
 *) echo "unknown case"; exit 64 ;;
 esac

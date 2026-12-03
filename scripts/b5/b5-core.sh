@@ -382,7 +382,10 @@ apply() {
   local raw; raw=$(mktemp "$B5_RUN_DIR/.raw.XXXXXX")
   # From here on, after treats this run as one that may have written.
   record apply_launch_intent "$(date -u +%FT%TZ)"
-  "${B5_PSQL[@]}" "$(conninfo "$B5_TAG")" -X -w -1 -q -v ON_ERROR_STOP=1 -f - < "$B5_RUN_DIR/apply.sql" > "$raw" 2>&1 &
+  # The child keeps its pid and start time through exec, so apply_pid names
+  # psql itself once recorded.
+  { b5_hook child_pre_exec; exec "${B5_PSQL[@]}" "$(conninfo "$B5_TAG")" -X -w -1 -q -v ON_ERROR_STOP=1 -f -; } \
+    < "$B5_RUN_DIR/apply.sql" > "$raw" 2>&1 &
   local pid=$!
   b5_hook after_apply_launch
   record apply_pid "$pid|$(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ')"
@@ -478,13 +481,9 @@ after_abnormal() {
     proc_ended apply || e=$?
     (( e == 0 )) || { (( e == 1 )) && stop "UNKNOWN: the run's psql is still alive" 3; stop "UNKNOWN: the psql's end cannot be proven" 3; }
   else
-    # Launched before its pid was recorded: only a dead runner plus no process
-    # carrying the tag proves no psql of this run can still connect.
-    if [[ -z $(rec runner_exit) ]]; then
-      local r=0; proc_ended runner || r=$?
-      (( r == 0 )) || stop "UNKNOWN: the apply psql's pid was never recorded and the run's end is not proven" 3
-    fi
-    log "after: the apply was launched without a recorded pid; checking by its tag"
+    # Launched, but its identity was never recorded: the child may not even
+    # carry the tag yet, so nothing here can prove it will never write (T269).
+    stop "UNKNOWN: the apply was launched without a recorded identity; no automatic verdict, Kenji decides" 3
   fi
   e=0; tag_process_gone "$(rec tag)" || e=$?
   (( e == 0 )) || { (( e == 1 )) && stop "UNKNOWN: a process of this run's apply is still alive" 3; stop "UNKNOWN: cannot search the processes for this run's tag" 3; }
