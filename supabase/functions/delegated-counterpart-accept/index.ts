@@ -29,9 +29,12 @@
 // 201 accepted / 200 replayed (the authorized receipt, same intent only);
 // 400 invalid_body / authority_is_server_derived / invalid_counterparty_name;
 // 405; 409 terms_check_unsupported / terms_changed / intent_mismatch /
-// contract_changed; 410 expired (an unconsumed invite, only after the grant is
-// authorized); 403 delegation_refused for every authorization refusal and every
-// receipt not_found (no oracle); 503 delegated_accept_unavailable (route off,
+// contract_changed; 403 delegation_refused for every authorization refusal,
+// every receipt not_found (no oracle) and every expiry. No 410: the reviewed
+// SQL cannot establish an UNUSED-INVITE expiry specifically under its locks
+// (the writer's 'expired' also names a grant's expiry, a receipt miss has
+// several causes, and the pre-read is unlocked), so an expired invite is not
+// told apart (Codex R11-5 NO-GO 2); 503 delegated_accept_unavailable (route off,
 // gate closed, RPC absent); 500 internal_error. Neither success shape carries a
 // guest capability (D2). Log lines carry a fixed reason and validated ids only.
 
@@ -107,19 +110,33 @@ Deno.serve(async (req: Request) => {
       error?.code === 'PGRST202' ? (log('error', { delegated_accept_fault: 'rpc_missing', contract_id: contractId }), unavailable())
         : fault('rpc_error')
 
-    // The authorized receipt: for a consumed invite, a retry, or an expired one.
-    const receipt = async (expiredInvite: boolean): Promise<Response> => {
+    // The authorized receipt: for a consumed invite, a retry, or an invite the
+    // unlocked pre-read saw as expired (it may have been accepted since).
+    const receipt = async (): Promise<Response> => {
       const { data, error } = await admin.rpc('counterpart_accept_receipt', {
         p_invite_token: invite, p_credential_id: delegation.credentialId, p_secret_hash: delegation.secretHash,
         p_shown_terms_digest: digest, p_counterparty_name: counterpartyName,
       })
       if (error) return rpcError(error)
       const status = data?.status
-      if (status === 'replayed') return json({ status: 'replayed', contract_id: contractId, event: data.event }, 200)
+      if (status === 'replayed') {
+        // The contract id comes from the validated receipt event, never from a
+        // pre-read (which, for a used invite, never read the contract).
+        const ev = data?.event
+        if (!ev || typeof ev !== 'object' || Array.isArray(ev)
+            || typeof ev.contract_id !== 'string' || !UUID.test(ev.contract_id)
+            || typeof ev.id !== 'string' || !UUID.test(ev.id)
+            || ev.type !== 'dod.consent_recorded' || ev.hash_version !== 5
+            || ev.issuer_kind !== 'counterpart_account' || ev.credential_id !== delegation.credentialId
+            || ev.idempotency_key !== `acceptance:${ev.contract_id}`
+            || (contractId !== null && ev.contract_id !== contractId)) {
+          return fault('receipt_shape')
+        }
+        contractId = ev.contract_id
+        return json({ status: 'replayed', contract_id: ev.contract_id, event: ev }, 200)
+      }
       if (status === 'intent_mismatch') return json({ error: 'intent_mismatch' }, 409)
       if (GATE_STATES.has(status)) return unavailable()
-      // Authorized, but this invite was never consumed: it expired unused.
-      if (status === 'not_found' && expiredInvite) return json({ error: 'expired' }, 410)
       if (AUTHORIZATION_REFUSALS.has(status)) return refuse(status)
       return fault('unexpected_receipt_status')
     }
@@ -129,8 +146,7 @@ Deno.serve(async (req: Request) => {
       if (contextError) return rpcError(contextError)
       // Never a public answer on its own (Codex T281 H1): a used or expired
       // invite goes to the authorized receipt; an unknown one is a refusal.
-      if (context?.status === 'already_used') return await receipt(false)
-      if (context?.status === 'expired') return await receipt(true)
+      if (context?.status === 'already_used' || context?.status === 'expired') return await receipt()
       if (context?.status !== 'ok') return refuse('invite_unknown')
       const contract = context.contract as Record<string, unknown>
       contractId = typeof contract?.id === 'string' && UUID.test(contract.id) ? contract.id : null
@@ -165,7 +181,7 @@ Deno.serve(async (req: Request) => {
       if (error) return rpcError(error)
       const status = data?.status
       if (status === 'accepted') return json({ status: 'accepted', contract_id: contractId, event: data.event }, 201)
-      if (status === 'already_used') return await receipt(false)
+      if (status === 'already_used') return await receipt()
       if (status === 'terms_changed') return json({ error: 'terms_changed' }, 409)
       if (RETRYABLE.has(status)) continue
       if (GATE_STATES.has(status)) return unavailable()

@@ -217,10 +217,22 @@ describe('delegated-counterpart-accept: the accept', () => {
   })
 })
 
-describe('delegated-counterpart-accept: the authorized receipt (Codex T281 H1)', () => {
-  it('writer already_used -> receipt: replayed 200, intent_mismatch 409, not_found 403', async () => {
+describe('delegated-counterpart-accept: the authorized receipt (Codex T281 H1, R11-5 NO-GO)', () => {
+  // A stored acceptance as counterpart_accept_receipt returns it (to_jsonb of the row).
+  const EVENT_ID = 'eeeeeeee-0000-4000-8000-000000000001'
+  const storedEvent = (over = {}) => ({
+    id: EVENT_ID, type: 'dod.consent_recorded', contract_id: CONTRACT_ID, actor_id: ISSUER, hash_version: 5,
+    credential_id: GRANT_ID, issuer_kind: 'counterpart_account', idempotency_key: `acceptance:${CONTRACT_ID}`,
+    prev_event_hash: 'GENESIS', event_hash: 'a'.repeat(64), payload_hash: 'b'.repeat(64), agreement_hash: 'c'.repeat(64),
+    dod_hash: 'd'.repeat(64), created_at: '2026-12-09T10:00:00.000Z', payload: { _actor_role: 'counterpart_account' },
+    ...over,
+  })
+  const replayed = (ev = storedEvent()) => ok({ status: 'replayed', event: ev })
+  const fullReplay = { status: 200, body: { status: 'replayed', contract_id: CONTRACT_ID, event: storedEvent() } }
+
+  it('writer already_used -> receipt: the complete replay, intent_mismatch 409, not_found 403', async () => {
     for (const [r, want] of [
-      [ok({ status: 'replayed', event: { id: 'e1' } }), { status: 200, body: { status: 'replayed', contract_id: CONTRACT_ID, event: { id: 'e1' } } }],
+      [replayed(), fullReplay],
       [ok({ status: 'intent_mismatch' }), { status: 409, body: { error: 'intent_mismatch' } }],
       [ok({ status: 'not_found' }), { status: 403, body: { error: 'delegation_refused' } }],
     ]) {
@@ -235,26 +247,64 @@ describe('delegated-counterpart-accept: the authorized receipt (Codex T281 H1)',
     }
   })
 
-  it('a used invite in the pre-read never answers on its own: it goes to the authorized receipt', async () => {
+  it('a used invite in the pre-read goes to the authorized receipt; the replay names the contract from the event', async () => {
+    // No contract was read on this path: the id can only come from the validated event.
     answer('invite_acceptance_context', ok({ status: 'already_used' }))
-    answer('counterpart_accept_receipt', ok({ status: 'replayed', event: { id: 'e1' } }))
-    expect((await reply(await post(accept))).status).toBe(200)
+    answer('counterpart_accept_receipt', replayed())
+    expect(await reply(await post(accept))).toEqual(fullReplay)
     expect(calls('accept_invitation_delegated')).toEqual([])
+    expect(state.fromTables).toEqual([])
     answer('invite_acceptance_context', ok({ status: 'already_used' }))
     answer('counterpart_accept_receipt', ok({ status: 'secret_mismatch' }))
     expect(await reply(await post(accept))).toEqual({ status: 403, body: { error: 'delegation_refused' } })
   })
 
-  it('an expired invite is 410 only after the grant is authorized', async () => {
+  it('a receipt event that is not this grant\'s counterpart acceptance is a fault, never a 200', async () => {
+    const OTHER = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2'
+    for (const [label, ev] of [
+      ['no event', null],
+      ['array', []],
+      ['bad contract id', storedEvent({ contract_id: 'x' })],
+      ['bad event id', storedEvent({ id: 'x' })],
+      ['other type', storedEvent({ type: 'performance.asserted' })],
+      ['legacy version', storedEvent({ hash_version: 4 })],
+      ['owner kind', storedEvent({ issuer_kind: 'owner_account' })],
+      ['another grant', storedEvent({ credential_id: 'cccccccc-0000-4000-8000-000000000002' })],
+      ['key of another deal', storedEvent({ idempotency_key: `acceptance:${OTHER}` })],
+    ]) {
+      answer('invite_acceptance_context', ok({ status: 'already_used' }))
+      answer('counterpart_accept_receipt', replayed(ev))
+      expect(await reply(await post(accept)), label).toEqual({ status: 500, body: { error: 'internal_error' } })
+    }
+    // Where a contract was read, the event must name that same contract.
+    answer('invite_acceptance_context', ok(CONTEXT))
+    answer('accept_invitation_delegated', ok({ status: 'already_used' }))
+    answer('counterpart_accept_receipt', replayed(storedEvent({ contract_id: OTHER, idempotency_key: `acceptance:${OTHER}` })))
+    expect(await reply(await post(accept))).toEqual({ status: 500, body: { error: 'internal_error' } })
+    expect(logs.join('\n')).toContain('"delegated_accept_fault":"receipt_shape"')
+  })
+
+  it('no 410: an unused-invite expiry is never inferred from an unlocked read or a receipt miss', async () => {
+    // The pre-read saw "expired", the receipt missed: ambiguous, so the uniform 403.
     answer('invite_acceptance_context', ok({ status: 'expired' }))
     answer('counterpart_accept_receipt', ok({ status: 'not_found' }))
-    expect(await reply(await post(accept))).toEqual({ status: 410, body: { error: 'expired' } })
+    expect(await reply(await post(accept))).toEqual({ status: 403, body: { error: 'delegation_refused' } })
+    // The pre-read was stale and the deal was accepted meanwhile by this grant: the replay.
+    answer('invite_acceptance_context', ok({ status: 'expired' }))
+    answer('counterpart_accept_receipt', replayed())
+    expect(await reply(await post(accept))).toEqual(fullReplay)
+    // A grant refusal or the gate behind an expired pre-read.
     answer('invite_acceptance_context', ok({ status: 'expired' }))
     answer('counterpart_accept_receipt', ok({ status: 'revoked' }))
     expect(await reply(await post(accept))).toEqual({ status: 403, body: { error: 'delegation_refused' } })
     answer('invite_acceptance_context', ok({ status: 'expired' }))
     answer('counterpart_accept_receipt', ok({ status: 'gate_closed' }))
     expect((await post(accept)).status).toBe(503)
+    // The writer's 'expired' (a grant's, or an invite's under the lock) is the uniform 403.
+    answer('invite_acceptance_context', ok(CONTEXT))
+    answer('accept_invitation_delegated', ok({ status: 'expired' }))
+    expect(await reply(await post(accept))).toEqual({ status: 403, body: { error: 'delegation_refused' } })
+    expect(state.rpcCalls.every(c => c.name !== 'accept_invitation')).toBe(true)
   })
 
   it('an unknown invite is a refusal, not a 404', async () => {

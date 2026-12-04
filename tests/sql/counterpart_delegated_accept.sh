@@ -142,6 +142,11 @@ expect 0 "$(q "select count(*) from private.v5_write_tickets")" 'no ticket left 
 
 # ── 2. Receipt ──────────────────────────────────────────────────────────────
 expect "replayed|$(jq -r .id "$work/row.json")" "$(receipt 1 1 | jq -r '.status + "|" + .event.id')" 'receipt: same intent'
+# The real receipt event satisfies exactly what the R11-5 route validates
+# before answering 200 (it takes contract_id from this event).
+expect "$(cid 1)|dod.consent_recorded|5|counterpart_account|$(gid 1)|acceptance:$(cid 1)" \
+  "$(receipt 1 1 | jq -r '.event | [.contract_id, .type, (.hash_version|tostring), .issuer_kind, .credential_id, .idempotency_key] | join("|")')" \
+  'receipt event has the shape the Edge route validates'
 expect already_used "$(call 1 1)" 'accept again: already_used (the Edge then asks for the receipt)'
 expect intent_mismatch "$(receipt 1 1 "$(printf 'f%.0s' {1..64})" | jq -r .status)" 'receipt: other digest'
 expect intent_mismatch "$(receipt 1 1 '' 'Someone else' | jq -r .status)" 'receipt: other name'
