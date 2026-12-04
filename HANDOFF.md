@@ -10,7 +10,7 @@ Last updated: **2026-12-04** (T376). Current state:
   - **8b**, the first real issue and revoke, waits for Kenji's own OK.
   - **S3-6**, the E2E browser run.
   - **The E4 flag question.**
-- **Row 10 Slices 1–3** were local only until B5. The B5 freeze is over, and docs commits after the pin are pushed normally. **M2 not claimed.**
+- **Row 10 Slice 3** (`b4a84fb`…`3fec0e6`, `src/` + tests) is **local only, not pushed**: it sits after the pin, and a push would rebuild the production front end, so it needs its own release decision (S3-6 first). The B5 freeze is over. **M2 not claimed.**
 
 **This file says where the project is**, not what each session did — that is
 what `git log` and `.ada/claude-report-*.md` are for. It was a session log of
@@ -1445,4 +1445,4 @@ Kept as constraints, not stories.
   - **8a:** Kenji's OK was 「OKや」 (8:26 PM ET), accepting the old-tab duplicate risk, and he set `ENTRY_CREDENTIAL_ISSUANCE=on` at 8:35 PM ET.
   - **T375 probes:** legacy anon JWT, claims checked; `{"action":"issue"}` with no contract_id and no scopes, so nothing can be issued. All three returned `400 invalid_body` (01:36:33, 01:36:48, 01:37:03Z). List with the anon JWT → `403 not_authorized`; no Authorization → `401`.
   - Nothing was issued or changed. 8b (first real issue and revoke) needs its own OK. Report `.ada/claude-report-375.md`.
-- 2026-12-04 T376 (Claude): end-of-day tidy. Refreshed this file's current-state header for B5 complete and the gate on; committed 棟梁's `Roadmap.md` and `docs/schedule.md` edits; pushed normally after the checks in `.ada/claude-report-376.md`.
+- 2026-12-04 T376 (Claude): end-of-day tidy. Refreshed this file's current-state header for B5 complete and the gate on; committed 棟梁's `Roadmap.md` and `docs/schedule.md` edits. **Not pushed:** `origin/main..HEAD` (62 commits) includes Slice 3 front-end code (`src/`, 9 commits), so a push would change the production front end; the task allows docs-only. No `supabase/` file in the range. See `.ada/claude-report-376.md`.
