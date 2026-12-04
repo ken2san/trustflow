@@ -10,6 +10,8 @@
 //   mailbox (OTP send, verify, live user), the verified-only panel, issue,
 //   reveal, list and revoke on that client's bearer, switch account, a late
 //   201, the unknown-outcome warning across a reload, and the flag gate.
+// - T385: list and revoke on the accepted guest agreement page (no issue form),
+//   and nothing at all there with the flag off.
 // - Does NOT replace the E2E run against a real project (real OTP mail, C3,
 //   the server's invite and distinct-owner checks, real RLS).
 
@@ -47,6 +49,19 @@ const PREVIEW = {
   performed_by: 'creator',
 };
 
+// T385: the guest agreement page after acceptance. A version 1 body with no
+// events is one the page reads (parseGuestEvidence); only the contract matters.
+const GUEST_TOKEN = 'offline-guest-access-token';
+const GUEST_EVIDENCE = {
+  contract: {
+    id: DEAL_ID, project_name: 'Row 10 Accepted Deal', dod: ['Deliver the logo'], amount_jpy: null,
+    amount_minor: 50000, currency: 'CAD', deadline: '2026-12-20', state: 'accepted', performed_by: 'creator',
+    earner_display_name: 'Offline Owner', viewer_role: 'receiver',
+  },
+  events: [],
+  chain: { verified: true, truncated: false },
+};
+
 const reply = (route, body, status = 200) => route.fulfill({
   status, contentType: 'application/json', headers: CORS, body: JSON.stringify(body),
 });
@@ -65,7 +80,7 @@ function userFor(email) {
 async function installBackend(context, { onIssue = null } = {}) {
   // Past the first-run overlay, as the owner specs do; it would cover the page.
   await context.addInitScript(() => { localStorage.setItem('tf_onboarded', '1'); });
-  const calls = { credential: [], auth: [], unexpected: [] };
+  const calls = { credential: [], auth: [], unexpected: [], guest: [] };
   const sessions = new Map(); // bearer -> email
   const grants = new Map(); // issuer id -> rows
   let n = 0;
@@ -78,6 +93,10 @@ async function installBackend(context, { onIssue = null } = {}) {
     const bearer = (req.headers().authorization ?? '').replace(/^Bearer /, '');
 
     if (path === '/functions/v1/validate-invite-token') return reply(route, PREVIEW);
+    if (path === '/functions/v1/guest-contract-events') {
+      calls.guest.push(req.headers()['x-guest-access-token'] ?? null);
+      return reply(route, GUEST_EVIDENCE);
+    }
 
     if (path === '/auth/v1/otp') {
       calls.auth.push({ path, body: req.postDataJSON() });
@@ -321,5 +340,69 @@ test('@flag-on a 500 on issue leaves a warning that returns after a reload for t
   await expect(panelOf(page).getByRole('button', { name: 'Issue credential' })).toBeDisabled(); // no scope selected yet
   await panelOf(page).getByLabel('Read deal & receipt').check();
   await expect(panelOf(page).getByRole('button', { name: 'Issue credential' })).toBeEnabled();
+  expect(calls.unexpected).toEqual([]);
+});
+
+// ── T385: list and revoke after acceptance, on the guest agreement page ─────
+function manageSection(page) {
+  return page.getByTestId('counterpart-manage');
+}
+
+async function openAccepted(page) {
+  await page.goto(`/?guest=${GUEST_TOKEN}`);
+  await expect(page.getByText('Row 10 Accepted Deal').first()).toBeVisible({ timeout: 15_000 });
+}
+
+test('@flag-off the accepted guest page mounts no counterpart section and calls nothing', async ({ context }) => {
+  const { calls } = await installBackend(context);
+  const page = await context.newPage();
+  await openAccepted(page);
+  // The dev build's StrictMode may run the opening effect twice.
+  expect(calls.guest.length).toBeGreaterThan(0);
+  expect(calls.guest.every(t => t === GUEST_TOKEN)).toBe(true);
+  await page.waitForTimeout(300);
+  await expect(manageSection(page)).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Agent credentials' })).toHaveCount(0);
+  expect(calls.credential).toEqual([]);
+  expect(calls.unexpected).toEqual([]);
+});
+
+test('@flag-on after acceptance the counterpart lists and revokes their own credentials, with no issue form', async ({ context }) => {
+  const { calls, grants } = await installBackend(context);
+  grants.set(USERS['cp@example.invalid'], [{
+    id: GRANT_ID, contract_id: DEAL_ID, issuer_kind: 'counterpart_account', scopes: ['read'],
+    created_at: new Date().toISOString(), expires_at: new Date(Date.now() + 86_400_000).toISOString(), revoked_at: null,
+  }]);
+  const page = await context.newPage();
+  await openAccepted(page);
+  const form = manageSection(page);
+  await expect(form).toBeVisible();
+  await expect(form.getByText('Agent credentials you issued')).toBeVisible();
+  await expect(page.getByTestId('counterpart-entry')).toHaveCount(0);
+
+  await form.getByLabel('Email address for your verified account').fill('cp@example.invalid');
+  await form.getByRole('button', { name: 'Send me a code' }).click();
+  await form.getByLabel('Verification code').fill('12345678');
+  await form.getByRole('button', { name: 'Confirm code' }).click();
+  await expect(form.getByText('Signed in as cp@example.invalid')).toBeVisible();
+
+  const panel = form.getByRole('region', { name: 'Agent credentials' });
+  await expect(panel.getByText('33333333…')).toBeVisible();
+  await expect(panel.getByText(/new ones cannot be issued from this page/)).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Issue credential' })).toHaveCount(0);
+  await expect(panel.getByLabel('Read deal & receipt')).toHaveCount(0);
+
+  await panel.getByRole('button', { name: 'Revoke' }).click();
+  await expect(panel.getByText('revoked', { exact: true })).toBeVisible();
+
+  const bearer = calls.credential[0].bearer;
+  expect(bearer).toMatch(/^cp-at-/);
+  expect(calls.credential.every(c => c.bearer === bearer)).toBe(true);
+  expect(calls.credential.map(c => c.action)).not.toContain('issue');
+  expect(calls.credential.find(c => c.action === 'revoke').body).toEqual({ action: 'revoke', contract_id: DEAL_ID, id: GRANT_ID });
+
+  // Another address sees only its own (none): the server filters by issuer.
+  await form.getByRole('button', { name: 'Use a different account' }).click();
+  await expect(panel).toHaveCount(0);
   expect(calls.unexpected).toEqual([]);
 });

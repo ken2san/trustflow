@@ -51,6 +51,14 @@ const VERIFY_ERRORS = {
   needs_new_code: 'That code could not be confirmed, and it may already have been used. Send a new code to this address.',
 };
 
+// The guest agreement page's copy (T385): the deal is already accepted.
+const MANAGE_FORM_COPY = Object.freeze({
+  testId: 'counterpart-manage',
+  heading: 'Agent credentials you issued (verified account required)',
+  intro: 'Sign in with the account you used to give an AI agent access to this deal, to see '
+    + 'those credentials and revoke them. This does not change the agreement.',
+});
+
 const UNAVAILABLE = Object.freeze({ ok: false, reason: 'error' });
 const UNAVAILABLE_VERIFY = Object.freeze({ user: null, reason: 'error' });
 
@@ -62,7 +70,11 @@ const UNAVAILABLE_VERIFY = Object.freeze({ user: null, reason: 'error' });
 export default function CounterpartEntrySection({
   invitedEmail = null, takeCaptchaToken = () => null, captchaSlot = null, sendBlocked = false,
   contractId = null, inviteToken = null, performedBy = null,
+  // 'manage' (T385): on the guest agreement page after acceptance, list and
+  // revoke only. No invite, no issue form; same private client and OTP.
+  mode = 'invite',
 }) {
+  const manage = mode === 'manage';
   const [account, setAccount] = React.useState(() => counterpartAccountFromUser(null));
   const authRef = React.useRef(null);
   // The invite this form serves, captured at mount (App keys the section by
@@ -73,8 +85,9 @@ export default function CounterpartEntrySection({
   // Called by the panel's effect, once per (deal, verified account); the
   // panel's cleanup ends the session on a switch, an account change or unmount.
   const mountSession = React.useCallback((onState) => mountCounterpartCredentialSession({
-    auth: authRef.current, contractId, invite, issuerUserId, onState,
-  }), [contractId, invite, issuerUserId]);
+    auth: authRef.current, contractId, invite: manage ? null : invite, issuerUserId, onState,
+    ...(manage ? { manageOnly: true } : {}),
+  }), [contractId, invite, issuerUserId, manage]);
   React.useEffect(() => {
     const auth = createCounterpartAuth({ onAccount: setAccount });
     authRef.current = auth;
@@ -87,6 +100,7 @@ export default function CounterpartEntrySection({
   return (
     <CounterpartEntryForm
       account={account}
+      {...(manage ? MANAGE_FORM_COPY : {})}
       invitedEmail={invitedEmail}
       captchaSlot={captchaSlot}
       sendBlocked={sendBlocked}
@@ -108,7 +122,10 @@ export default function CounterpartEntrySection({
           role={performedBy === 'counterparty' ? 'performer' : 'receiver'}
           scopes={COUNTERPART_SCOPES}
           mountSession={mountSession}
-          copy={{
+          canIssue={!manage}
+          copy={manage ? {
+            subtitle: `Credentials issued by your verified account ${account.email} for this deal. You can revoke them here; new ones cannot be issued from this page.`,
+          } : {
             subtitle: `Credentials you issue here act for your verified account ${account.email} on this deal only (max ${MAX_GRANT_DAYS} days).`,
             formHeading: 'Issue a new credential for your agent',
           }}
@@ -132,6 +149,11 @@ export function CounterpartEntryForm({
   sendBlocked = false,
   // The verified account's credential panel; rendered only while verified.
   credentialSlot = null,
+  testId = 'counterpart-entry',
+  heading = 'Delegate to your AI agent (verified account required)',
+  intro = 'Optional, and separate from reviewing and accepting above. This does not accept the '
+    + 'deal. It signs you in to a verified account so that you can later give an AI agent '
+    + 'limited access to it.',
 }) {
   const [email, setEmail] = React.useState(invitedEmail ?? '');
   const [code, setCode] = React.useState('');
@@ -168,21 +190,17 @@ export function CounterpartEntryForm({
   return (
     <section
       aria-labelledby="counterpart-entry-title"
-      data-testid="counterpart-entry"
+      data-testid={testId}
       className="max-w-md mx-auto w-full p-6 rounded-[28px] border border-dashed border-white/15 bg-white/[0.02] space-y-4"
     >
       <header className="space-y-2">
         <div className="flex items-center gap-2">
           <Bot className="w-4 h-4 text-indigo-400" />
           <h2 id="counterpart-entry-title" className="text-sm font-black text-white">
-            Delegate to your AI agent (verified account required)
+            {heading}
           </h2>
         </div>
-        <p className="text-xs text-slate-400 leading-relaxed">
-          Optional, and separate from reviewing and accepting above. This does not accept the
-          deal. It signs you in to a verified account so that you can later give an AI agent
-          limited access to it.
-        </p>
+        <p className="text-xs text-slate-400 leading-relaxed">{intro}</p>
       </header>
 
       {verified ? (

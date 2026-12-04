@@ -68,7 +68,7 @@ import { currentActorIdentity, ensureActorIdentity } from './lib/identity.js';
 import { createContract, listContracts, inviteUrlFor, fetchInvite, acceptInvite, fetchGuestEvidence, deleteDraftContract, reissueGuestAccess, guestAccessUrlFor, shownTermsDigest } from './lib/contracts.js';
 import { canShowOwnerCredentials, subscribeAppAuthBoundary } from './lib/entryCredentials.js';
 import {
-  canShowCounterpartEntry, createIdentityEpochTracker, commitGuardedSession,
+  canShowCounterpartEntry, canShowCounterpartManage, createIdentityEpochTracker, commitGuardedSession,
 } from './lib/counterpartEntry.js';
 import { supabase } from './lib/supabase.js';
 import { storeGuestAccessToken, listGuestAgreementIds, getGuestAgreementLabel } from './lib/guestSession.js';
@@ -257,8 +257,9 @@ const App = () => {
     signin: { token: null, key: 0 },
     byoc: { token: null, key: 0 },
     counterpart: { token: null, key: 0 },
+    counterpartManage: { token: null, key: 0 },
   }));
-  const [captcha] = useState(() => createCaptchaSlots(['signin', 'byoc', 'counterpart'], {
+  const [captcha] = useState(() => createCaptchaSlots(['signin', 'byoc', 'counterpart', 'counterpartManage'], {
     onChange: (slot, token) => setCaptchaView(v => ({ ...v, [slot]: { ...v[slot], token } })),
     onSpent: (slot) => setCaptchaView(v => ({ ...v, [slot]: { ...v[slot], key: v[slot].key + 1 } })),
   }));
@@ -549,6 +550,11 @@ const App = () => {
   // The section, and so its auth client, is keyed to the invite it serves: a
   // different invite gets a fresh form and client.
   const counterpartInviteKey = showCounterpartEntry ? inviteData.contract_id : null;
+  // After acceptance (T385): on the guest agreement page, the counterpart can
+  // prove the account they issued with and list or revoke those credentials.
+  // Same flag; keyed by deal, so another deal gets a fresh form and client.
+  const showCounterpartManage = view === 'agreement'
+    && canShowCounterpartManage({ agreementSource: agreement?.source, contract: agreement?.contract });
 
   const authRef = useRef(auth);
   useEffect(() => { authRef.current = auth; }, [auth]);
@@ -1458,6 +1464,19 @@ const App = () => {
             ownerUserId={auth.status === 'signed_in' ? auth.userId : null}
             onBack={() => { setAgreement(null); setView(auth.status === 'signed_in' ? 'home' : 'invite-accepted'); }}
           />
+        )}
+        {showCounterpartManage && (
+          <div className="mt-10">
+            <CounterpartEntrySection
+              key={`manage:${agreement.contract.id}`}
+              mode="manage"
+              takeCaptchaToken={captcha.counterpartManage.take}
+              captchaSlot={<CaptchaChallenge key={captchaView.counterpartManage.key} onToken={captcha.counterpartManage.set} />}
+              sendBlocked={captchaPending('counterpartManage')}
+              contractId={agreement.contract.id}
+              performedBy={agreement.contract.performed_by ?? null}
+            />
+          </div>
         )}
         {view === 'signin' && (
           <SignInView

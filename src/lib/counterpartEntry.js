@@ -30,6 +30,22 @@ export function canShowCounterpartEntry({
 }
 
 /**
+ * Whether the guest agreement page (after acceptance) may mount the
+ * counterpart's list-and-revoke section (T385). Default-off with the same flag
+ * as the invite entry; never on the owner's view of a deal.
+ */
+export function canShowCounterpartManage({
+  uiEnabled = isCounterpartCredentialsUiEnabled(),
+  agreementSource,
+  contract,
+} = {}) {
+  return uiEnabled === true
+    && agreementSource === 'guest'
+    && contract !== null && typeof contract === 'object'
+    && typeof contract.id === 'string' && contract.id.length > 0
+}
+
+/**
  * Describe the account this browser currently holds, from the live
  * authenticated user only: never a guest-typed address, never a remembered one.
  *

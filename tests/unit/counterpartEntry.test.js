@@ -42,7 +42,7 @@ globalThis.localStorage = {
 }
 
 const {
-  canShowCounterpartEntry, counterpartAccountFromUser, c3Advisory,
+  canShowCounterpartEntry, canShowCounterpartManage, counterpartAccountFromUser, c3Advisory,
   createCounterpartOtpFlow, loadSessionSnapshot,
   commitGuardedSession, createIdentityEpochTracker,
 } = await import('../../src/lib/counterpartEntry.js')
@@ -93,6 +93,23 @@ describe('canShowCounterpartEntry', () => {
 
   it('defaults to the separate counterpart flag, which is off in tests', () => {
     expect(canShowCounterpartEntry({ inviteData: PREVIEW })).toBe(false)
+  })
+})
+
+describe('canShowCounterpartManage (T385)', () => {
+  const contract = { id: DEAL, performed_by: 'creator' }
+  it('needs the flag, the guest agreement page and a contract id', () => {
+    expect(canShowCounterpartManage({ uiEnabled: true, agreementSource: 'guest', contract })).toBe(true)
+    expect(canShowCounterpartManage({ uiEnabled: false, agreementSource: 'guest', contract })).toBe(false)
+    expect(canShowCounterpartManage({ uiEnabled: 'on', agreementSource: 'guest', contract })).toBe(false)
+    expect(canShowCounterpartManage({ uiEnabled: true, agreementSource: 'owner', contract })).toBe(false)
+    expect(canShowCounterpartManage({ uiEnabled: true, agreementSource: undefined, contract })).toBe(false)
+    expect(canShowCounterpartManage({ uiEnabled: true, agreementSource: 'guest', contract: null })).toBe(false)
+    expect(canShowCounterpartManage({ uiEnabled: true, agreementSource: 'guest', contract: { id: '' } })).toBe(false)
+  })
+
+  it('defaults to the counterpart flag, which is off in tests', () => {
+    expect(canShowCounterpartManage({ agreementSource: 'guest', contract })).toBe(false)
   })
 })
 
@@ -213,6 +230,14 @@ describe('CredentialsPanel with counterpart values (S3-4)', () => {
     expect(html).not.toContain('Issue a new owner credential')
   })
 
+  it('canIssue=false leaves out the issue form, keeping the list (T385)', () => {
+    const html = panel({ canIssue: false, mountSession: () => ({ controller: {}, cleanup: () => {} }), copy: { subtitle: 'MANAGE SUBTITLE' } })
+    expect(html).toContain('MANAGE SUBTITLE')
+    expect(html).toContain('Refresh')
+    expect(html).not.toMatch(/<form|Issue credential|Issue a new credential|Read deal &amp; receipt/)
+    expect(panel({ mountSession: () => ({ controller: {}, cleanup: () => {} }) })).toContain('<form')
+  })
+
   it('renders nothing without a contract or an issuer', () => {
     expect(panel({ issuerUserId: null })).toBe('')
     expect(panel({ contractId: null })).toBe('')
@@ -237,9 +262,36 @@ describe('CounterpartEntrySection owns a private auth client per mount', () => {
   })
 })
 
+describe('CounterpartEntrySection mode="manage" (T385)', () => {
+  it('uses the manage copy and test id; the invite mode is unchanged', () => {
+    const manage = renderToStaticMarkup(React.createElement(CounterpartEntrySection, { mode: 'manage', contractId: DEAL }))
+    expect(manage).toContain('data-testid="counterpart-manage"')
+    expect(manage).toContain('Agent credentials you issued')
+    expect(manage).toContain('This does not change the agreement.')
+    expect(manage).not.toContain('Delegate to your AI agent')
+    const invite = renderToStaticMarkup(React.createElement(CounterpartEntrySection, { invitedEmail: 'a@b.c' }))
+    expect(invite).toContain('data-testid="counterpart-entry"')
+    expect(invite).toContain('Delegate to your AI agent (verified account required)')
+  })
+
+  it('passes no invite and manageOnly to the session, and canIssue=false to the panel', () => {
+    const section = readFileSync('src/components/CounterpartEntrySection.jsx', 'utf8')
+    expect(section).toMatch(/invite: manage \? null : invite/)
+    expect(section).toMatch(/\.\.\.\(manage \? \{ manageOnly: true \} : \{\}\)/)
+    expect(section).toMatch(/canIssue=\{!manage\}/)
+  })
+})
+
 describe('App wiring (source checks)', () => {
   const app = readFileSync('src/App.jsx', 'utf8')
   const block = (start, end) => app.slice(app.indexOf(start), app.indexOf(end, app.indexOf(start)))
+
+  it('mounts the manage section only behind canShowCounterpartManage on the guest agreement view (T385)', () => {
+    expect(app).toMatch(/const showCounterpartManage = view === 'agreement'\s+&& canShowCounterpartManage\(\{ agreementSource: agreement\?\.source, contract: agreement\?\.contract \}\)/)
+    const slot = block('{showCounterpartManage && (', '</div>')
+    expect(slot).toContain('mode="manage"')
+    expect(slot).not.toMatch(/inviteToken|setAuth|setMyContracts|setAgreement|setView/)
+  })
 
   it('mounts the section only behind canShowCounterpartEntry on the invite view', () => {
     expect(app).toMatch(/const showCounterpartEntry = view === 'invite'\s+&& canShowCounterpartEntry\(\{ inviteData, tokenError: inviteTokenError \}\)/)
@@ -334,7 +386,8 @@ describe('App wiring (source checks)', () => {
     expect(section).toContain("import { CredentialsPanel } from './CredentialsPanel.jsx';")
     expect(section).not.toMatch(/AgentCredentialsPanel|mountCredentialPanelSession|issueCounterpartCredential|lib\/supabase\.js/)
     expect(section).toContain('const [invite] = React.useState(() => inviteToken);')
-    expect(section).toMatch(/mountCounterpartCredentialSession\(\{\s+auth: authRef\.current, contractId, invite, issuerUserId, onState,\s+\}\), \[contractId, invite, issuerUserId\]\)/)
+    // Invite mode passes the captured invite; manage mode (T385) passes none.
+    expect(section).toMatch(/mountCounterpartCredentialSession\(\{\s+auth: authRef\.current, contractId, invite: manage \? null : invite, issuerUserId, onState,\s+\.\.\.\(manage \? \{ manageOnly: true \} : \{\}\),\s+\}\), \[contractId, invite, issuerUserId, manage\]\)/)
     expect(section).toMatch(/credentialSlot=\{verified \? \(\s+<CredentialsPanel\s+key=\{`\$\{contractId\}:\$\{issuerUserId\}`\}/)
     expect(section).toContain('scopes={COUNTERPART_SCOPES}')
     expect(section).toContain("const issuerUserId = verified ? account.userId : null;")

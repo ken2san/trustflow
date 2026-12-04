@@ -41,8 +41,9 @@ function formatStamp(iso) {
  * onInvalidated)` returns `{ controller, cleanup }`; it runs once per
  * (contractId, issuerUserId), and `cleanup` runs on unmount. A null controller
  * (the session refused its arguments) shows a short notice and no form.
+ * `canIssue={false}` leaves out the issue form: list and revoke only.
  */
-export function CredentialsPanel({ contractId, issuerUserId, role, scopes, mountSession, copy }) {
+export function CredentialsPanel({ contractId, issuerUserId, role, scopes, mountSession, copy, canIssue = true }) {
   const ownerRole = role
   const scopeLabels = Object.fromEntries(scopes.map(s => [s.id, s.label]))
   const [unavailable, setUnavailable] = useState(false)
@@ -279,7 +280,8 @@ export function CredentialsPanel({ contractId, issuerUserId, role, scopes, mount
         )}
       </div>
 
-      {/* Scoped issuance form */}
+      {/* Scoped issuance form; absent where issuing is not offered (canIssue=false, T385). */}
+      {canIssue && (
       <form onSubmit={handleIssue} className="border-t border-white/10 pt-4 space-y-4">
         <div className="space-y-2">
           <p className="text-xs font-bold text-slate-300">{copy.formHeading}</p>
@@ -418,6 +420,7 @@ export function CredentialsPanel({ contractId, issuerUserId, role, scopes, mount
           request already admitted may still finish, and anything already read stays read.
         </p>
       </form>
+      )}
 
       {/* One-time secret reveal modal */}
       <ModalDialog

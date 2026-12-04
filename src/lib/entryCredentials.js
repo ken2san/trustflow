@@ -1096,6 +1096,10 @@ export function mountCredentialPanelSession({
  * `superseded` and `error` may come after the call ran, so the outcome is
  * unknown and the issue mark is kept.
  *
+ * `manageOnly` (after acceptance, T385): list and revoke only. It takes no
+ * invite (`invite` must be null), and its issue path refuses with zero
+ * requests, so the panel's hidden issue form is not the only guard.
+ *
  * @returns {{ controller: object|null, cleanup: () => void }} a null
  *   controller (nothing sent) when an argument is missing or malformed.
  */
@@ -1109,10 +1113,12 @@ export function mountCounterpartCredentialSession({
   issuerUserId,
   onState,
   markStorage,
+  manageOnly = false,
 } = {}) {
   const ok = typeof auth?.dispatch === 'function' && typeof auth?.binding === 'function'
     && typeof auth?.subscribe === 'function'
-    && [contractId, invite, issuerUserId].every(v => typeof v === 'string' && UUID_RE.test(v))
+    && [contractId, issuerUserId].every(v => typeof v === 'string' && UUID_RE.test(v))
+    && (manageOnly === true ? invite === null : typeof invite === 'string' && UUID_RE.test(invite))
   // Every call is tied to the verified slot this session was mounted for: its
   // account must be the issuer, and a later slot (another account, or the
   // same one verified again) is refused before anything is sent (Codex T251).
@@ -1126,6 +1132,7 @@ export function mountCounterpartCredentialSession({
     return r.ok ? r.value : { grants: null, reason: r.reason, counts: null }
   }
   const issueFn = async ({ scopes, expiresAt }) => {
+    if (manageOnly === true) return { outcome: 'not_issued', grant: null, token: null, reason: 'issue_not_offered', limit: null }
     const r = await run(client => issueCounterpartCredential({
       contractId, invite: capturedInvite, scopes, expiresAt, issuerUserId, client,
     }))

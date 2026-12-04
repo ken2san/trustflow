@@ -110,17 +110,19 @@ describe('App wiring (source checks)', () => {
   const app = readFileSync('src/App.jsx', 'utf8')
 
   it('each screen has its own slot: widget, key, send and blocked state (Codex T232)', () => {
-    expect(app).toMatch(/createCaptchaSlots\(\['signin', 'byoc', 'counterpart'\]/)
+    // counterpartManage: the accepted guest page's list-and-revoke section (T385).
+    expect(app).toMatch(/createCaptchaSlots\(\['signin', 'byoc', 'counterpart', 'counterpartManage'\]/)
     const widgets = app.match(/<CaptchaChallenge [^>]*\/>/g)
-    expect(widgets).toHaveLength(3)
-    for (const slot of ['signin', 'byoc', 'counterpart']) {
+    expect(widgets).toHaveLength(4)
+    for (const slot of ['signin', 'byoc', 'counterpart', 'counterpartManage']) {
       expect(widgets.filter(w => w.includes(`key={captchaView.${slot}.key} onToken={captcha.${slot}.set}`)), slot).toHaveLength(1)
     }
     // Each send takes from its own slot only.
     expect(app).toMatch(/takeTokenForSend\(captcha\.signin\.take\)/)
     expect(app).toMatch(/ensureActorIdentity\(captcha\.byoc\.take,/)
     expect(app).toMatch(/takeCaptchaToken=\{captcha\.counterpart\.take\}/)
-    expect(app.match(/captcha\.(signin|byoc|counterpart)\.take/g)).toHaveLength(3)
+    expect(app).toMatch(/takeCaptchaToken=\{captcha\.counterpartManage\.take\}/)
+    expect(app.match(/captcha\.(signin|byoc|counterpart|counterpartManage)\.take/g)).toHaveLength(4)
     expect(app).not.toMatch(/captchaKey|takeCaptchaToken\(\)|setCaptchaToken\b/)
   })
 

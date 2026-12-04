@@ -1728,6 +1728,32 @@ describe('S3-3 counterpart credential session', () => {
     cleanup()
   })
 
+  // T385: after acceptance, list and revoke only.
+  it('manageOnly lists and revokes on the counterpart client, and its issue sends nothing', async () => {
+    const { auth, cpInvoke } = await verifiedCounterpart()
+    const storage = memStorage()
+    const { controller, cleanup } = mount(auth, storage, { invite: null, manageOnly: true })
+    expect(controller).not.toBeNull()
+    await flush()
+    const issued = await controller.issue(body())
+    expect(issued.ok).toBe(false)
+    expect(controller.getState().revealed).toBeNull()
+    expect((await controller.revoke(GRANT_ID)).ok).toBe(true)
+    expect(invoke).not.toHaveBeenCalled()
+    expect(actions(cpInvoke)).toEqual(['list', 'revoke', 'list'])
+    expect(cpInvoke.mock.calls[1][1].body).toEqual({ action: 'revoke', contract_id: DEAL, id: GRANT_ID })
+    expect(record(storage)).toBeNull()
+    cleanup()
+  })
+
+  it('manageOnly takes no invite, and the issuing session requires one: otherwise no controller', async () => {
+    const { auth, cpInvoke } = await verifiedCounterpart()
+    expect(mount(auth, memStorage(), { manageOnly: true }).controller).toBeNull()
+    expect(mount(auth, memStorage(), { invite: null }).controller).toBeNull()
+    await flush()
+    expect(cpInvoke).not.toHaveBeenCalled()
+  })
+
   it('cleanup clears an open reveal', async () => {
     const { auth } = await verifiedCounterpart()
     const { controller, cleanup } = mount(auth, memStorage())
