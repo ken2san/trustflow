@@ -594,6 +594,8 @@ export function isCounterpartAccountRow(
  *   - a coherent identity: `_claimed_identity` a non-blank string equal to
  *     `counterparty_email`, and the recorded flag a literal true.
  */
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
 export function isVerifiedCounterpartAcceptance(
   row: Record<string, unknown> | null | undefined,
   contract: Record<string, unknown>,
@@ -604,7 +606,9 @@ export function isVerifiedCounterpartAcceptance(
   const actorRole = typeof payload._actor_role === 'string' ? payload._actor_role : null
   const actorId = typeof row.actor_id === 'string' ? row.actor_id : null
   if (!isCounterpartAccountRow(actorId, contract, actorRole, row)) return false
-  if (typeof row.credential_id !== 'string' || row.credential_id.length === 0) return false
+  // The canonical lowercase UUID a grant id is stored as; any other value is
+  // malformed grant metadata, not provenance (Codex T284 finding 2).
+  if (typeof row.credential_id !== 'string' || !CANONICAL_UUID.test(row.credential_id)) return false
   if (recordedCredential(row) !== 'entry_agent_grant') return false
   const identity = payload._claimed_identity
   return payload._claimed_identity_verified === true
@@ -640,6 +644,10 @@ export function describeActor(
       label: typeof recorded === 'string' && recorded.trim()
         ? recorded
         : (contract.hirer_email as string | null) ?? 'The counterparty',
+      // Present, and true, only when the stricter identity classification
+      // passes (Codex T284 finding 2). The role alone says who acted, not
+      // that the recorded address is a verified one.
+      ...(isVerifiedCounterpartAcceptance(row, contract) ? { verified_account: true } : {}),
     }
   }
   // Legacy rows: actor_id was whatever the browser supplied ('user', an email,

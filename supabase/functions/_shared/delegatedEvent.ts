@@ -193,7 +193,9 @@ export function counterpartAcceptancePayload(input: {
  * and lowercase ASCII A–Z only. Non-ASCII characters, including Unicode
  * whitespace such as U+00A0, are kept as they are: JS `.trim()` /
  * `.toLowerCase()` and PostgreSQL `btrim` / `lower` disagree on them, so
- * neither is used. SQL: lower(btrim(x, E' \t\n\v\f\r') collate "C").
+ * neither is used. SQL: lower(btrim(x, E' \t\n\x0b\f\r') collate "C"): U+000B
+ * must be written \x0b there, because PostgreSQL has no \v escape and would
+ * read a literal 'v' (Codex T284 finding 1). JS `\v` below is U+000B.
  * Null when the result is empty.
  */
 export function normalizedAccountEmail(email: unknown): string | null {

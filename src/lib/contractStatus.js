@@ -603,7 +603,11 @@ export function claimantOfShapedActor(actor, provenance) {
   // A counterpart-account act (row 11) is named in the third person, never
   // "you": a guest bearer does not authenticate the recorded account, and a
   // reissued or forwarded link reads the same record (Codex T283 finding 2).
-  if (actor.role === 'counterpart_account') return "the counterparty's verified account"
+  // "verified" only when the server's identity classification passed
+  // (`verified_account: true`); the role alone gets neutral wording (T284).
+  if (actor.role === 'counterpart_account') {
+    return actor.verified_account === true ? "the counterparty's verified account" : 'the counterparty'
+  }
   if (actor.role === 'earner' && typeof actor.label === 'string' && actor.label.trim()) return actor.label.trim()
   return null
 }

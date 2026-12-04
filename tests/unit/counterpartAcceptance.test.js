@@ -138,7 +138,7 @@ describe('R11-1 readers', () => {
     const row = await build()
     expect(isCounterpartAccountRow(CP, CONTRACT, 'counterpart_account', row)).toBe(true)
     expect(describeActor(CP, CONTRACT, 'counterpart_account', row))
-      .toEqual({ id: CP, role: 'counterpart_account', label: 'guest@example.com' })
+      .toEqual({ id: CP, role: 'counterpart_account', label: 'guest@example.com', verified_account: true })
     for (const [label, args] of [
       ['unbound deal', [CP, { ...CONTRACT, counterpart_account_id: null }, 'counterpart_account', row]],
       ['other account', [CP, { ...CONTRACT, counterpart_account_id: OWNER }, 'counterpart_account', row]],
@@ -163,7 +163,7 @@ describe('R11-1 readers', () => {
   it('the guest projection and its client parser carry the counterpart acceptance (v1 and v2)', async () => {
     const row = await build()
     const [shaped] = await shapeGuestEventsV1([row], CONTRACT)
-    expect(shaped.actor).toEqual({ id: CP, role: 'counterpart_account', label: 'guest@example.com' })
+    expect(shaped.actor).toEqual({ id: CP, role: 'counterpart_account', label: 'guest@example.com', verified_account: true })
     // Version 1's loop does not check v5 (null = cannot say), exactly as for
     // row 4's owner v5 rows; version 2's strict reader below is what verifies.
     expect(shaped.integrity).toMatchObject({ hash_valid: null, chain_linked: true, substance_valid: null, canonical_version: 5 })
@@ -196,8 +196,9 @@ describe('R11-1 readers', () => {
   })
 
   it('the guest client names a counterpart-account act in the third person, only with server provenance', () => {
-    const actor = { id: CP, role: 'counterpart_account', label: 'guest@example.com' }
+    const actor = { id: CP, role: 'counterpart_account', label: 'guest@example.com', verified_account: true }
     expect(claimantOfShapedActor(actor, SERVER_RECORDED_PROVENANCE)).toBe("the counterparty's verified account")
+    expect(claimantOfShapedActor({ ...actor, verified_account: undefined }, SERVER_RECORDED_PROVENANCE)).toBe('the counterparty')
     expect(claimantOfShapedActor(actor, undefined)).toBeNull()
   })
 
@@ -339,5 +340,45 @@ describe('T393: Codex T283 findings', () => {
     expect(normalizedAccountEmail('\u00a0a@b.c')).toBe('\u00a0a@b.c') // NBSP is not ASCII whitespace
     expect(normalizedAccountEmail('İÉ@B.C')).toBe('İÉ@b.c')             // non-ASCII case is kept
     expect(normalizedAccountEmail('\v\f')).toBeNull()
+  })
+})
+
+describe('T394: Codex T284 findings', () => {
+  // Finding 1: U+000B is whitespace; the letter v never is.
+  it('strips vertical tabs and never an edge letter v', () => {
+    expect(normalizedAccountEmail('\u000bA@B.C\u000b')).toBe('a@b.c')
+    expect(normalizedAccountEmail('\u000b\u000c')).toBeNull()
+    expect(normalizedAccountEmail('va@b.cv')).toBe('va@b.cv')
+    expect(normalizedAccountEmail('V@B.CV')).toBe('v@b.cv')
+    expect(normalizedAccountEmail(' v ')).toBe('v')
+  })
+
+  // Finding 2: canonical UUID provenance, and wording by classification.
+  it('requires a canonical UUID credential id for a verified identity', async () => {
+    const row = await build()
+    for (const id of ['x', 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA', ` ${GRANT}`, GRANT.replace(/-/g, ''), `${GRANT}0`]) {
+      expect(isVerifiedCounterpartAcceptance({ ...row, credential_id: id }, CONTRACT), id).toBe(false)
+    }
+    expect(isVerifiedCounterpartAcceptance(row, CONTRACT)).toBe(true)
+  })
+
+  it('says "verified account" only when the identity classification passes; the role alone is neutral', async () => {
+    const row = await build()
+    const verified = describeActor(CP, CONTRACT, 'counterpart_account', row)
+    expect(verified.verified_account).toBe(true)
+    expect(claimantOfShapedActor(verified, SERVER_RECORDED_PROVENANCE)).toBe("the counterparty's verified account")
+    for (const [label, candidate] of [
+      ['malformed credential id', { ...row, credential_id: 'not-a-uuid' }],
+      ['other provenance', { ...row, payload: { ...row.payload, _authentication: { credential: 'account_session' } } }],
+      ['incoherent identity', { ...row, payload: { ...row.payload, _claimed_identity: 'x@y.z' } }],
+      ['not an acceptance', { ...row, type: 'performance.asserted' }],
+    ]) {
+      const actor = describeActor(CP, CONTRACT, 'counterpart_account', candidate)
+      expect(actor.role, label).toBe('counterpart_account')
+      expect(actor, label).not.toHaveProperty('verified_account')
+      expect(claimantOfShapedActor(actor, SERVER_RECORDED_PROVENANCE), label).toBe('the counterparty')
+    }
+    // A shaped actor that merely claims the flag without the role reads as before.
+    expect(claimantOfShapedActor({ role: 'unknown', verified_account: true }, SERVER_RECORDED_PROVENANCE)).toBeNull()
   })
 })
