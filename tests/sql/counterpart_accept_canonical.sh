@@ -51,9 +51,9 @@ for f in supabase/migrations/*.sql; do
   psql_db -1 -f - < "$f" > /dev/null || fail "migration $(basename "$f")"
   applied=$((applied + 1))
 done
-echo "fixture: applied $applied migrations after $last (the last is R11-2, self-test passed)"
-[[ "$(ls supabase/migrations/*.sql | tail -1)" == *20261209120000_counterpart_accept_canonical.sql ]] \
-  || fail 'R11-2 is not the newest migration'
+echo "fixture: applied $applied migrations after $last (R11-2 among them, self-test passed)"
+[[ "$(psql_db -c "select to_regprocedure('private.stable_stringify(jsonb)') is not null")" == t ]] \
+  || fail 'R11-2 was not applied'
 
 # R11-2 grants: nothing reachable by a client role, PUBLIC or service_role.
 psql_db <<'SQL' > "$work/grants"
