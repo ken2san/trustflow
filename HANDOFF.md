@@ -1437,3 +1437,7 @@ Kept as constraints, not stories.
   - **Remaining:** step 7 (Claude's read-only stop check and Kenji's `smoke:prod`), then 8a/8b under separate OKs. Local `main` is still ahead of origin; per the runbook, a plain push waits until B5 is done.
 - 2026-12-04 **Step 7, Claude's part: PASS.** The step 5 probes re-run after the frontend went live give the same answers: 503 `issuance_disabled` / 403 `not_authorized` / 401. Waiting on Kenji's part: signed-in panel check and `smoke:prod`.
 - 2026-12-04 **Step 7, Kenji's `smoke:prod`: 16 checks, 0 failed.** Contract-create backstop probes were skipped by design (run without backstops), and the bundle `index-Cdx0Ni7e.js` points at production. Still open: Kenji's signed-in panel check (list, counts footer, disabled notice).
+- 2026-12-04 Step 7: Kenji's panel check PASS (list, count, and the disabled notice appears after an issue attempt: 'Agent credential issuance is currently disabled on this server...'); B5 complete; 8a done / verified.
+  - **8a:** Kenji's OK was 「OKや」 (8:26 PM ET), accepting the old-tab duplicate risk, and he set `ENTRY_CREDENTIAL_ISSUANCE=on` at 8:35 PM ET.
+  - **T375 probes:** legacy anon JWT, claims checked; `{"action":"issue"}` with no contract_id and no scopes, so nothing can be issued. All three returned `400 invalid_body` (01:36:33, 01:36:48, 01:37:03Z). List with the anon JWT → `403 not_authorized`; no Authorization → `401`.
+  - Nothing was issued or changed. 8b (first real issue and revoke) needs its own OK. Report `.ada/claude-report-375.md`.
