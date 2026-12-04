@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, writeFileSync, chmodSync, rmSync, realpathSync, readFileSync, statSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -195,45 +196,118 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     expect(readFileSync(canaryPath, 'utf8').trim()).toMatch(/^[0-9a-f]{64}$/)
   })
 
-  it('checkLogsLocally verifies positive control and detects any capability leak without echoing secrets', async () => {
+  it('checkLogsLocally requires all 4 sources, run/canary correlation, and private privacy.json checks without echoing secrets', async () => {
     const { client } = fakeServer()
     expect(await runAcceptAgent({ dir, env: {}, client })).toEqual([])
     const canarySecret = readFileSync(path.join(dir, 'canary.secret'), 'utf8').trim()
+    const corr = JSON.parse(readFileSync(path.join(dir, 'correlation.json'), 'utf8'))
     const sha = s => createHash('sha256').update(s, 'utf8').digest('hex')
+    const GUEST_TOK = '66666666-6666-4666-8666-666666666666'
+    const OTHER_GID = '77777777-7777-4777-8777-777777777777'
 
-    const cleanLogs = [
-      `2026-12-04T22:00:00Z POST /functions/v1/delegated-counterpart-accept 403 credential_id=${GID} reason=delegation_refused x-trustflow-grant: [redacted]`,
-      `2026-12-04T22:00:01Z POST /functions/v1/delegated-counterpart-accept 201 contract_id=${CID} event_id=${EID} credential_id=${GID}`,
-    ].join('\n')
-    expect(checkLogsLocally({ dir, logText: cleanLogs, extraForbidden: ['cp@example.test'] })).toEqual({
+    const makeCleanBundle = () => ({
+      sources: {
+        edge_logs: [
+          { timestamp: corr.canary_sent_at, path: '/functions/v1/delegated-counterpart-accept', status: 403, header: 'x-trustflow-grant: [redacted]' },
+        ],
+        function_edge_logs: [
+          { timestamp: corr.finished_at, path: '/functions/v1/delegated-counterpart-accept', status: 201 },
+        ],
+        function_logs: [
+          { timestamp: corr.canary_sent_at, credential_id: GID, reason: 'delegation_refused' },
+          { timestamp: corr.finished_at, credential_id: GID, contract_id: CID, event_id: EID },
+        ],
+        postgres_logs: [
+          { timestamp: corr.finished_at, message: `accept_invitation_delegated contract_id=${CID}` },
+        ],
+      },
+    })
+
+    // Missing or non-0600 privacy.json fails closed.
+    expect(() => checkLogsLocally({ dir, logs: makeCleanBundle() })).toThrow(/privacy\.json/)
+    const privPath = path.join(dir, 'privacy.json')
+    writeFileSync(privPath, JSON.stringify({ counterpart_address: 'cp@example.test', guest_tokens: [GUEST_TOK] }))
+    chmodSync(privPath, 0o644)
+    expect(() => checkLogsLocally({ dir, logs: makeCleanBundle() })).toThrow(/0600/)
+    chmodSync(privPath, 0o600)
+
+    // Clean structured bundle with all 4 sources and correlated canary/run evidence passes.
+    expect(checkLogsLocally({ dir, logs: makeCleanBundle() })).toEqual({
       ok: true,
-      positiveControl: true,
+      sourcesChecked: ['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs'],
+      canaryEvidence: true,
+      runCorrelation: true,
       findings: [],
     })
 
-    // Missing positive control fails closed.
-    const emptyRes = checkLogsLocally({ dir, logText: 'unrelated healthcheck log\n' })
-    expect(emptyRes.ok).toBe(false)
-    expect(emptyRes.positiveControl).toBe(false)
-    expect(emptyRes.findings).toContain('missing_positive_control')
+    // Invalid/unstructured input fails closed.
+    expect(checkLogsLocally({ dir, logs: 'plain text /functions/v1/delegated-counterpart-accept' }).findings)
+      .toContain('invalid_log_bundle')
 
-    // Every capability leak is caught locally and reported ONLY by non-secret category label.
-    const cases = [
-      ['canary_secret_window', `${cleanLogs}\nleak ${canarySecret.slice(13, 21)}\n`, canarySecret.slice(13, 21)],
-      ['canary_token', `${cleanLogs}\nleak ${GID}.${canarySecret}\n`, canarySecret],
-      ['canary_secret_sha256', `${cleanLogs}\nleak ${sha(canarySecret)}\n`, sha(canarySecret)],
-      ['grant_secret_window', `${cleanLogs}\nleak ${SECRET.slice(4, 12)}\n`, SECRET.slice(4, 12)],
-      ['grant_token', `${cleanLogs}\nleak ${GID}.${SECRET}\n`, SECRET],
-      ['grant_secret_sha256', `${cleanLogs}\nleak ${sha(SECRET)}\n`, sha(SECRET)],
-      ['invite_token', `${cleanLogs}\nleak ${INVITE.toUpperCase()}\n`, INVITE],
-      ['grant_header_value', `${cleanLogs}\nx-trustflow-grant: deadbeef12345678\n`, 'deadbeef12345678'],
-      ['extra_forbidden', `${cleanLogs}\nemail=CP@EXAMPLE.TEST\n`, 'cp@example.test'],
+    // Missing any required source fails closed with missing_source:<name>.
+    for (const missing of ['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs']) {
+      const b = makeCleanBundle()
+      delete b.sources[missing]
+      const res = checkLogsLocally({ dir, logs: b })
+      expect(res.ok, missing).toBe(false)
+      expect(res.findings, missing).toContain(`missing_source:${missing}`)
+    }
+
+    // Rejects unrelated route evidence (stale timestamp, wrong status, or different grant_id).
+    const staleTs = new Date(Date.parse(corr.started_at) - 600_000).toISOString()
+    const staleBundle = makeCleanBundle()
+    staleBundle.sources.edge_logs = [{ timestamp: staleTs, path: '/functions/v1/delegated-counterpart-accept', status: 403 }]
+    staleBundle.sources.function_edge_logs = []
+    staleBundle.sources.function_logs = [{ timestamp: staleTs, credential_id: GID }]
+    const staleRes = checkLogsLocally({ dir, logs: staleBundle })
+    expect(staleRes.ok).toBe(false)
+    expect(staleRes.canaryEvidence).toBe(false)
+    expect(staleRes.runCorrelation).toBe(false)
+    expect(staleRes.findings).toEqual(expect.arrayContaining(['missing_canary_evidence', 'missing_run_correlation']))
+
+    const wrongGrantBundle = makeCleanBundle()
+    wrongGrantBundle.sources.edge_logs = [{ timestamp: corr.canary_sent_at, path: '/functions/v1/delegated-counterpart-accept', status: 403, credential_id: OTHER_GID }]
+    wrongGrantBundle.sources.function_logs = [{ timestamp: corr.canary_sent_at, credential_id: OTHER_GID, contract_id: CID }]
+    const wrongGrantRes = checkLogsLocally({ dir, logs: wrongGrantBundle })
+    expect(wrongGrantRes.ok).toBe(false)
+    expect(wrongGrantRes.canaryEvidence).toBe(false)
+    expect(wrongGrantRes.runCorrelation).toBe(false)
+
+    // Every documented privacy/capability leak across any source is caught without echoing the value.
+    const leakCases = [
+      ['canary_secret_window', 'edge_logs', `leak ${canarySecret.slice(13, 21)}`, canarySecret.slice(13, 21)],
+      ['canary_token', 'function_edge_logs', `leak ${GID}.${canarySecret}`, canarySecret],
+      ['canary_secret_sha256', 'function_logs', `leak ${sha(canarySecret)}`, sha(canarySecret)],
+      ['grant_secret_window', 'function_logs', `leak ${SECRET.slice(4, 12)}`, SECRET.slice(4, 12)],
+      ['grant_token', 'edge_logs', `leak ${GID}.${SECRET}`, SECRET],
+      ['grant_secret_sha256', 'postgres_logs', `leak ${sha(SECRET)}`, sha(SECRET)],
+      ['invite_token', 'postgres_logs', `leak ${INVITE.toUpperCase()}`, INVITE],
+      ['grant_header_value', 'edge_logs', 'x-trustflow-grant: deadbeef12345678', 'deadbeef12345678'],
+      ['counterpart_address', 'postgres_logs', 'hirer=CP@EXAMPLE.TEST', 'cp@example.test'],
+      ['guest_token', 'function_logs', `tok=${GUEST_TOK}`, GUEST_TOK],
+      ['guest_token', 'function_edge_logs', 'guest_access_token=abcdef0123456789', 'abcdef0123456789'],
     ]
-    for (const [expectedFinding, logText, leakedValue] of cases) {
-      const res = checkLogsLocally({ dir, logText, extraForbidden: ['cp@example.test'] })
-      expect(res.ok, expectedFinding).toBe(false)
-      expect(res.findings, expectedFinding).toContain(expectedFinding)
+    for (const [expectedFinding, source, message, leakedValue] of leakCases) {
+      const b = makeCleanBundle()
+      b.sources[source].push({ timestamp: corr.finished_at, message })
+      const res = checkLogsLocally({ dir, logs: b })
+      expect(res.ok, `${expectedFinding} in ${source}`).toBe(false)
+      expect(res.findings, `${expectedFinding} in ${source}`).toContain(expectedFinding)
       expect(JSON.stringify(res), expectedFinding).not.toContain(leakedValue)
     }
+
+    // CLI --check-logs works offline on a 0600 JSON bundle and never prints sensitive values.
+    const logFile = path.join(dir, 'logs.fetched.json')
+    writeFileSync(logFile, JSON.stringify(makeCleanBundle()))
+    chmodSync(logFile, 0o600)
+    const cliOut = execFileSync(process.execPath, ['scripts/agents/counterpart-accept-agent.mjs', '--check-logs', logFile], {
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, TF_CHANNEL_DIR: dir },
+      encoding: 'utf8',
+    })
+    expect(cliOut).toContain('logs: PASS (sources=4/4, canary=true, run_corr=true, findings=none)')
+    expect(cliOut).not.toContain(SECRET)
+    expect(cliOut).not.toContain(canarySecret)
+    expect(cliOut).not.toContain('cp@example.test')
+    expect(cliOut).not.toContain(GUEST_TOK)
   })
 })

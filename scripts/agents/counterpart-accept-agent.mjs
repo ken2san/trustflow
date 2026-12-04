@@ -35,7 +35,7 @@
 
 import path from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, constants, fstatSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { installPinnedFetch } from '../lib/pinnedFetch.mjs'
 import {
@@ -72,12 +72,33 @@ export function isOwnAcceptance(json, grantId) {
 }
 
 const ROUTE_PATH = '/functions/v1/delegated-counterpart-accept'
+const REQUIRED_LOG_SOURCES = Object.freeze(['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs'])
 const HEX64 = /^[0-9a-f]{64}$/
+const WINDOW_BEFORE_MS = 5_000
+const WINDOW_AFTER_MS = 60_000
 const sha256Hex = s => createHash('sha256').update(s, 'utf8').digest('hex')
 
 function writePrivateFile(filePath, content) {
   writeFileSync(filePath, content, { mode: 0o600 })
   chmodSync(filePath, 0o600)
+}
+
+function readPrivateFile(filePath, label) {
+  let fd
+  try { fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW) } catch {
+    throw new ClientError(`${label} cannot be opened (missing, unreadable or a symlink)`)
+  }
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile()) throw new ClientError(`${label} is not a regular file`)
+    if (st.uid !== process.getuid()) throw new ClientError(`${label} is not owned by this user`)
+    if ((st.mode & 0o7777) !== 0o600) throw new ClientError(`${label} mode must be exactly 0600`)
+    return readFileSync(fd, 'utf8')
+  } catch (e) {
+    throw e instanceof ClientError ? e : new ClientError(`${label} cannot be read`)
+  } finally {
+    closeSync(fd)
+  }
 }
 
 function hasAnyHexWindow(haystackLower, hex64) {
@@ -88,12 +109,63 @@ function hasAnyHexWindow(haystackLower, hex64) {
   return false
 }
 
+function parseIsoMs(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    // Support epoch ms or epoch microseconds/seconds defensively only when unambiguous.
+    if (v > 1e14) return Math.floor(v / 1000)
+    if (v > 1e11) return v
+    if (v > 1e9) return v * 1000
+    return null
+  }
+  if (typeof v !== 'string' || !v.trim()) return null
+  const ms = Date.parse(v)
+  return Number.isFinite(ms) ? ms : null
+}
+
+function entryTimestampMs(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  return parseIsoMs(entry.timestamp ?? entry.ts ?? entry.event_timestamp ?? null)
+}
+
+function inRunWindow(tsMs, startMs, endMs) {
+  return tsMs !== null && tsMs >= startMs - WINDOW_BEFORE_MS && tsMs <= endMs + WINDOW_AFTER_MS
+}
+
+function readCorrelation(dir) {
+  let corr
+  try { corr = JSON.parse(readPrivateFile(path.join(dir, 'correlation.json'), 'correlation.json')) } catch (e) {
+    throw e instanceof ClientError ? e : new ClientError('correlation.json is malformed')
+  }
+  const startMs = parseIsoMs(corr?.started_at)
+  const endMs = parseIsoMs(corr?.finished_at) ?? parseIsoMs(corr?.canary_sent_at)
+  if (!RUN_ID.test(corr?.run ?? '') || !UUID.test(corr?.grant_id ?? '') || corr?.path !== ROUTE_PATH || startMs === null || endMs === null) {
+    throw new ClientError('correlation.json is missing required non-secret correlation fields')
+  }
+  return { corr, startMs, endMs }
+}
+
+function readPrivacyInputs(dir) {
+  let priv
+  try { priv = JSON.parse(readPrivateFile(path.join(dir, 'privacy.json'), 'privacy.json')) } catch (e) {
+    throw e instanceof ClientError ? e : new ClientError('privacy.json is malformed')
+  }
+  const address = typeof priv?.counterpart_address === 'string' ? priv.counterpart_address.trim() : ''
+  if (!address) throw new ClientError('privacy.json must include a non-empty counterpart_address')
+  const guestTokens = priv?.guest_tokens === undefined ? [] : priv.guest_tokens
+  if (!Array.isArray(guestTokens) || guestTokens.some(t => typeof t !== 'string' || t.trim().length === 0)) {
+    throw new ClientError('privacy.json guest_tokens must be an array of non-empty strings')
+  }
+  return { counterpartAddress: address, guestTokens: guestTokens.map(t => t.trim()) }
+}
+
 /**
- * Match fetched logs locally against privately retained canary & grant secrets.
- * Reads secrets only from the private 0700 channel dir; returns ONLY non-secret
- * category labels (never any secret, canary, invite, hash, or raw log line).
+ * Match structured fetched logs locally against privately retained canary,
+ * grant, invite, and privacy inputs (`privacy.json`: counterpart address +
+ * guest tokens). Requires structured coverage of all 4 named sources and
+ * positive evidence correlated to THIS run/canary (time window + path + status
+ * + run grant_id/contract_id/event_id). Returns ONLY non-secret category labels.
  */
-export function checkLogsLocally({ dir: given, logText, extraForbidden = [] }) {
+export function checkLogsLocally({ dir: given, logs }) {
   if (!given) throw new ClientError('TF_CHANNEL_DIR is not set')
   const dir = assertPrivateDir(given)
   const cfg = readAcceptConfig(dir)
@@ -101,38 +173,100 @@ export function checkLogsLocally({ dir: given, logText, extraForbidden = [] }) {
   if (grantId !== cfg.grant_id) throw new ClientError('the grant file and accept.json name different grants')
   const secret = grant.slice(grantId.length + 1)
 
-  let canarySecret
-  try { canarySecret = readFileSync(path.join(dir, 'canary.secret'), 'utf8').trim() } catch {
-    throw new ClientError('no canary.secret in the channel dir')
-  }
+  const canarySecret = readPrivateFile(path.join(dir, 'canary.secret'), 'canary.secret').trim()
   if (!HEX64.test(canarySecret)) throw new ClientError('canary.secret is malformed')
-  if (typeof logText !== 'string') throw new ClientError('logText must be a string')
 
-  const lower = logText.toLowerCase()
-  const findings = []
-  const positiveControl = lower.includes('delegated-counterpart-accept')
-  if (!positiveControl) findings.push('missing_positive_control')
+  const { corr, startMs, endMs } = readCorrelation(dir)
+  if (corr.grant_id !== grantId) throw new ClientError('correlation.json and grant file name different grants')
+  const { counterpartAddress, guestTokens } = readPrivacyInputs(dir)
 
-  const canaryToken = `${grantId}.${canarySecret}`.toLowerCase()
-  if (lower.includes(canaryToken)) findings.push('canary_token')
-  if (hasAnyHexWindow(lower, canarySecret)) findings.push('canary_secret_window')
-  if (lower.includes(sha256Hex(canarySecret))) findings.push('canary_secret_sha256')
-
-  if (lower.includes(grant.toLowerCase())) findings.push('grant_token')
-  if (hasAnyHexWindow(lower, secret)) findings.push('grant_secret_window')
-  if (lower.includes(sha256Hex(secret))) findings.push('grant_secret_sha256')
-
-  if (lower.includes(cfg.invite_token.toLowerCase())) findings.push('invite_token')
-  if (/x-trustflow-grant["']?\s*[:=]\s*["']?[^"'\s,\r\n]*[0-9a-f]{8}/i.test(logText)) {
-    findings.push('grant_header_value')
+  let parsed = logs
+  if (typeof logs === 'string') {
+    try { parsed = JSON.parse(logs) } catch { parsed = null }
   }
-  for (const val of extraForbidden) {
-    if (typeof val === 'string' && val.length > 0 && lower.includes(val.toLowerCase())) {
-      if (!findings.includes('extra_forbidden')) findings.push('extra_forbidden')
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.sources || typeof parsed.sources !== 'object' || Array.isArray(parsed.sources)) {
+    return { ok: false, sourcesChecked: [], canaryEvidence: false, runCorrelation: false, findings: ['invalid_log_bundle'] }
+  }
+
+  const findings = []
+  const addFinding = label => { if (!findings.includes(label)) findings.push(label) }
+  const sourcesChecked = []
+  for (const name of REQUIRED_LOG_SOURCES) {
+    if (!Array.isArray(parsed.sources[name])) {
+      addFinding(`missing_source:${name}`)
+    } else {
+      sourcesChecked.push(name)
     }
   }
 
-  return { ok: findings.length === 0, positiveControl, findings }
+  // Positive control 1: HTTP edge logs show THIS run's canary/route request
+  // within this run's UTC window (rejects unrelated route lines outside the window).
+  const httpEntries = [
+    ...(Array.isArray(parsed.sources.edge_logs) ? parsed.sources.edge_logs : []),
+    ...(Array.isArray(parsed.sources.function_edge_logs) ? parsed.sources.function_edge_logs : []),
+  ]
+  const expectedCanaryStatus = typeof corr.canary_status === 'number' ? corr.canary_status : 403
+  const canaryEvidence = httpEntries.some((entry) => {
+    if (!entry || typeof entry !== 'object') return false
+    const tsMs = entryTimestampMs(entry)
+    if (!inRunWindow(tsMs, startMs, endMs)) return false
+    const text = JSON.stringify(entry).toLowerCase()
+    if (!text.includes(ROUTE_PATH)) return false
+    const status = entry.status ?? entry.status_code ?? entry.response?.status_code ?? null
+    if (Number(status) !== expectedCanaryStatus) return false
+    // If the entry carries a grant/credential id, it must match this run's grant_id.
+    const seenGrant = entry.credential_id ?? entry.grant_id ?? null
+    if (seenGrant !== null && String(seenGrant).toLowerCase() !== grantId.toLowerCase()) return false
+    return true
+  })
+  if (!canaryEvidence) addFinding('missing_canary_evidence')
+
+  // Positive control 2: function/app logs show THIS run's non-secret correlation
+  // id (grant_id, and contract_id/event_id when present) inside this run's UTC window.
+  const fnEntries = Array.isArray(parsed.sources.function_logs) ? parsed.sources.function_logs : []
+  const runCorrelation = fnEntries.some((entry) => {
+    if (!entry || typeof entry !== 'object') return false
+    const tsMs = entryTimestampMs(entry)
+    if (!inRunWindow(tsMs, startMs, endMs)) return false
+    const text = JSON.stringify(entry).toLowerCase()
+    if (!text.includes(grantId.toLowerCase())) return false
+    if (corr.contract_id && text.includes('contract_id') && !text.includes(corr.contract_id.toLowerCase())) return false
+    return true
+  })
+  if (!runCorrelation) addFinding('missing_run_correlation')
+
+  // Privacy & capability scan across EVERY entry in all present sources.
+  const canaryToken = `${grantId}.${canarySecret}`.toLowerCase()
+  const canarySha = sha256Hex(canarySecret)
+  const grantToken = grant.toLowerCase()
+  const grantSha = sha256Hex(secret)
+  const inviteLower = cfg.invite_token.toLowerCase()
+  const addressLower = counterpartAddress.toLowerCase()
+  const guestTokensLower = guestTokens.map(t => t.toLowerCase())
+
+  for (const name of sourcesChecked) {
+    for (const entry of parsed.sources[name]) {
+      const raw = typeof entry === 'string' ? entry : JSON.stringify(entry ?? '')
+      const lower = raw.toLowerCase()
+      if (lower.includes(canaryToken)) addFinding('canary_token')
+      if (hasAnyHexWindow(lower, canarySecret)) addFinding('canary_secret_window')
+      if (lower.includes(canarySha)) addFinding('canary_secret_sha256')
+      if (lower.includes(grantToken)) addFinding('grant_token')
+      if (hasAnyHexWindow(lower, secret)) addFinding('grant_secret_window')
+      if (lower.includes(grantSha)) addFinding('grant_secret_sha256')
+      if (lower.includes(inviteLower)) addFinding('invite_token')
+      if (lower.includes(addressLower)) addFinding('counterpart_address')
+      if (guestTokensLower.some(t => lower.includes(t))) addFinding('guest_token')
+      if (/guest[_-]?access[_-]?token["']?\s*[:=]\s*["']?[^"'\s,\r\n]*[0-9a-f]{8}/i.test(raw)) {
+        addFinding('guest_token')
+      }
+      if (/x-trustflow-grant["']?\s*[:=]\s*["']?[^"'\s,\r\n]*[0-9a-f]{8}/i.test(raw)) {
+        addFinding('grant_header_value')
+      }
+    }
+  }
+
+  return { ok: findings.length === 0, sourcesChecked, canaryEvidence, runCorrelation, findings }
 }
 
 /**
@@ -242,10 +376,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     assertGrantOnly()
     if (process.argv[2] === '--check-logs') {
       const logFile = process.argv[3]
-      if (!logFile) throw new ClientError('usage: --check-logs <fetched-log-file>')
-      const logText = readFileSync(logFile, 'utf8')
-      const res = checkLogsLocally({ dir: process.env.TF_CHANNEL_DIR, logText })
-      console.log(`logs: ${res.ok ? 'PASS' : 'FAIL'} (positive_control=${res.positiveControl}, findings=${res.findings.length ? res.findings.join(',') : 'none'})`)
+      if (!logFile) throw new ClientError('usage: --check-logs <fetched-log-json-file>')
+      const rawLogs = readPrivateFile(logFile, 'the fetched log file')
+      const res = checkLogsLocally({ dir: process.env.TF_CHANNEL_DIR, logs: rawLogs })
+      console.log(`logs: ${res.ok ? 'PASS' : 'FAIL'} (sources=${res.sourcesChecked.length}/${REQUIRED_LOG_SOURCES.length}, canary=${res.canaryEvidence}, run_corr=${res.runCorrelation}, findings=${res.findings.length ? res.findings.join(',') : 'none'})`)
       if (!res.ok) process.exit(1)
       return
     }
