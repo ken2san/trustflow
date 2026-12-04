@@ -1426,3 +1426,12 @@ Kept as constraints, not stories.
   - **Deploy:** from the main checkout, the same path as E2E v14. `manage-entry-agent-credential` went v3 → v4, ACTIVE, `verify_jwt` true, `ezbr` `b2b929b29a5de8a8a537693a3ca35ecebb7be7b9b09f0943ef48c378a9eab713` (= expected). The other five hashes are unchanged.
   - **Note:** all six versions already read one higher than the step 1 record before the deploy. Their `updated_at` values are all before step 1 and the hashes are identical, so the code did not change.
   - **5v probes:** issue → `503 issuance_disabled`; list with the anon JWT only → `403 not_authorized`; no header → `401`. `git status` is clean.
+- 2026-12-04 ~01:25 UTC **Step 6 PASS** (Claude, batched OK):
+  - **Pre-checks:** fetch; origin/main = `f8668cc`, an ancestor of the pin; 17 commits; the migration diff is only the caps file; 0 key-like strings in the range.
+  - **Push:** `git push origin b709e52…:refs/heads/main`, fast-forward `f8668cc..b709e52`.
+  - **Verify:**
+    - CI `verify`: success;
+    - Vercel production `dpl_5Vk8y6eBL8JbtiNjKeHv6cuShVku`, READY, built from `b709e52`, with the alias `project-trustflow.vercel.app` pointing to that deployment;
+    - the live bundle carries the B4 strings ("Issue a new credential anyway", `issue_limit`, `list_incomplete`) and the production ref.
+  - **New rollback target for the frontend:** `dpl_4nzcuGGLKpdYkE5qe47Un7AppuzA`, as before.
+  - **Remaining:** step 7 (Claude's read-only stop check and Kenji's `smoke:prod`), then 8a/8b under separate OKs. Local `main` is still ahead of origin; per the runbook, a plain push waits until B5 is done.
