@@ -1399,3 +1399,7 @@ Kept as constraints, not stories.
     - Damaging the file after the commit gives `1C OK`, and 4-pre then refuses on the mismatch.
   - The real `onec_check` accepts the happy file, and all four blocks pass `bash -n`. Report `.ada/claude-report-372.md`.
 - 2026-12-03 T373 (Claude, a one-time 1Password exception, names only): BLOCKED. `op item list` could not connect to the 1Password desktop app, inside or outside the sandbox. Nothing was read. The registry has only `Supabase_Kenji` (`wwtc7hxv5jarh3cbinx2igoa44`) with an E2E password field; it records no production DB password field. Report `.ada/claude-report-373.md`.
+- 2026-12-03 T373 re-run (Claude, names only, after Kenji restarted the Mac): `op` works now. Two candidates for the production DB password:
+  - suggested: `Supabase_Kenji` field `trustflow password DB`, i.e. `op://Private/wwtc7hxv5jarh3cbinx2igoa44/trustflow password DB`, or by field id `…/onvk72remc2xawzjspwp3haeby`. It pairs with the registry's E2E field.
+  - alternative: DATABASE item `Trustflow` (`buy5pd5fokxq72wvlmaflcwb5a`) field `password`. Kenji can settle it by checking that item's server in the app.
+  - No value was read. Report `.ada/claude-report-373.md`.
