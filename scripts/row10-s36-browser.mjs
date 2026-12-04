@@ -20,10 +20,18 @@
 // clicked while one is in flight. Credential responses are logged without
 // secrets; close the window to finish.
 //
+// `--drive` (T379): M1–M7 of the manual run, driven by Playwright with the
+// real second mailbox. The address is read from /tmp/s36-cp-email. At each
+// code step it writes `WAITING FOR OTP #n` to the report, wakes 棟梁 once,
+// and polls /tmp/s36-otp.txt for up to 5 minutes (then deletes it). Neither
+// the address nor the code is printed. Revokes every live grant at the end.
+//
 // Writes on E2E: one contract per run; in --manual, the grants Kenji issues.
 // Prints no token, key, secret or address.
 
 import { chromium } from '@playwright/test'
+import { readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { SUPABASE_URL, SUPABASE_KEY, EARNER_EMAIL, EARNER_PASSWORD } from '../tests/e2e/liveEnv.js'
 
 const REF = new URL(SUPABASE_URL).hostname.split('.')[0]
@@ -33,6 +41,7 @@ if (REF !== 'yqjtawffpesplqyurlpj') {
 }
 const APP = 'http://localhost:5173'
 const MANUAL = process.argv.includes('--manual')
+const DRIVE = process.argv.includes('--drive')
 const FN = '/functions/v1/manage-entry-agent-credential'
 const tail = (s) => String(s ?? '').slice(-8)
 
@@ -209,8 +218,150 @@ async function manual() {
   console.log(`\nE2E rows: contract ${deal.id}; grants: ${[...new Set(log.filter(c => c.grant).map(c => c.grant))].join(', ') || 'none'}`)
 }
 
+const TOKEN_SHAPE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[0-9a-f]{64}/
+const OTP_FILE = '/tmp/s36-otp.txt'
+const REPORT = '.ada/claude-report-379.md'
+
+async function waitForOtp(n) {
+  rmSync(OTP_FILE, { force: true })
+  writeFileSync(REPORT, `WAITING FOR OTP #${n}\n\nT379 harness (scripts/row10-s36-browser.mjs --drive) sent a sign-in code to the second mailbox and is polling /tmp/s36-otp.txt for up to 5 minutes. Write only the code there.\n`)
+  console.log(`waiting for OTP #${n} (polling ${OTP_FILE}, 5 min)`)
+  try {
+    execFileSync(`${process.env.HOME}/code/project-ada-mcp/bin/touryou-wake`,
+      ['project-trustflow', 'claude', 'blocked', '--task', '379', '--report', REPORT], { stdio: 'ignore' })
+    console.log('wake sent')
+  } catch { console.log('wake failed') }
+  const end = Date.now() + 5 * 60_000
+  while (Date.now() < end) {
+    if (existsSync(OTP_FILE)) {
+      const code = readFileSync(OTP_FILE, 'utf8').trim()
+      if (/^\d{6,10}$/.test(code)) { rmSync(OTP_FILE, { force: true }); console.log(`OTP #${n} received`); return code }
+    }
+    await new Promise(r => setTimeout(r, 1000))
+  }
+  throw new Error(`no OTP #${n} within 5 minutes`)
+}
+
+async function drive() {
+  const email = readFileSync('/tmp/s36-cp-email', 'utf8').trim()
+  if (!email.includes('@')) throw new Error('/tmp/s36-cp-email holds no address')
+  if (email.toLowerCase() === EARNER_EMAIL.trim().toLowerCase()) throw new Error('the counterpart address must not be the QA earner')
+  if (!await gateOn()) throw new Error('E2E ENTRY_CREDENTIAL_ISSUANCE is not on; nothing written')
+  const owner = await passwordSession()
+  const deal = await createDeal(owner.access_token, email, 'drive')
+  console.log(`E2E contract written: ${deal.id}`)
+  const browser = await chromium.launch({ headless: false })
+  const context = await browser.newContext({ baseURL: APP })
+  await context.addInitScript(() => localStorage.setItem('tf_onboarded', '1'))
+  const log = []
+  await recordCredentialCalls(context, log, { holdIssueMs: 6000 })
+  const page = await context.newPage()
+  const section = page.getByTestId('counterpart-entry')
+  const panel = section.getByRole('region', { name: 'Agent credentials' })
+  const noToken = async () => !TOKEN_SHAPE.test(await page.locator('body').innerText())
+  let otps = 0
+
+  const verify = async () => {
+    await section.getByLabel('Email address for your verified account').fill(email)
+    await section.getByRole('button', { name: 'Send me a code' }).click()
+    await section.getByLabel('Verification code').waitFor({ timeout: 20_000 })
+    const code = await waitForOtp(++otps)
+    await section.getByLabel('Verification code').fill(code)
+    await section.getByRole('button', { name: 'Confirm code' }).click()
+    await section.getByText('Signed in as').waitFor({ timeout: 20_000 })
+    await panel.waitFor({ timeout: 15_000 })
+  }
+  const issueRead = async () => {
+    await panel.getByLabel('Read deal & receipt').check()
+    await panel.getByRole('button', { name: 'Issue credential' }).click()
+  }
+  const liveIds = () => {
+    const last = [...log].reverse().find(c => c.action === 'list' && c.status === 200)
+    return (last?.grants ?? []).filter(g => g.endsWith(':live')).map(g => g.split(':')[0])
+  }
+  const revokeAll = async () => {
+    for (let i = 0; i < 10; i++) {
+      const btn = panel.getByRole('button', { name: 'Revoke', exact: true })
+      if (await btn.count() === 0) break
+      const before = log.filter(c => c.action === 'revoke').length
+      await btn.first().click()
+      await waitFor(() => log.filter(c => c.action === 'revoke').length > before)
+      const r = log.filter(c => c.action === 'revoke').at(-1)
+      check(`revoke → 200`, r.status === 200, `${r.status} ${r.error ?? ''}`)
+      await page.waitForTimeout(800)
+    }
+  }
+
+  try {
+    await page.goto(`/?token=${deal.invite}`)
+    await section.waitFor({ timeout: 20_000 })
+
+    // M1
+    await verify()
+    check('M1 real code verifies the second mailbox; panel shows', await panel.isVisible())
+
+    // M2
+    await issueRead()
+    const dialog = page.getByRole('dialog')
+    await dialog.waitFor({ timeout: 20_000 })
+    const m2 = log.filter(c => c.action === 'issue').at(-1)
+    check('M2 issue → 201 counterpart_account, grant id', m2?.status === 201 && Boolean(m2.grant), `${m2?.status} ${m2?.error ?? ''}`)
+    check('M2 dialog reveals a token of the issued grant', TOKEN_SHAPE.test(await dialog.innerText()) && (await dialog.innerText()).includes(m2.grant))
+    await dialog.getByRole('button', { name: 'Done' }).click()
+    await page.waitForTimeout(1500)
+    check('M2 reveal closed, no token on the page', (await page.getByRole('dialog').count()) === 0 && await noToken())
+    check('M2 list shows the grant live', liveIds().includes(m2.grant) && await panel.getByText(`${m2.grant.slice(0, 8)}…`).isVisible())
+
+    // M3
+    await revokeAll()
+    await page.waitForTimeout(1000)
+    check('M3 grant revoked (UI and list)', await panel.getByText('revoked', { exact: true }).first().isVisible() && !liveIds().includes(m2.grant))
+
+    // M4
+    const issuesBefore = log.filter(c => c.action === 'issue').length
+    await issueRead()
+    await page.waitForTimeout(1000)
+    await section.getByRole('button', { name: 'Use a different account' }).click()
+    await waitFor(() => log.filter(c => c.action === 'issue').length > issuesBefore, 20_000)
+    await page.waitForTimeout(7000)
+    const m4 = log.filter(c => c.action === 'issue').at(-1)
+    check('M4 superseded issue still reached E2E (201, grant written)', m4.status === 201 && Boolean(m4.grant), `${m4.status} ${m4.error ?? ''}`)
+    check('M4 no dialog and no token anywhere after the switch', (await page.getByRole('dialog').count()) === 0 && await noToken())
+    check('M4 panel gone after the switch', (await panel.count()) === 0)
+
+    // M5
+    await verify()
+    await page.waitForTimeout(1500)
+    check('M5 re-verified: the M4 grant is listed live, no token', liveIds().includes(m4.grant) && await noToken())
+    console.log(`      M5 unclear-answer note shown: ${await panel.getByText(/did not get a clear answer|may have created a credential/).count() > 0}`)
+    await revokeAll()
+    await panel.getByRole('button', { name: 'Refresh' }).click()
+    await page.waitForTimeout(2000)
+    check('M5 no live grant left after revoke + refresh', liveIds().length === 0 && (await panel.getByRole('button', { name: 'Revoke', exact: true }).count()) === 0)
+
+    // M6
+    await section.getByRole('button', { name: 'Use a different account' }).click()
+    await section.getByLabel('Email address for your verified account').fill(email)
+    await section.getByRole('button', { name: 'Send me a code' }).click()
+    await section.getByLabel('Verification code').waitFor({ timeout: 20_000 })
+    await page.reload()
+    await section.waitFor({ timeout: 20_000 })
+    check('M6 reload mid-verify: invite kept, section starts over with no account',
+      new URL(page.url()).searchParams.get('token') === deal.invite
+      && await section.getByLabel('Email address for your verified account').isVisible()
+      && (await section.getByText('Signed in as').count()) === 0)
+  } finally {
+    const grants = [...new Set(log.filter(c => c.grant).map(c => c.grant))]
+    console.log(`credential calls: ${JSON.stringify(log)}`)
+    await browser.close()
+    await fetch(`${SUPABASE_URL}/auth/v1/logout?scope=local`, { method: 'POST', headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${owner.access_token}` } }).catch(() => {})
+    console.log(`\n${results.filter(r => r.ok).length}/${results.length} PASS. E2E rows: contract ${deal.id}; grants: ${grants.join(', ') || 'none'}`)
+  }
+}
+
 try {
-  if (MANUAL) await manual()
+  if (DRIVE) await drive()
+  else if (MANUAL) await manual()
   else await automated()
 } catch (e) {
   console.error(`STOP: ${e.message}`)
