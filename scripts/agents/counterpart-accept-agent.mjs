@@ -155,7 +155,16 @@ function entryStatusCode(entry) {
 
 function entryTraceparent(entry) {
   if (!entry || typeof entry !== 'object') return null
-  const raw = entry.request?.headers?.traceparent ?? entry.metadata?.request?.headers?.traceparent ?? entry.traceparent ?? null
+  // Documented structured request header ONLY (nested or exact flattened key);
+  // never top-level `traceparent` or `trace_id`.
+  const attrs = entry.log_attributes && typeof entry.log_attributes === 'object' ? entry.log_attributes : null
+  const raw = entry.request?.headers?.traceparent
+    ?? entry.metadata?.request?.headers?.traceparent
+    ?? entry['request.headers.traceparent']
+    ?? entry['metadata.request.headers.traceparent']
+    ?? attrs?.['request.headers.traceparent']
+    ?? attrs?.request?.headers?.traceparent
+    ?? null
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim().toLowerCase()
   return TRACEPARENT_RE.test(trimmed) ? trimmed : null
@@ -275,10 +284,12 @@ export function checkLogsLocally({ dir: given, logs }) {
   }
 
   // Positive control 1: exact canary 403 anchor in `function_edge_logs` ONLY,
-  // bound by this run's unique non-secret `canary_traceparent`, exact pathname,
-  // exact status 403 (never 200/201), run UTC window, and exact `execution_id`.
+  // bound by this run's unique non-secret `canary_traceparent` in the documented
+  // request header, exact pathname, exact status 403 (never 200/201), run UTC
+  // window, exact `execution_id`, and non-conflicting function/project identity.
   const fnEdgeEntries = sourceRows.function_edge_logs ?? []
   const anchors = []
+  let anchorIdentityConflict = false
   for (const entry of fnEdgeEntries) {
     if (!entry || typeof entry !== 'object') continue
     if (!inRunWindow(entryTimestampMs(entry), startMs, endMs)) continue
@@ -286,49 +297,74 @@ export function checkLogsLocally({ dir: given, logs }) {
     if (entryStatusCode(entry) !== 403) continue
     if (entryTraceparent(entry) !== corr.canary_traceparent) continue
     const rowProj = entryProjectRef(entry)
-    if (rowProj !== null && rowProj !== E2E_PROJECT_REF) continue
+    const rowSlug = entryFunctionSlug(entry)
+    const seenGrant = entry.credential_id ?? entry.grant_id ?? null
+    if ((rowProj !== null && rowProj !== E2E_PROJECT_REF)
+      || (rowSlug !== null && rowSlug !== ROUTE_SLUG)
+      || (seenGrant !== null && String(seenGrant).toLowerCase() !== grantId.toLowerCase())) {
+      anchorIdentityConflict = true
+      continue
+    }
     const execId = entryExecutionId(entry)
     if (!execId) continue
     anchors.push({
       executionId: execId,
       functionId: entryFunctionId(entry),
-      slug: entryFunctionSlug(entry),
+      slug: rowSlug,
     })
   }
   const uniqueExecIds = [...new Set(anchors.map(a => a.executionId))]
+  const uniqueAnchorFnIds = [...new Set(anchors.map(a => a.functionId).filter(Boolean))]
   let anchor = null
-  if (uniqueExecIds.length === 0) {
+  if (anchorIdentityConflict) {
+    addFinding('inconsistent_canary_identity')
     addFinding('missing_canary_anchor')
-  } else if (uniqueExecIds.length > 1) {
+  } else if (uniqueExecIds.length === 0) {
+    addFinding('missing_canary_anchor')
+  } else if (uniqueExecIds.length > 1 || uniqueAnchorFnIds.length > 1) {
     addFinding('ambiguous_canary_anchor')
   } else {
-    anchor = anchors[0]
+    anchor = {
+      executionId: uniqueExecIds[0],
+      functionId: uniqueAnchorFnIds[0] ?? null,
+      slug: anchors.find(a => a.slug)?.slug ?? null,
+    }
   }
   const canaryAnchor = anchor !== null
 
   // Positive control 2: join the anchored `function_edge_logs` 403 row to
-  // `function_logs` via exact `execution_id` + compatible function/project
-  // identity inside this run's UTC window. Never accept grant/window alone or
-  // `request_id` substitution.
+  // `function_logs` via exact `execution_id` + consistent compatible function/
+  // project identity inside this run's UTC window. Reject any conflicting
+  // function name/slug, function_id, project_ref, or credential_id on any row
+  // sharing that execution_id.
   let executionJoin = false
   if (anchor) {
-    const fnEntries = sourceRows.function_logs ?? []
-    executionJoin = fnEntries.some((entry) => {
-      if (!entry || typeof entry !== 'object') return false
-      if (!inRunWindow(entryTimestampMs(entry), startMs, endMs)) return false
-      if (entryExecutionId(entry) !== anchor.executionId) return false
+    const fnEntries = (sourceRows.function_logs ?? []).filter(entry => (
+      entry && typeof entry === 'object'
+      && inRunWindow(entryTimestampMs(entry), startMs, endMs)
+      && entryExecutionId(entry) === anchor.executionId
+    ))
+    let joinIdentityConflict = false
+    let hasPositiveMatch = false
+    const seenFnIds = new Set(anchor.functionId ? [anchor.functionId] : [])
+    for (const entry of fnEntries) {
       const rowProj = entryProjectRef(entry)
-      if (rowProj !== null && rowProj !== E2E_PROJECT_REF) return false
       const rowFnId = entryFunctionId(entry)
       const rowSlug = entryFunctionSlug(entry)
-      if (anchor.functionId && rowFnId && rowFnId !== anchor.functionId) return false
-      if (rowSlug && rowSlug !== ROUTE_SLUG) return false
-      const hasCompatibleFnIdentity = Boolean((anchor.functionId && rowFnId === anchor.functionId) || rowSlug === ROUTE_SLUG)
-      if (!hasCompatibleFnIdentity) return false
       const seenGrant = entry.credential_id ?? entry.grant_id ?? null
-      if (seenGrant !== null && String(seenGrant).toLowerCase() !== grantId.toLowerCase()) return false
-      return true
-    })
+      if (rowProj !== null && rowProj !== E2E_PROJECT_REF) { joinIdentityConflict = true; continue }
+      if (rowSlug !== null && rowSlug !== ROUTE_SLUG) { joinIdentityConflict = true; continue }
+      if (seenGrant !== null && String(seenGrant).toLowerCase() !== grantId.toLowerCase()) { joinIdentityConflict = true; continue }
+      if (rowFnId) {
+        if (seenFnIds.size > 0 && !seenFnIds.has(rowFnId)) { joinIdentityConflict = true; continue }
+        seenFnIds.add(rowFnId)
+      }
+      if ((anchor.functionId && rowFnId === anchor.functionId) || rowSlug === ROUTE_SLUG) {
+        hasPositiveMatch = true
+      }
+    }
+    if (joinIdentityConflict) addFinding('inconsistent_canary_identity')
+    executionJoin = hasPositiveMatch && !joinIdentityConflict
   }
   if (!executionJoin) addFinding('missing_canary_execution_join')
 

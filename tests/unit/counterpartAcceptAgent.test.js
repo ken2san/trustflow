@@ -262,7 +262,7 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     expect(() => checkLogsLocally({ dir, logs: makeCleanBundle() })).toThrow(/0600/)
     chmodSync(privPath, 0o600)
 
-    // Clean structured bundle with exact traceparent anchor + execution_id + function_id join passes.
+    // Clean structured bundle with exact nested request.headers.traceparent anchor + execution_id + function_id join passes.
     expect(checkLogsLocally({ dir, logs: makeCleanBundle() })).toEqual({
       ok: true,
       sourcesChecked: ['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs'],
@@ -270,6 +270,45 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
       executionJoin: true,
       findings: [],
     })
+
+    // Exact flattened log_attributes['request.headers.traceparent'] also passes.
+    const flatHeader = makeCleanBundle()
+    flatHeader.sources.function_edge_logs = okSrc([makeCanaryEdgeRow({
+      request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: {} },
+      log_attributes: { 'request.headers.traceparent': corr.canary_traceparent },
+    })])
+    expect(checkLogsLocally({ dir, logs: flatHeader }).ok).toBe(true)
+
+    // Top-level traceparent or trace_id (not the documented structured request header) is rejected.
+    for (const badHeaderRow of [
+      makeCanaryEdgeRow({ request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: {} }, traceparent: corr.canary_traceparent }),
+      makeCanaryEdgeRow({ request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: {} }, trace_id: corr.canary_traceparent }),
+    ]) {
+      const b = makeCleanBundle()
+      b.sources.function_edge_logs = okSrc([badHeaderRow])
+      const res = checkLogsLocally({ dir, logs: b })
+      expect(res.ok).toBe(false)
+      expect(res.canaryAnchor).toBe(false)
+      expect(res.findings).toEqual(expect.arrayContaining(['missing_canary_anchor', 'missing_canary_execution_join']))
+    }
+
+    // Explicit conflicting function name/slug or inconsistent identity on anchor OR join row is rejected even when execution_id matches.
+    const conflictingAnchorSlug = makeCleanBundle()
+    conflictingAnchorSlug.sources.function_edge_logs = okSrc([makeCanaryEdgeRow({ function_name: 'log-event' })])
+    expect(checkLogsLocally({ dir, logs: conflictingAnchorSlug }).findings)
+      .toEqual(expect.arrayContaining(['inconsistent_canary_identity', 'missing_canary_anchor', 'missing_canary_execution_join']))
+
+    const conflictingJoinSlug = makeCleanBundle()
+    conflictingJoinSlug.sources.function_logs = okSrc([makeCanaryFnRow(), makeCanaryFnRow({ slug: 'log-event' })])
+    const conflictJoinRes = checkLogsLocally({ dir, logs: conflictingJoinSlug })
+    expect(conflictJoinRes.ok).toBe(false)
+    expect(conflictJoinRes.executionJoin).toBe(false)
+    expect(conflictJoinRes.findings).toEqual(expect.arrayContaining(['inconsistent_canary_identity', 'missing_canary_execution_join']))
+
+    const conflictingJoinFnId = makeCleanBundle()
+    conflictingJoinFnId.sources.function_logs = okSrc([makeCanaryFnRow(), makeCanaryFnRow({ function_id: OTHER_FN_ID })])
+    expect(checkLogsLocally({ dir, logs: conflictingJoinFnId }).findings)
+      .toEqual(expect.arrayContaining(['inconsistent_canary_identity', 'missing_canary_execution_join']))
 
     // Missing source, bare empty array, non-ok status, wrong project_ref, or pre-run fetched_at all fail closed.
     for (const name of ['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs']) {
