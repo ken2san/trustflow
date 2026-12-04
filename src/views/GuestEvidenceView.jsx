@@ -267,7 +267,9 @@ export default function GuestEvidenceView({ evidence, reason, onBack, onExport }
             )}
             {identity.claimed_identity && (
               <div className="flex gap-2">
-                <dt className="text-slate-400">Address given when accepting this invitation</dt>
+                <dt className="text-slate-400">{identity.claimed_identity_verified === true
+                  ? 'Verified account that accepted this invitation'
+                  : 'Address given when accepting this invitation'}</dt>
                 <dd className="text-slate-200">{identity.claimed_identity}</dd>
               </div>
             )}
@@ -279,7 +281,11 @@ export default function GuestEvidenceView({ evidence, reason, onBack, onExport }
                 between a reader drawing their own conclusion and the record
                 letting them. The record cannot say which happened, and this
                 does not pretend to. */}
+            {/* A verified-account acceptance (row 11) was checked against the
+                invitation, case-insensitively, before it was recorded: a case
+                difference there is not the unchecked divergence below. */}
             {identity.invited_recipient && identity.claimed_identity
+              && identity.claimed_identity_verified !== true
               && identity.invited_recipient !== identity.claimed_identity && (
               <div className="text-xs text-slate-400 pt-2 leading-relaxed">
                 <p>These differ. TrustFlow checked neither

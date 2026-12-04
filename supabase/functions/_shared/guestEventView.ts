@@ -561,10 +561,34 @@ export function recordedCredential(row: Record<string, unknown>): string | null 
   return typeof credential === 'string' && credential.trim().length > 0 ? credential : null
 }
 
+/**
+ * A row written by the invited counterparty through its verified account
+ * (row 11, Decisions.md 2026-12-04 D3). Every piece must agree, or the row is
+ * not recognised and falls through to the legacy answer: a v5 row recorded
+ * with `issuer_kind = 'counterpart_account'` and `_actor_role =
+ * 'counterpart_account'`, whose actor is the account the deal is bound to and
+ * not its owner. Recorded facts, not proof of who acted.
+ */
+export function isCounterpartAccountRow(
+  actorId: string | null,
+  contract: Record<string, unknown>,
+  actorRole: string | null,
+  row: Record<string, unknown> | null,
+): boolean {
+  return Boolean(row) && row!.hash_version === 5 && row!.issuer_kind === 'counterpart_account'
+    && actorRole === 'counterpart_account'
+    && typeof actorId === 'string' && actorId.length > 0
+    && typeof contract.counterpart_account_id === 'string' && actorId === contract.counterpart_account_id
+    && actorId !== contract.earner_user_id
+}
+
 export function describeActor(
   actorId: string | null,
   contract: Record<string, unknown>,
   actorRole: string | null,
+  // The stored row, for the counterpart-account case (row 11). Optional so a
+  // caller that has none keeps the older answers exactly.
+  row: Record<string, unknown> | null = null,
 ) {
   if (!actorId) return { id: null, role: 'unknown', label: 'Unknown' }
 
@@ -578,9 +602,25 @@ export function describeActor(
   if (actorId.startsWith('guest:')) {
     return { id: actorId, role: 'guest_hirer', label: actorId.slice('guest:'.length) }
   }
+  if (isCounterpartAccountRow(actorId, contract, actorRole, row)) {
+    const recorded = (row?.payload as Record<string, unknown> | null | undefined)?._claimed_identity
+    return {
+      id: actorId,
+      role: 'counterpart_account',
+      label: typeof recorded === 'string' && recorded.trim()
+        ? recorded
+        : (contract.hirer_email as string | null) ?? 'The counterparty',
+    }
+  }
   // Legacy rows: actor_id was whatever the browser supplied ('user', an email,
   // a display name). It identifies nobody reliably.
-  return { id: actorId, role: actorRole ?? 'unknown', label: 'Unverified actor' }
+  // A recorded 'counterpart_account' that failed the check above is not passed
+  // through: the role would read as this guest's own account ("you").
+  return {
+    id: actorId,
+    role: actorRole === 'counterpart_account' ? 'unknown' : (actorRole ?? 'unknown'),
+    label: 'Unverified actor',
+  }
 }
 
 /** Version-1 `events`, exactly as the endpoint has always shaped them. */
@@ -627,7 +667,7 @@ export async function shapeGuestEventsV1(
       id:         row.id,
       type:       row.type,
       created_at: row.created_at,
-      actor:      describeActor(row.actor_id, contract, actorRole ?? null),
+      actor:      describeActor(row.actor_id, contract, actorRole ?? null, row),
       dod_hash:   row.dod_hash ?? null,
       payload:    filterPayload(row.type, row.payload),
       // Every input the event_hash is taken over, so the guest can recompute

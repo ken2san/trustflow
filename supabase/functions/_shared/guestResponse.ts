@@ -105,6 +105,11 @@ export function recordedIdClass(actorId: unknown, contract: StoredRow): string {
   if (typeof actorId !== 'string') return 'other'
   if (contract.earner_user_id && actorId === contract.earner_user_id) return 'matches_contract_earner_id'
   if (actorId.startsWith('guest:')) return 'guest_prefixed'
+  // Row 11: the account the deal is bound to as its counterpart. A fact about
+  // the string and the contract row, like the earner class; not a role.
+  if (contract.counterpart_account_id && actorId === contract.counterpart_account_id) {
+    return 'matches_contract_counterpart_account_id'
+  }
   return 'other'
 }
 
@@ -293,7 +298,11 @@ export async function guestResponse(
     acceptance_identity: acceptance ? {
       invited_recipient: invitedRecipient,
       claimed_identity: claimedIdentity,
-      claimed_identity_verified: false,
+      // As the acceptance recorded it. Every guest acceptance records false;
+      // a counterpart-account acceptance (row 11) records true, because its
+      // address is that account's confirmed email. Only a literal true counts.
+      claimed_identity_verified:
+        (acceptance.payload as Record<string, unknown> | null)?._claimed_identity_verified === true,
       // How the accepting party got in — which for an acceptance is always
       // a consumed invitation and never an authentication event. Both the
       // coarse legacy string and the structured record are returned; the

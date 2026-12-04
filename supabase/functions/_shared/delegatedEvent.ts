@@ -18,10 +18,10 @@
 
 import { assuranceForRecord, grantAssurance, legacyAuthMethod } from './authAssurance.ts'
 import {
-  GENESIS_HASH, buildAgreementSnapshot, deriveAgreementHash, deriveDodHash, payloadHash, sha256Hex,
+  GENESIS_HASH, SNAPSHOT_VERSION, buildAgreementSnapshot, deriveAgreementHash, deriveDodHash, payloadHash, sha256Hex,
 } from './eventCanonical.ts'
 import { buildEventCanonicalV5, V5_HASH_VERSION } from './eventCanonicalV5.ts'
-import { PRE_ACCEPTANCE_STATES, roleInAgreement } from './eventRecord.ts'
+import { ACCEPTANCE_TYPE, PRE_ACCEPTANCE_STATES, acceptanceFacts, roleInAgreement } from './eventRecord.ts'
 
 /** The types a delegated owner grant may write in row 4; the resolver enforces the same list. */
 export const DELEGATED_TYPES: ReadonlySet<string> = new Set([
@@ -134,5 +134,99 @@ export async function buildDelegatedEventV5(input: {
     },
     hashedInputs: { dod, agreement },
     performedBy,
+  }
+}
+
+// ── Row 11 (R11-1): the counterpart acceptance, as the writer will build it ──
+//
+// Shape only. Nothing here writes, and no route calls it yet: it defines the
+// v5 acceptance a counterpart agent credential produces, so every reader can be
+// taught and tested against it BEFORE any writer exists (Decisions.md
+// 2026-12-04, D5). The SQL writer of R11-3 must rebuild exactly this tree from
+// locked rows (.ada/row11-accept-delegated-outline.sql §4e); the TS↔SQL vectors
+// pin that.
+//
+// Everything identifying is server-derived: the actor is the issuer's account
+// UUID, the recorded identity is that account's confirmed email, the shown
+// terms check is the server's own v2 comparison. The only caller-asserted field
+// is the optional display name.
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+/** The recorded payload of a counterpart-account acceptance. */
+export function counterpartAcceptancePayload(input: {
+  contract: Record<string, unknown>
+  issuerEmail: string
+  counterpartyName: string | null
+}): Record<string, unknown> {
+  const performedBy = input.contract.performed_by === 'counterparty' ? 'counterparty' : 'creator'
+  const email = normalizedAccountEmail(input.issuerEmail)
+  if (email === null) throw new Error('counterpart acceptance needs a non-blank verified account email')
+  return {
+    counterparty_name: typeof input.counterpartyName === 'string' ? input.counterpartyName.slice(0, 200) : null,
+    counterparty_email: email,
+    dod_items: input.contract.dod ?? [],
+    _actor_role: 'counterpart_account',
+    _role_in_agreement: roleInAgreement('counterpart_account', performedBy),
+    _auth_method: legacyAuthMethod(grantAssurance()),
+    _authentication: assuranceForRecord(grantAssurance()),
+    ...acceptanceFacts(
+      { ...input.contract, hirer_email: email },
+      // Built by the server from its own v2 comparison, never copied from input.
+      { presented: true, verified: true, version: 2 },
+      { identityVerified: true },
+    ),
+  }
+}
+
+/** lower(btrim(email)), or null when blank — the same rule as the SQL resolver. */
+export function normalizedAccountEmail(email: unknown): string | null {
+  if (typeof email !== 'string') return null
+  const trimmed = email.trim().toLowerCase()
+  return trimmed === '' ? null : trimmed
+}
+
+/** One v5 counterpart acceptance row (proposal shape), with every hash. */
+export async function buildCounterpartAcceptanceV5(input: {
+  contract: Record<string, unknown>
+  issuerId: string
+  issuerEmail: string
+  credentialId: string
+  counterpartyName: string | null
+  prevEventHash: string | null
+  now?: () => Date
+  id?: string
+}): Promise<DelegatedProposal['event'] & { hash_version: number, credential_id: string, issuer_kind: string }> {
+  if (!UUID_RE.test(input.issuerId) || !UUID_RE.test(input.credentialId)) {
+    throw new Error('counterpart acceptance needs a lowercase UUID issuer and credential')
+  }
+  if (input.issuerId === input.contract.earner_user_id) {
+    throw new Error('the owner cannot accept as the counterpart')
+  }
+  const contract = input.contract
+  const payload = counterpartAcceptancePayload({
+    contract, issuerEmail: input.issuerEmail, counterpartyName: input.counterpartyName,
+  })
+  const [dodHash, agreementHash, substanceHash] = await Promise.all([
+    deriveDodHash(contract.dod ?? []),
+    deriveAgreementHash(contract, SNAPSHOT_VERSION),
+    payloadHash(payload),
+  ])
+  const prev = input.prevEventHash ?? GENESIS_HASH
+  const createdAt = (input.now ?? (() => new Date()))().toISOString()
+  const id = input.id ?? crypto.randomUUID()
+  const built = buildEventCanonicalV5({
+    hash_version: V5_HASH_VERSION, id, type: ACCEPTANCE_TYPE, contract_id: String(contract.id),
+    actor_id: input.issuerId, dod_hash: dodHash, created_at: createdAt, prev_event_hash: prev,
+    payload_hash: substanceHash, agreement_hash: agreementHash,
+    credential_id: input.credentialId, issuer_kind: 'counterpart_account',
+  })
+  if (!built.ok) throw new Error(`counterpart acceptance invalid at ${built.field}: ${built.reason}`)
+  return {
+    id, type: ACCEPTANCE_TYPE, contract_id: String(contract.id), actor_id: input.issuerId, dod_hash: dodHash,
+    created_at: createdAt, prev_event_hash: prev, payload, payload_hash: substanceHash,
+    agreement_hash: agreementHash, event_hash: await sha256Hex(built.canonical),
+    idempotency_key: `acceptance:${String(contract.id)}`,
+    hash_version: V5_HASH_VERSION, credential_id: input.credentialId, issuer_kind: 'counterpart_account',
   }
 }

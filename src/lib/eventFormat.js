@@ -26,7 +26,7 @@
 export const SUPPORTED_RESPONSE_VERSIONS = [1, 2]
 
 /** The only `recorded_id_class` values a v2 response may carry. */
-export const RECORDED_ID_CLASSES = ['matches_contract_earner_id', 'guest_prefixed', 'other', 'missing']
+export const RECORDED_ID_CLASSES = ['matches_contract_earner_id', 'guest_prefixed', 'matches_contract_counterpart_account_id', 'other', 'missing']
 
 const TRI_STATE_CHECKS = ['hash_valid', 'chain_linked', 'substance_valid']
 

@@ -599,7 +599,9 @@ export function claimantOfActorId(actorId, viewerUserId, provenance) {
 export function claimantOfShapedActor(actor, provenance) {
   if (!hasServerProvenance(provenance)) return null
   if (!actor || typeof actor !== 'object') return null
-  if (actor.role === 'guest_hirer') return 'you'
+  // The guest reading is the counterparty, whether it accepted as a guest or
+  // through its verified account (row 11).
+  if (actor.role === 'guest_hirer' || actor.role === 'counterpart_account') return 'you'
   if (actor.role === 'earner' && typeof actor.label === 'string' && actor.label.trim()) return actor.label.trim()
   return null
 }

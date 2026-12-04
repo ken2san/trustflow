@@ -252,6 +252,9 @@ export async function buildAuditDocument({ contractId, dodHash, events, meta = {
     ? {
         counterparty_name:  consentEvent.payload?.counterparty_name ?? null,
         counterparty_email: consentEvent.payload?.counterparty_email ?? consentEvent.actor_id,
+        // As recorded: true only for an acceptance through the counterparty's
+        // verified account (row 11); every guest acceptance records false.
+        counterparty_email_verified: consentEvent.payload?._claimed_identity_verified === true,
         dod_items_agreed:   consentEvent.payload?.dod_items ?? [],
         consented_at:       consentEvent.created_at,
         event_id:           consentEvent.id,

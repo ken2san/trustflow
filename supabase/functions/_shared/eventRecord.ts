@@ -52,12 +52,28 @@ export const PRE_ACCEPTANCE_STATES: ReadonlySet<string> = new Set([
  * not the performer. Recorded as debt; renaming them is schema and data surgery.
  */
 export function roleInAgreement(
-  party: 'earner' | 'guest_hirer',
+  party: Party,
   performedBy: string | null,
 ): 'performer' | 'receiver' {
-  const performingParty = performedBy === 'counterparty' ? 'guest_hirer' : 'earner'
-  return party === performingParty ? 'performer' : 'receiver'
+  // The counterparty side is one side, whether it acts as an invited guest or
+  // through its verified account (row 11): only the owner is 'earner'.
+  const side = party === 'earner' ? 'earner' : 'counterparty'
+  const performingSide = performedBy === 'counterparty' ? 'counterparty' : 'earner'
+  return side === performingSide ? 'performer' : 'receiver'
 }
+
+/**
+ * Who acted, as recorded in `_actor_role`.
+ *
+ * 'counterpart_account' (row 11, Decisions.md 2026-12-04 D3) is the invited
+ * counterparty acting through its own verified account, by a counterpart
+ * agent credential. It is kept apart from 'guest_hirer', whose legacy meaning
+ * (an invited guest with an invite or guest token and a typed address) does
+ * not change, and apart from `_authentication`, which records how authority
+ * was held.
+ */
+export type Party = 'earner' | 'guest_hirer' | 'counterpart_account'
+export const PARTIES: readonly Party[] = Object.freeze(['earner', 'guest_hirer', 'counterpart_account'])
 
 /**
  * Drop the server's own namespace from anything a caller sent.
@@ -131,12 +147,16 @@ export interface ShownTermsCheck {
 export function acceptanceFacts(
   contract: Record<string, unknown>,
   shownTermsCheck: ShownTermsCheck | null = null,
+  // True only for an acceptance through a verified counterpart account (row
+  // 11), where `hirer_email` is that account's confirmed email, not a typed
+  // one. Every guest acceptance keeps the literal false.
+  { identityVerified = false }: { identityVerified?: boolean } = {},
 ) {
   return {
     _agreement: buildAgreementSnapshot(contract),
     _invited_recipient: (contract.invited_hirer_email as string | null) ?? null,
     _claimed_identity: (contract.hirer_email as string | null) ?? null,
-    _claimed_identity_verified: false,
+    _claimed_identity_verified: identityVerified === true,
     // Null only for a caller that has not been taught to report it. Every
     // acceptance path in this repo passes one; the default exists so that a
     // path which forgets records nothing rather than recording a false
