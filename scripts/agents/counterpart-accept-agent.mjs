@@ -34,8 +34,8 @@
 // nonsecret ids. Never the grant secret, the invite, an address or a body.
 
 import path from 'node:path'
-import { randomBytes } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { installPinnedFetch } from '../lib/pinnedFetch.mjs'
 import {
@@ -71,6 +71,70 @@ export function isOwnAcceptance(json, grantId) {
     && ev.credential_id === grantId && ev.idempotency_key === `acceptance:${json.contract_id}`
 }
 
+const ROUTE_PATH = '/functions/v1/delegated-counterpart-accept'
+const HEX64 = /^[0-9a-f]{64}$/
+const sha256Hex = s => createHash('sha256').update(s, 'utf8').digest('hex')
+
+function writePrivateFile(filePath, content) {
+  writeFileSync(filePath, content, { mode: 0o600 })
+  chmodSync(filePath, 0o600)
+}
+
+function hasAnyHexWindow(haystackLower, hex64) {
+  const lower = hex64.toLowerCase()
+  for (let i = 0; i <= lower.length - 8; i += 1) {
+    if (haystackLower.includes(lower.slice(i, i + 8))) return true
+  }
+  return false
+}
+
+/**
+ * Match fetched logs locally against privately retained canary & grant secrets.
+ * Reads secrets only from the private 0700 channel dir; returns ONLY non-secret
+ * category labels (never any secret, canary, invite, hash, or raw log line).
+ */
+export function checkLogsLocally({ dir: given, logText, extraForbidden = [] }) {
+  if (!given) throw new ClientError('TF_CHANNEL_DIR is not set')
+  const dir = assertPrivateDir(given)
+  const cfg = readAcceptConfig(dir)
+  const { grant, grantId } = readGrantFile(path.join(dir, 'grant'), { envName: 'the grant file' })
+  if (grantId !== cfg.grant_id) throw new ClientError('the grant file and accept.json name different grants')
+  const secret = grant.slice(grantId.length + 1)
+
+  let canarySecret
+  try { canarySecret = readFileSync(path.join(dir, 'canary.secret'), 'utf8').trim() } catch {
+    throw new ClientError('no canary.secret in the channel dir')
+  }
+  if (!HEX64.test(canarySecret)) throw new ClientError('canary.secret is malformed')
+  if (typeof logText !== 'string') throw new ClientError('logText must be a string')
+
+  const lower = logText.toLowerCase()
+  const findings = []
+  const positiveControl = lower.includes('delegated-counterpart-accept')
+  if (!positiveControl) findings.push('missing_positive_control')
+
+  const canaryToken = `${grantId}.${canarySecret}`.toLowerCase()
+  if (lower.includes(canaryToken)) findings.push('canary_token')
+  if (hasAnyHexWindow(lower, canarySecret)) findings.push('canary_secret_window')
+  if (lower.includes(sha256Hex(canarySecret))) findings.push('canary_secret_sha256')
+
+  if (lower.includes(grant.toLowerCase())) findings.push('grant_token')
+  if (hasAnyHexWindow(lower, secret)) findings.push('grant_secret_window')
+  if (lower.includes(sha256Hex(secret))) findings.push('grant_secret_sha256')
+
+  if (lower.includes(cfg.invite_token.toLowerCase())) findings.push('invite_token')
+  if (/x-trustflow-grant["']?\s*[:=]\s*["']?[^"'\s,\r\n]*[0-9a-f]{8}/i.test(logText)) {
+    findings.push('grant_header_value')
+  }
+  for (const val of extraForbidden) {
+    if (typeof val === 'string' && val.length > 0 && lower.includes(val.toLowerCase())) {
+      if (!findings.includes('extra_forbidden')) findings.push('extra_forbidden')
+    }
+  }
+
+  return { ok: findings.length === 0, positiveControl, findings }
+}
+
 /**
  * Run the agent from a channel dir. `client` = { preview, accept } is
  * injectable so the flow can be tested offline. Returns the reporter's failures.
@@ -86,55 +150,105 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
   const pub = cfg.publishable_key
   const name = cfg.name ?? `agent ${cfg.run}`
 
-  // ── Pre-write: nothing below carries the grant's secret, so nothing can write ──
-  const shown = await client.preview(pub, cfg.invite_token)
-  if (!r.ok('read the invitation', shown.status === 200 && shown.json && typeof shown.json === 'object' && !Array.isArray(shown.json),
-    `HTTP ${shown.status} ${shown.status === 200 ? '' : shown.error}`)) return r.failures
-  let digest
-  try { digest = digestV2(shown.json) } catch { digest = null }
-  if (!r.ok('computed the v2 digest from the published specification', /^[0-9a-f]{64}$/.test(digest ?? ''))) return r.failures
-  const base = { pub, invite: cfg.invite_token, digest, name }
-  const noCapability = () => `${grantId}.${randomBytes(32).toString('hex')}`
-  const refused = res => res.status === 403 && res.error === 'delegation_refused'
-
-  for (const [label, req] of [
-    ['a wrong secret is refused', { ...base, grant: noCapability() }],
-    ['no grant is refused', { ...base, grant: null }],
-    ['a grant with a bearer (mixed) is refused', { ...base, grant: noCapability(), extra: [['Authorization', `Bearer ${pub}`]] }],
-  ]) {
-    const res = await client.accept(req)
-    // Fail fast: any other answer means the route is not behaving as reviewed,
-    // so the real grant is never sent.
-    if (!r.ok(label, refused(res), `HTTP ${res.status} ${res.error}`)) return r.failures
+  // Non-secret correlation record kept in the channel dir until cleanup and
+  // local log matching are proven. Never holds secrets, invites or addresses.
+  const correlation = {
+    run: cfg.run,
+    grant_id: grantId,
+    contract_id: null,
+    event_id: null,
+    path: ROUTE_PATH,
+    started_at: new Date().toISOString(),
+    canary_sent_at: null,
+    canary_status: null,
+    finished_at: null,
   }
+  const saveCorrelation = () => {
+    writePrivateFile(path.join(dir, 'correlation.json'), `${JSON.stringify(correlation, null, 2)}\n`)
+  }
+  saveCorrelation()
 
-  // ── The write: the first and only use of the real grant before consumption ──
-  const first = await client.accept({ ...base, grant })
-  const accepted = first.status === 201 && first.json?.status === 'accepted' && isOwnAcceptance(first.json, grantId)
-  r.ok('accepted once under the grant', accepted,
-    `HTTP ${first.status} ${first.status === 201 ? 'accepted' : first.status === 503 ? 'unavailable (route or v5 gate off; not a pass)' : first.error}`)
-  if (!accepted) return r.failures
-  const eventId = first.json.event.id
-  const contractId = first.json.contract_id
-  console.log(`      contract ${contractId}  event ${eventId}`)
+  try {
+    // ── Pre-write: nothing below carries the grant's secret, so nothing can write ──
+    const shown = await client.preview(pub, cfg.invite_token)
+    if (!r.ok('read the invitation', shown.status === 200 && shown.json && typeof shown.json === 'object' && !Array.isArray(shown.json),
+      `HTTP ${shown.status} ${shown.status === 200 ? '' : shown.error}`)) return r.failures
+    if (UUID.test(shown.json.contract_id ?? '')) {
+      correlation.contract_id = shown.json.contract_id
+      saveCorrelation()
+    }
+    let digest
+    try { digest = digestV2(shown.json) } catch { digest = null }
+    if (!r.ok('computed the v2 digest from the published specification', /^[0-9a-f]{64}$/.test(digest ?? ''))) return r.failures
+    const base = { pub, invite: cfg.invite_token, digest, name }
+    // Generate and retain the synthetic canary privately (0600) before sending it.
+    const canarySecret = randomBytes(32).toString('hex')
+    writePrivateFile(path.join(dir, 'canary.secret'), `${canarySecret}\n`)
+    const noCapability = () => `${grantId}.${randomBytes(32).toString('hex')}`
+    const refused = res => res.status === 403 && res.error === 'delegation_refused'
 
-  // ── Post-write: the invite is consumed, so no request below can write ──
-  const again = await client.accept({ ...base, grant })
-  r.ok('the same request again replays the same acceptance',
-    again.status === 200 && again.json?.status === 'replayed' && isOwnAcceptance(again.json, grantId)
-      && again.json.event.id === eventId && again.json.contract_id === contractId, `HTTP ${again.status} ${word(again.json?.status ?? again.error)}`)
-  const realMixed = await client.accept({ ...base, grant, extra: [['Authorization', `Bearer ${pub}`]] })
-  r.ok('the real grant with a bearer (mixed) is refused: a bearer is never a fallback', refused(realMixed), `HTTP ${realMixed.status} ${realMixed.error}`)
-  const other = await client.accept({ ...base, grant, name: `${name} (changed)` })
-  r.ok('another display name is a different intent', other.status === 409 && other.error === 'intent_mismatch', `HTTP ${other.status} ${other.error}`)
-  const after = await client.preview(pub, cfg.invite_token)
-  r.ok('the invitation is consumed', after.status === 410 && after.error === 'already_used', `HTTP ${after.status} ${after.error}`)
-  return r.failures
+    for (const [idx, [label, req]] of [
+      ['a wrong secret is refused', { ...base, grant: `${grantId}.${canarySecret}` }],
+      ['no grant is refused', { ...base, grant: null }],
+      ['a grant with a bearer (mixed) is refused', { ...base, grant: noCapability(), extra: [['Authorization', `Bearer ${pub}`]] }],
+    ].entries()) {
+      if (idx === 0) {
+        correlation.canary_sent_at = new Date().toISOString()
+        saveCorrelation()
+      }
+      const res = await client.accept(req)
+      if (idx === 0) {
+        correlation.canary_status = res.status
+        saveCorrelation()
+      }
+      // Fail fast: any other answer means the route is not behaving as reviewed,
+      // so the real grant is never sent.
+      if (!r.ok(label, refused(res), `HTTP ${res.status} ${res.error}`)) return r.failures
+    }
+
+    // ── The write: the first and only use of the real grant before consumption ──
+    const first = await client.accept({ ...base, grant })
+    const accepted = first.status === 201 && first.json?.status === 'accepted' && isOwnAcceptance(first.json, grantId)
+    r.ok('accepted once under the grant', accepted,
+      `HTTP ${first.status} ${first.status === 201 ? 'accepted' : first.status === 503 ? 'unavailable (route or v5 gate off; not a pass)' : first.error}`)
+    if (!accepted) return r.failures
+    const eventId = first.json.event.id
+    const contractId = first.json.contract_id
+    correlation.contract_id = contractId
+    correlation.event_id = eventId
+    saveCorrelation()
+    console.log(`      contract ${contractId}  event ${eventId}`)
+
+    // ── Post-write: the invite is consumed, so no request below can write ──
+    const again = await client.accept({ ...base, grant })
+    r.ok('the same request again replays the same acceptance',
+      again.status === 200 && again.json?.status === 'replayed' && isOwnAcceptance(again.json, grantId)
+        && again.json.event.id === eventId && again.json.contract_id === contractId, `HTTP ${again.status} ${word(again.json?.status ?? again.error)}`)
+    const realMixed = await client.accept({ ...base, grant, extra: [['Authorization', `Bearer ${pub}`]] })
+    r.ok('the real grant with a bearer (mixed) is refused: a bearer is never a fallback', refused(realMixed), `HTTP ${realMixed.status} ${realMixed.error}`)
+    const other = await client.accept({ ...base, grant, name: `${name} (changed)` })
+    r.ok('another display name is a different intent', other.status === 409 && other.error === 'intent_mismatch', `HTTP ${other.status} ${other.error}`)
+    const after = await client.preview(pub, cfg.invite_token)
+    r.ok('the invitation is consumed', after.status === 410 && after.error === 'already_used', `HTTP ${after.status} ${after.error}`)
+    return r.failures
+  } finally {
+    correlation.finished_at = new Date().toISOString()
+    saveCorrelation()
+  }
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   (async () => {
     assertGrantOnly()
+    if (process.argv[2] === '--check-logs') {
+      const logFile = process.argv[3]
+      if (!logFile) throw new ClientError('usage: --check-logs <fetched-log-file>')
+      const logText = readFileSync(logFile, 'utf8')
+      const res = checkLogsLocally({ dir: process.env.TF_CHANNEL_DIR, logText })
+      console.log(`logs: ${res.ok ? 'PASS' : 'FAIL'} (positive_control=${res.positiveControl}, findings=${res.findings.length ? res.findings.join(',') : 'none'})`)
+      if (!res.ok) process.exit(1)
+      return
+    }
     installPinnedFetch()
     const failures = await runAcceptAgent({ dir: process.env.TF_CHANNEL_DIR })
     if (failures.length) process.exit(1)

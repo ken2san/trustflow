@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { mkdtempSync, writeFileSync, chmodSync, rmSync, realpathSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, realpathSync, readFileSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { readAcceptConfig, runAcceptAgent, isOwnAcceptance } from '../../scripts/agents/counterpart-accept-agent.mjs'
+import { readAcceptConfig, runAcceptAgent, isOwnAcceptance, checkLogsLocally } from '../../scripts/agents/counterpart-accept-agent.mjs'
 import { digestV2 } from '../../scripts/agents/published-digest.mjs'
 import { ClientError } from '../../scripts/lib/delegatedClient.mjs'
 
@@ -141,5 +142,98 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     await expect(runAcceptAgent({ dir, env: {}, client: fakeServer().client })).rejects.toThrow(/different grants/)
     writeFileSync(path.join(dir, 'accept.json'), JSON.stringify({ run: 'X', grant_id: GID, invite_token: 'nope', publishable_key: 'k' }))
     expect(() => readAcceptConfig(dir)).toThrow(/run, invite_token, publishable_key/)
+  })
+
+  it('retains the synthetic canary privately (0600) and non-secret correlation.json, even on lost accept response', async () => {
+    const { calls, client } = fakeServer()
+    expect(await runAcceptAgent({ dir, env: {}, client })).toEqual([])
+
+    const canaryPath = path.join(dir, 'canary.secret')
+    const corrPath = path.join(dir, 'correlation.json')
+    expect(statSync(canaryPath).mode & 0o777).toBe(0o600)
+    expect(statSync(corrPath).mode & 0o777).toBe(0o600)
+
+    const canarySecret = readFileSync(canaryPath, 'utf8').trim()
+    expect(canarySecret).toMatch(/^[0-9a-f]{64}$/)
+    expect(canarySecret).not.toBe(SECRET)
+    const firstAcceptCall = calls.find(c => c.kind === 'accept')
+    expect(firstAcceptCall.grant).toBe(`${GID}.${canarySecret}`)
+    expect(out.join('\n')).not.toContain(canarySecret)
+
+    const corrRaw = readFileSync(corrPath, 'utf8')
+    expect(corrRaw).not.toContain(SECRET)
+    expect(corrRaw).not.toContain(canarySecret)
+    expect(corrRaw).not.toContain(INVITE)
+    expect(corrRaw).not.toContain(PUB)
+    expect(corrRaw).not.toContain('cp@example.test')
+    const corr = JSON.parse(corrRaw)
+    expect(corr).toMatchObject({
+      run: 'r11-6-test',
+      grant_id: GID,
+      contract_id: CID,
+      event_id: EID,
+      path: '/functions/v1/delegated-counterpart-accept',
+      canary_status: 403,
+    })
+    expect(typeof corr.started_at).toBe('string')
+    expect(typeof corr.canary_sent_at).toBe('string')
+    expect(typeof corr.finished_at).toBe('string')
+
+    // Unknown outcome: single acceptance throws (lost response) -> canary & correlation still retained.
+    const { client: lostClient } = fakeServer({
+      accept: (req) => {
+        if (req.grant?.endsWith(SECRET)) throw new Error('connection reset')
+        return { status: 403, error: 'delegation_refused', json: { error: 'delegation_refused' } }
+      },
+    })
+    await expect(runAcceptAgent({ dir, env: {}, client: lostClient })).rejects.toThrow('connection reset')
+    const corrAfterLoss = JSON.parse(readFileSync(corrPath, 'utf8'))
+    expect(corrAfterLoss.grant_id).toBe(GID)
+    expect(corrAfterLoss.contract_id).toBe(CID)
+    expect(corrAfterLoss.event_id).toBeNull()
+    expect(typeof corrAfterLoss.finished_at).toBe('string')
+    expect(readFileSync(canaryPath, 'utf8').trim()).toMatch(/^[0-9a-f]{64}$/)
+  })
+
+  it('checkLogsLocally verifies positive control and detects any capability leak without echoing secrets', async () => {
+    const { client } = fakeServer()
+    expect(await runAcceptAgent({ dir, env: {}, client })).toEqual([])
+    const canarySecret = readFileSync(path.join(dir, 'canary.secret'), 'utf8').trim()
+    const sha = s => createHash('sha256').update(s, 'utf8').digest('hex')
+
+    const cleanLogs = [
+      `2026-12-04T22:00:00Z POST /functions/v1/delegated-counterpart-accept 403 credential_id=${GID} reason=delegation_refused x-trustflow-grant: [redacted]`,
+      `2026-12-04T22:00:01Z POST /functions/v1/delegated-counterpart-accept 201 contract_id=${CID} event_id=${EID} credential_id=${GID}`,
+    ].join('\n')
+    expect(checkLogsLocally({ dir, logText: cleanLogs, extraForbidden: ['cp@example.test'] })).toEqual({
+      ok: true,
+      positiveControl: true,
+      findings: [],
+    })
+
+    // Missing positive control fails closed.
+    const emptyRes = checkLogsLocally({ dir, logText: 'unrelated healthcheck log\n' })
+    expect(emptyRes.ok).toBe(false)
+    expect(emptyRes.positiveControl).toBe(false)
+    expect(emptyRes.findings).toContain('missing_positive_control')
+
+    // Every capability leak is caught locally and reported ONLY by non-secret category label.
+    const cases = [
+      ['canary_secret_window', `${cleanLogs}\nleak ${canarySecret.slice(13, 21)}\n`, canarySecret.slice(13, 21)],
+      ['canary_token', `${cleanLogs}\nleak ${GID}.${canarySecret}\n`, canarySecret],
+      ['canary_secret_sha256', `${cleanLogs}\nleak ${sha(canarySecret)}\n`, sha(canarySecret)],
+      ['grant_secret_window', `${cleanLogs}\nleak ${SECRET.slice(4, 12)}\n`, SECRET.slice(4, 12)],
+      ['grant_token', `${cleanLogs}\nleak ${GID}.${SECRET}\n`, SECRET],
+      ['grant_secret_sha256', `${cleanLogs}\nleak ${sha(SECRET)}\n`, sha(SECRET)],
+      ['invite_token', `${cleanLogs}\nleak ${INVITE.toUpperCase()}\n`, INVITE],
+      ['grant_header_value', `${cleanLogs}\nx-trustflow-grant: deadbeef12345678\n`, 'deadbeef12345678'],
+      ['extra_forbidden', `${cleanLogs}\nemail=CP@EXAMPLE.TEST\n`, 'cp@example.test'],
+    ]
+    for (const [expectedFinding, logText, leakedValue] of cases) {
+      const res = checkLogsLocally({ dir, logText, extraForbidden: ['cp@example.test'] })
+      expect(res.ok, expectedFinding).toBe(false)
+      expect(res.findings, expectedFinding).toContain(expectedFinding)
+      expect(JSON.stringify(res), expectedFinding).not.toContain(leakedValue)
+    }
   })
 })
