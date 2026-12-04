@@ -1419,3 +1419,10 @@ Kept as constraints, not stories.
   - 3b revoked at 01:11:32Z; 3c passed at 01:11:40Z.
   - The apply committed at 01:11:55Z (`apply_exit 0`); readback `outcome applied` at 01:12:09Z. `after.snapshot` is byte-equal to `expected-applied.snapshot`, and `4pre_exit=0`.
   - Next: step 5 (Claude, batched OK).
+- 2026-12-04 ~01:20 UTC **Step 5 + 5v PASS** (Claude, batched OK):
+  - **Pre-checks:**
+    - the main checkout's `supabase/` is clean, with no tool config; its functions diff against `b709e52` is empty; Docker is up; CLI 2.105.0;
+    - in the release worktree, `deno info --no-lock` lists the same 45 remote modules as step 1, the two local files equal the pin's blobs, and the worktree stays clean.
+  - **Deploy:** from the main checkout, the same path as E2E v14. `manage-entry-agent-credential` went v3 → v4, ACTIVE, `verify_jwt` true, `ezbr` `b2b929b29a5de8a8a537693a3ca35ecebb7be7b9b09f0943ef48c378a9eab713` (= expected). The other five hashes are unchanged.
+  - **Note:** all six versions already read one higher than the step 1 record before the deploy. Their `updated_at` values are all before step 1 and the hashes are identical, so the code did not change.
+  - **5v probes:** issue → `503 issuance_disabled`; list with the anon JWT only → `403 not_authorized`; no header → `401`. `git status` is clean.
