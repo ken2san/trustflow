@@ -1,16 +1,16 @@
 # HANDOFF
 
-Last updated: **2026-12-04** (T376). Current state:
-- **B5 is complete on production.** The pin is `b709e52` (17 commits over `f8668cc`), and the migration `20261201120000_entry_credential_caps` is applied (step 4 `applied`, readback equal to the expectation).
-  - **Edge:** `manage-entry-agent-credential` v4 runs `ezbr` `b2b929b2…`.
-  - **Vercel:** production `dpl_5Vk8y6eBL8JbtiNjKeHv6cuShVku`, READY.
-  - **Checks:** `smoke:prod` 16/16; Kenji's signed-in panel check PASS.
-- **The gate is ON** since 2026-12-03 8:35 PM ET (`ENTRY_CREDENTIAL_ISSUANCE=on`). 8a was verified by Claude in T375 (`400 invalid_body` on an invalid issue body).
-- **Open:**
+Last updated: **2026-12-04** (T383). Current state:
+- **B5 is complete on production.** The migration `20261201120000_entry_credential_caps` is applied; Edge `manage-entry-agent-credential` v4 runs `ezbr` `b2b929b2…`.
+- **The gate is ON** since 2026-12-03 8:35 PM ET (`ENTRY_CREDENTIAL_ISSUANCE=on`); 8a verified in T375.
+- **Row 10 Slice 3 front end is live on production** (T382, `67d222a`, Vercel `dpl_a6tqugjsXHJm7wiWkdWt5AJrrH5M`; previous `dpl_5Vk8y6eBL8JbtiNjKeHv6cuShVku` is the rollback target).
+  - **Checks a–e PASS:** CI verify; Vercel READY + aliased; `smoke:prod` 16/16; Kenji's signed-in owner panel lists with no error; the bundle has no counterpart flag key.
+  - **`VITE_COUNTERPART_CREDENTIALS_UI` is unset on production**, so the counterpart section never mounts. Turning it on is a separate Vercel env change plus redeploy, and waits on the post-acceptance revoke UI decision (T336 risk 1).
+  - S3-6 passed on hosted E2E (T378 10/10, T379 15/15); the E2E gate is back to absent.
+- **Next:**
   - **8b**, the first real issue and revoke, waits for Kenji's own OK.
-  - **S3-6**, the E2E browser run.
   - **The E4 flag question.**
-- **Row 10 Slice 3** (`b4a84fb`…`3fec0e6`, `src/` + tests) is **local only, not pushed**: it sits after the pin, and a push would rebuild the production front end, so it needs its own release decision (S3-6 first). The B5 freeze is over. **M2 not claimed.**
+- **M2 not claimed.**
 
 **This file says where the project is**, not what each session did — that is
 what `git log` and `.ada/claude-report-*.md` are for. It was a session log of
@@ -1452,3 +1452,4 @@ Kept as constraints, not stories.
 - 2026-12-04 T380 (Claude, read-only): E2E gate back off (`action: issue` probe → `503 issuance_disabled`) after Kenji deleted the secret ~11:09 ET. Push impact (`b709e52`..HEAD, 66 commits): no `supabase/` or build-config files; push = Vercel prod front-end rebuild only. Prod Vercel env has no `VITE_COUNTERPART_CREDENTIALS_UI` (off), so counterpart UI not mounted; owner panel (flag on, gate on) now renders via refactored `CredentialsPanel`. Push safe to propose after re-running the row6/row10 offline browser config on HEAD (not recorded after Codex fixes T251–T258). Rollback: promote `dpl_5Vk8y6eBL8JbtiNjKeHv6cuShVku`. Report `.ada/claude-report-380.md`. Not pushed.
 - 2026-12-04 T381 (Claude, local only): pre-push offline browser check at HEAD `a641345` (src identical to `3fec0e6`): `playwright.row6.config.js` **16/16 PASS** (row6 owner 10 + row10 counterpart 5 + flag-off). Push proposal in `.ada/claude-report-381.md`: `git push origin main` (front end only), stops = CI verify, Vercel READY + alias, `smoke:prod` 16/16, owner panel loads, no counterpart section on invite; rollback = promote `dpl_5Vk8y6eBL8JbtiNjKeHv6cuShVku`. Not pushed.
 - 2026-12-04 T382 (Claude, Kenji OK 11:16 ET): **Slice 3 pushed** `b709e52..67d222a`. CI verify `47374157064` success; Vercel prod `dpl_a6tqugjsXHJm7wiWkdWt5AJrrH5M` READY + aliased; `smoke:prod` 16/16 (bundle `index-DeJ-cqAK.js`). Bundle has `VITE_OWNER_CREDENTIALS_UI:"on"` and no counterpart flag key, so the counterpart section is unreachable; anon list probe 403. **Waiting on Kenji:** signed-in owner panel list (d) and an unaccepted invite page without the counterpart section (e). Rollback target `dpl_5Vk8y6eBL8JbtiNjKeHv6cuShVku` (separate OK). Report `.ada/claude-report-382.md`. This HANDOFF commit is pushed only after d/e pass.
+- 2026-12-04 T383 (Claude): T382 closed, **a–e PASS**. Kenji's signed-in check 11:23 ET: a deal's Agent credentials panel listed ("No agent credentials issued…", "0 of 5 active credentials") with no error after a hard reload; nothing issued. e accepted on bundle evidence (no counterpart flag key). Header refreshed; 棟梁's `Roadmap.md`/`docs/schedule.md` committed; docs pushed. Report `.ada/claude-report-383.md`.
