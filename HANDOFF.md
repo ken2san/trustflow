@@ -1436,3 +1436,4 @@ Kept as constraints, not stories.
   - **New rollback target for the frontend:** `dpl_4nzcuGGLKpdYkE5qe47Un7AppuzA`, as before.
   - **Remaining:** step 7 (Claude's read-only stop check and Kenji's `smoke:prod`), then 8a/8b under separate OKs. Local `main` is still ahead of origin; per the runbook, a plain push waits until B5 is done.
 - 2026-12-04 **Step 7, Claude's part: PASS.** The step 5 probes re-run after the frontend went live give the same answers: 503 `issuance_disabled` / 403 `not_authorized` / 401. Waiting on Kenji's part: signed-in panel check and `smoke:prod`.
+- 2026-12-04 **Step 7, Kenji's `smoke:prod`: 16 checks, 0 failed.** Contract-create backstop probes were skipped by design (run without backstops), and the bundle `index-Cdx0Ni7e.js` points at production. Still open: Kenji's signed-in panel check (list, counts footer, disabled notice).
