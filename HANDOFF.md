@@ -1,12 +1,16 @@
 # HANDOFF
 
-Last updated: **2026-12-03** (T358). Current state:
-- **Row 10 Slices 1–3: local only.** Slice 3 code is GO (Codex T260 on `3fec0e6`).
-- **B5** (release of the 17 commits to pin `b709e52` over production's `f8668cc`; one migration, `20261201120000`, applied to E2E only):
-  - runbook GO (Codex T263); R1 local rehearsal passed;
-  - apply script rebuilt to `psql -1` with `verify-full` (option A, Kenji OK 2026-12-03 10:09 ET; `f68b41b`, R1 13/13) and under Codex review (T266).
-- **Pending:** the G(a) E2E old-list check (planned in `.ada/claude-report-355.md`), S3-6 (the E2E browser run), and Kenji's batched production OK for B5.
-- **Production untouched since Row 9.** Nothing pushed: local is ahead of `origin/main` = `f8668cc`. **M2 not claimed.**
+Last updated: **2026-12-04** (T376). Current state:
+- **B5 is complete on production.** The pin is `b709e52` (17 commits over `f8668cc`), and the migration `20261201120000_entry_credential_caps` is applied (step 4 `applied`, readback equal to the expectation).
+  - **Edge:** `manage-entry-agent-credential` v4 runs `ezbr` `b2b929b2…`.
+  - **Vercel:** production `dpl_5Vk8y6eBL8JbtiNjKeHv6cuShVku`, READY.
+  - **Checks:** `smoke:prod` 16/16; Kenji's signed-in panel check PASS.
+- **The gate is ON** since 2026-12-03 8:35 PM ET (`ENTRY_CREDENTIAL_ISSUANCE=on`). 8a was verified by Claude in T375 (`400 invalid_body` on an invalid issue body).
+- **Open:**
+  - **8b**, the first real issue and revoke, waits for Kenji's own OK.
+  - **S3-6**, the E2E browser run.
+  - **The E4 flag question.**
+- **Row 10 Slices 1–3** were local only until B5. The B5 freeze is over, and docs commits after the pin are pushed normally. **M2 not claimed.**
 
 **This file says where the project is**, not what each session did — that is
 what `git log` and `.ada/claude-report-*.md` are for. It was a session log of
@@ -1441,3 +1445,4 @@ Kept as constraints, not stories.
   - **8a:** Kenji's OK was 「OKや」 (8:26 PM ET), accepting the old-tab duplicate risk, and he set `ENTRY_CREDENTIAL_ISSUANCE=on` at 8:35 PM ET.
   - **T375 probes:** legacy anon JWT, claims checked; `{"action":"issue"}` with no contract_id and no scopes, so nothing can be issued. All three returned `400 invalid_body` (01:36:33, 01:36:48, 01:37:03Z). List with the anon JWT → `403 not_authorized`; no Authorization → `401`.
   - Nothing was issued or changed. 8b (first real issue and revoke) needs its own OK. Report `.ada/claude-report-375.md`.
+- 2026-12-04 T376 (Claude): end-of-day tidy. Refreshed this file's current-state header for B5 complete and the gate on; committed 棟梁's `Roadmap.md` and `docs/schedule.md` edits; pushed normally after the checks in `.ada/claude-report-376.md`.
