@@ -22,6 +22,7 @@ import {
 } from './eventCanonical.ts'
 import { buildEventCanonicalV5, V5_HASH_VERSION } from './eventCanonicalV5.ts'
 import { ACCEPTANCE_TYPE, PRE_ACCEPTANCE_STATES, acceptanceFacts, roleInAgreement } from './eventRecord.ts'
+import { shownTermsDigest } from './shownTerms.ts'
 
 /** The types a delegated owner grant may write in row 4; the resolver enforces the same list. */
 export const DELEGATED_TYPES: ReadonlySet<string> = new Set([
@@ -158,12 +159,19 @@ export function counterpartAcceptancePayload(input: {
   contract: Record<string, unknown>
   issuerEmail: string
   counterpartyName: string | null
+  shownTermsDigest: string
 }): Record<string, unknown> {
   const performedBy = input.contract.performed_by === 'counterparty' ? 'counterparty' : 'creator'
   const email = normalizedAccountEmail(input.issuerEmail)
   if (email === null) throw new Error('counterpart acceptance needs a non-blank verified account email')
+  if (!validCounterpartyName(input.counterpartyName)) {
+    throw new Error('counterparty name must be null or 1..200 code points with no NUL or lone surrogate')
+  }
+  if (typeof input.shownTermsDigest !== 'string' || !/^[0-9a-f]{64}$/.test(input.shownTermsDigest)) {
+    throw new Error('counterpart acceptance needs the server-computed v2 shown-terms digest')
+  }
   return {
-    counterparty_name: typeof input.counterpartyName === 'string' ? input.counterpartyName.slice(0, 200) : null,
+    counterparty_name: input.counterpartyName,
     counterparty_email: email,
     dod_items: input.contract.dod ?? [],
     _actor_role: 'counterpart_account',
@@ -173,17 +181,39 @@ export function counterpartAcceptancePayload(input: {
     ...acceptanceFacts(
       { ...input.contract, hirer_email: email },
       // Built by the server from its own v2 comparison, never copied from input.
-      { presented: true, verified: true, version: 2 },
+      { presented: true, verified: true, version: 2, digest: input.shownTermsDigest },
       { identityVerified: true },
     ),
   }
 }
 
-/** lower(btrim(email)), or null when blank — the same rule as the SQL resolver. */
+/**
+ * THE frozen email normalization, one rule for TS and SQL (Codex T283
+ * finding 3): strip ASCII whitespace (space, \t \n \v \f \r) at both ends
+ * and lowercase ASCII A–Z only. Non-ASCII characters, including Unicode
+ * whitespace such as U+00A0, are kept as they are: JS `.trim()` /
+ * `.toLowerCase()` and PostgreSQL `btrim` / `lower` disagree on them, so
+ * neither is used. SQL: lower(btrim(x, E' \t\n\v\f\r') collate "C").
+ * Null when the result is empty.
+ */
 export function normalizedAccountEmail(email: unknown): string | null {
   if (typeof email !== 'string') return null
-  const trimmed = email.trim().toLowerCase()
-  return trimmed === '' ? null : trimmed
+  const out = email.replace(/^[ \t\n\v\f\r]+|[ \t\n\v\f\r]+$/g, '').replace(/[A-Z]/g, c => c.toLowerCase())
+  return out === '' ? null : out
+}
+
+/**
+ * THE frozen display-name rule: null, or a string of 1..200 Unicode code
+ * points (JS `[...s].length`, SQL `char_length`), with no NUL and no lone
+ * surrogate. Never trimmed, case-changed or sliced: an over-long name is
+ * refused, because UTF-16 slicing and a character-count limit cut differently.
+ */
+export function validCounterpartyName(name: unknown): boolean {
+  if (name === null) return true
+  if (typeof name !== 'string' || name.includes('\u0000')) return false
+  if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(name)) return false
+  const points = [...name].length
+  return points >= 1 && points <= 200
 }
 
 /** One v5 counterpart acceptance row (proposal shape), with every hash. */
@@ -192,6 +222,7 @@ export async function buildCounterpartAcceptanceV5(input: {
   issuerId: string
   issuerEmail: string
   credentialId: string
+  /** Already normalized by the caller; refused here, never repaired. */
   counterpartyName: string | null
   prevEventHash: string | null
   now?: () => Date
@@ -204,8 +235,10 @@ export async function buildCounterpartAcceptanceV5(input: {
     throw new Error('the owner cannot accept as the counterpart')
   }
   const contract = input.contract
+  const shownDigest = await shownTermsDigest(contract, 2)
+  if (shownDigest === null) throw new Error('shown terms v2 is unavailable in this build')
   const payload = counterpartAcceptancePayload({
-    contract, issuerEmail: input.issuerEmail, counterpartyName: input.counterpartyName,
+    contract, issuerEmail: input.issuerEmail, counterpartyName: input.counterpartyName, shownTermsDigest: shownDigest,
   })
   const [dodHash, agreementHash, substanceHash] = await Promise.all([
     deriveDodHash(contract.dod ?? []),

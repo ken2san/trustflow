@@ -142,6 +142,13 @@ export interface ShownTermsCheck {
    * review, 2026-11-08.)
    */
   version: number | null
+  /**
+   * The v2 digest the server itself computed and compared, recorded only by a
+   * counterpart-account acceptance (row 11). It binds the receipt's
+   * same-intent check to this immutable acceptance (Codex T283 finding 3);
+   * absent on every guest acceptance.
+   */
+  digest?: string
 }
 
 export function acceptanceFacts(

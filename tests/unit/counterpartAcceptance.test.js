@@ -14,20 +14,31 @@ import { writeFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
-  buildCounterpartAcceptanceV5, counterpartAcceptancePayload, normalizedAccountEmail,
+  buildCounterpartAcceptanceV5, counterpartAcceptancePayload, normalizedAccountEmail, validCounterpartyName,
 } from '../../supabase/functions/_shared/delegatedEvent.ts'
+import { shownTermsDigest } from '../../supabase/functions/_shared/shownTerms.ts'
 import { roleInAgreement, acceptanceFacts, PARTIES } from '../../supabase/functions/_shared/eventRecord.ts'
 import { verifyEventHashV5, buildEventCanonicalV5 } from '../../supabase/functions/_shared/eventCanonicalV5.ts'
 import {
   buildAgreementSnapshot, deriveAgreementHash, deriveDodHash, payloadHash, sha256Hex, stableStringify,
 } from '../../supabase/functions/_shared/eventCanonical.ts'
-import { describeActor, isCounterpartAccountRow, shapeGuestEventsV1 } from '../../supabase/functions/_shared/guestEventView.ts'
+import {
+  describeActor, isCounterpartAccountRow, isVerifiedCounterpartAcceptance, shapeGuestEventsV1,
+} from '../../supabase/functions/_shared/guestEventView.ts'
 import { guestResponse, recordedIdClass } from '../../supabase/functions/_shared/guestResponse.ts'
 import { classifyStoredEvent } from '../../supabase/functions/_shared/eventVerifyV5.ts'
 import { buildReceiptV2 } from '../../scripts/lib/receiptV2.mjs'
 import { parseGuestEvidence, RECORDED_ID_CLASSES } from '../../src/lib/eventFormat.js'
 import { claimantOfShapedActor, SERVER_RECORDED_PROVENANCE } from '../../src/lib/contractStatus.js'
 import { buildAuditDocument } from '../../src/lib/auditExport.js'
+
+// The v2 shown terms recomputed from an IMMUTABLE accepted snapshot, with the
+// exact shownTerms.ts v2 names (Codex T283 finding 3): the receipt's
+// same-intent check reads the acceptance, never the mutable contract row.
+const shownTermsFromSnapshot = (s) => ({
+  v: 2, project_name: s.project_name, dod: s.dod, amount_minor: s.amount, currency: s.currency,
+  deadline: s.deadline, performed_by: s.performed_by, earner_display_name: s.offered_by,
+})
 
 const DEAL = '11111111-1111-4111-8111-111111111111'
 const OWNER = '44444444-4444-4444-8444-444444444444'
@@ -62,7 +73,7 @@ describe('R11-1 writer shape: the counterpart-account acceptance', () => {
     expect(p._claimed_identity).toBe('guest@example.com')
     expect(p._claimed_identity_verified).toBe(true)
     expect(p._invited_recipient).toBe('Guest@Example.com')
-    expect(p._shown_terms_check).toEqual({ presented: true, verified: true, version: 2 })
+    expect(p._shown_terms_check).toEqual({ presented: true, verified: true, version: 2, digest: await shownTermsDigest(CONTRACT, 2) })
     expect(p._authentication).toMatchObject({ credential: 'entry_agent_grant' })
     expect(p._agreement).toEqual(buildAgreementSnapshot(CONTRACT))
     expect(p.dod_items).toEqual(CONTRACT.dod)
@@ -98,7 +109,7 @@ describe('R11-1 writer shape: the counterpart-account acceptance', () => {
     expect(roleInAgreement('earner', 'counterparty')).toBe('receiver')
     expect(roleInAgreement('earner', null)).toBe('performer')
     expect(counterpartAcceptancePayload({ contract: { ...CONTRACT, performed_by: 'counterparty' },
-      issuerEmail: 'g@e.com', counterpartyName: null })._role_in_agreement).toBe('performer')
+      issuerEmail: 'g@e.com', counterpartyName: null, shownTermsDigest: 'a'.repeat(64) })._role_in_agreement).toBe('performer')
   })
 
   it('keeps every guest acceptance recorded as unverified', () => {
@@ -112,7 +123,8 @@ describe('R11-1 writer shape: the counterpart-account acceptance', () => {
     const snapshot = stableStringify(row.payload._agreement)
     expect(snapshot).toBe('{"amount":50000,"currency":"CAD","deadline":"2026-12-20","dod":["Deliver the logo","Two revisions"],'
       + '"offered_by":"Offline Owner","performed_by":"creator","project_name":"Row 11 deal","snapshot_version":1}')
-    expect(stableStringify(row.payload._shown_terms_check)).toBe('{"presented":true,"verified":true,"version":2}')
+    expect(stableStringify(row.payload._shown_terms_check))
+      .toBe(`{"digest":"${await shownTermsDigest(CONTRACT, 2)}","presented":true,"verified":true,"version":2}`)
     // Unicode, control characters and nulls survive the same canonical form.
     const odd = await build({ counterpartyName: 'Zoë "Z" \\ \u0001\n😀', contract: { ...CONTRACT, deadline: null } })
     expect(stableStringify({ n: odd.payload.counterparty_name })).toBe('{"n":"Zoë \\"Z\\" \\\\ \\u0001\\n😀"}')
@@ -183,9 +195,9 @@ describe('R11-1 readers', () => {
     expect(RECORDED_ID_CLASSES).toContain('matches_contract_counterpart_account_id')
   })
 
-  it('the guest client says "you" for its own account acceptance, only with server provenance', () => {
+  it('the guest client names a counterpart-account act in the third person, only with server provenance', () => {
     const actor = { id: CP, role: 'counterpart_account', label: 'guest@example.com' }
-    expect(claimantOfShapedActor(actor, SERVER_RECORDED_PROVENANCE)).toBe('you')
+    expect(claimantOfShapedActor(actor, SERVER_RECORDED_PROVENANCE)).toBe("the counterparty's verified account")
     expect(claimantOfShapedActor(actor, undefined)).toBeNull()
   })
 
@@ -200,7 +212,10 @@ describe('R11-1 readers', () => {
   it('the audit export reports the recorded verification and recomputes the v5 hash', async () => {
     const row = await build()
     const doc = (await buildAuditDocument({ contractId: DEAL, dodHash: row.dod_hash, events: [row] })).trustflow_audit_trail
-    expect(doc.counterparty_consent).toMatchObject({ counterparty_email: 'guest@example.com', counterparty_email_verified: true })
+    expect(doc.counterparty_consent).toMatchObject({
+      counterparty_email: 'guest@example.com',
+      counterparty_identity_claim: { verified_as_recorded: true, interpretation: 'as_recorded_not_classified' },
+    })
     expect(doc.events[0]._export_verification.hash_match).toBe(true)
   })
 })
@@ -229,4 +244,100 @@ describe('R11-1 receipt', () => {
     const out = execFileSync('node', [path.resolve('scripts/verify-receipt.mjs'), file], { encoding: 'utf8', timeout: 15_000 })
     expect(out).toContain('RECEIPT VERIFIED')
   }, 20_000)
+})
+
+describe('T393: Codex T283 findings', () => {
+  // Finding 1: a stored true is read only on a recognised acceptance.
+  it('reads a verified identity only on a recognised counterpart acceptance with grant provenance', async () => {
+    const row = await build()
+    expect(isVerifiedCounterpartAcceptance(row, CONTRACT)).toBe(true)
+    const legacyTrue = { id: EVENT_ID, type: 'dod.consent_recorded', actor_id: 'guest:g@e.com', hash_version: 4,
+      created_at: CREATED, payload: { ...row.payload, _actor_role: 'guest_hirer' }, credential_id: null, issuer_kind: null }
+    for (const [label, candidate, contract] of [
+      ['legacy row carrying literal true', legacyTrue, CONTRACT],
+      ['unmatched account', row, { ...CONTRACT, counterpart_account_id: OWNER }],
+      ['unbound deal', row, { ...CONTRACT, counterpart_account_id: null }],
+      ['no credential id', { ...row, credential_id: null }, CONTRACT],
+      ['other provenance', { ...row, payload: { ...row.payload, _authentication: { credential: 'account_session' } } }, CONTRACT],
+      ['incoherent identity', { ...row, payload: { ...row.payload, _claimed_identity: 'x@y.z' } }, CONTRACT],
+      ['blank identity', { ...row, payload: { ...row.payload, _claimed_identity: ' ', counterparty_email: ' ' } }, CONTRACT],
+      ['string true', { ...row, payload: { ...row.payload, _claimed_identity_verified: 'true' } }, CONTRACT],
+      ['not an acceptance', { ...row, type: 'performance.asserted' }, CONTRACT],
+    ]) {
+      expect(isVerifiedCounterpartAcceptance(candidate, contract), label).toBe(false)
+    }
+    // The projection follows: a legacy row with literal true stays unverified,
+    // so the guest page keeps its address-divergence note.
+    const v1 = (await guestResponse([legacyTrue], CONTRACT, { version: 1, maxEvents: 500 })).body
+    expect(legacyTrue.payload._claimed_identity_verified).toBe(true)
+    expect(v1.acceptance_identity.claimed_identity_verified).toBe(false)
+    const unmatched = (await guestResponse([row], { ...CONTRACT, counterpart_account_id: OWNER }, { version: 1, maxEvents: 500 })).body
+    expect(unmatched.acceptance_identity.claimed_identity_verified).toBe(false)
+  })
+
+  it('the audit export labels the stored claim as recorded and never interprets it', async () => {
+    const row = await build()
+    const forged = { ...row, actor_id: 'guest:g@e.com', hash_version: 4, credential_id: null, issuer_kind: null }
+    for (const ev of [row, forged]) {
+      const doc = (await buildAuditDocument({ contractId: DEAL, dodHash: row.dod_hash, events: [ev] })).trustflow_audit_trail
+      expect(doc.counterparty_consent.counterparty_identity_claim)
+        .toEqual({ verified_as_recorded: true, interpretation: 'as_recorded_not_classified' })
+      expect(doc.counterparty_consent).not.toHaveProperty('counterparty_email_verified')
+    }
+  })
+
+  // Finding 2: third person on the bearer view.
+  it('names a recognised counterpart-account act in the third person on the guest bearer view, never "you"', async () => {
+    const row = await build()
+    const [shaped] = await shapeGuestEventsV1([row], CONTRACT)
+    expect(shaped.actor.role).toBe('counterpart_account')
+    expect(claimantOfShapedActor(shaped.actor, SERVER_RECORDED_PROVENANCE)).toBe("the counterparty's verified account")
+    const [unmatched] = await shapeGuestEventsV1([row], { ...CONTRACT, counterpart_account_id: OWNER })
+    expect(unmatched.actor.role).toBe('unknown')
+    expect(claimantOfShapedActor(unmatched.actor, SERVER_RECORDED_PROVENANCE)).toBeNull()
+    // The legacy guest label is unchanged.
+    expect(claimantOfShapedActor({ id: 'guest:a@b.c', role: 'guest_hirer', label: 'a@b.c' }, SERVER_RECORDED_PROVENANCE)).toBe('you')
+  })
+
+  // Finding 3: the persisted digest, from the immutable snapshot.
+  it('persists the server v2 digest, equal to the one recomputed from the immutable accepted snapshot', async () => {
+    const row = await build()
+    const fromSnapshot = await sha256Hex(stableStringify(shownTermsFromSnapshot(row.payload._agreement)))
+    expect(row.payload._shown_terms_check.digest).toBe(fromSnapshot)
+    // A later edit to the contract cannot move it: the snapshot is in the event.
+    const edited = { ...CONTRACT, amount_minor: 99999 }
+    expect(await shownTermsDigest(edited, 2)).not.toBe(row.payload._shown_terms_check.digest)
+    expect(await sha256Hex(stableStringify(shownTermsFromSnapshot(row.payload._agreement)))).toBe(fromSnapshot)
+    // Defaults carry over: null amount_minor falls back to amount_jpy, missing performed_by is 'creator'.
+    const yen = { ...CONTRACT, amount_minor: null, amount_jpy: 5000, currency: 'JPY', performed_by: null, deadline: null }
+    const yenRow = await build({ contract: yen })
+    expect(yenRow.payload._shown_terms_check.digest).toBe(await shownTermsDigest(yen, 2))
+    expect(yenRow.payload._shown_terms_check.digest)
+      .toBe(await sha256Hex(stableStringify(shownTermsFromSnapshot(yenRow.payload._agreement))))
+  })
+
+  // Frozen normalization; these are the boundary vectors R11-2 pins in SQL.
+  it('freezes one name rule: 1..200 code points, no NUL or lone surrogate, never sliced', async () => {
+    const emoji200 = '😀'.repeat(200)
+    expect(emoji200.length).toBe(400) // UTF-16 units: slicing would have cut it
+    expect(validCounterpartyName(emoji200)).toBe(true)
+    expect(validCounterpartyName('😀'.repeat(201))).toBe(false)
+    expect(validCounterpartyName('a'.repeat(200))).toBe(true)
+    expect(validCounterpartyName('a'.repeat(201))).toBe(false)
+    expect(validCounterpartyName('')).toBe(false)
+    expect(validCounterpartyName(null)).toBe(true)
+    expect(validCounterpartyName('a\u0000b')).toBe(false)
+    expect(validCounterpartyName('a\uD800b')).toBe(false)
+    expect(validCounterpartyName('  spaced  ')).toBe(true)
+    await expect(build({ counterpartyName: 'a'.repeat(201) })).rejects.toThrow(/name/)
+    expect((await build({ counterpartyName: emoji200 })).payload.counterparty_name).toBe(emoji200)
+    expect((await build({ counterpartyName: '  spaced  ' })).payload.counterparty_name).toBe('  spaced  ')
+  })
+
+  it('freezes one email rule: ASCII whitespace trim, ASCII-only lowercase', () => {
+    expect(normalizedAccountEmail('\t Guest@Example.COM \r\n')).toBe('guest@example.com')
+    expect(normalizedAccountEmail('\u00a0a@b.c')).toBe('\u00a0a@b.c') // NBSP is not ASCII whitespace
+    expect(normalizedAccountEmail('İÉ@B.C')).toBe('İÉ@b.c')             // non-ASCII case is kept
+    expect(normalizedAccountEmail('\v\f')).toBeNull()
+  })
 })

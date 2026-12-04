@@ -26,7 +26,7 @@
 import { isSupportedSnapshotVersion, buildAgreementSnapshot } from './eventCanonical.ts'
 import {
   type GuestTrailVerdicts, chainSummary, guestCanonicalBlock, guestStrictVerdicts, guestVerificationNotes,
-  guestVerificationNotesV2, filterPayload, recordedCredential, shapeGuestEventsV1,
+  guestVerificationNotesV2, filterPayload, isVerifiedCounterpartAcceptance, recordedCredential, shapeGuestEventsV1,
 } from './guestEventView.ts'
 import type { RowResult } from './eventVerifyV5.ts'
 
@@ -298,11 +298,11 @@ export async function guestResponse(
     acceptance_identity: acceptance ? {
       invited_recipient: invitedRecipient,
       claimed_identity: claimedIdentity,
-      // As the acceptance recorded it. Every guest acceptance records false;
-      // a counterpart-account acceptance (row 11) records true, because its
-      // address is that account's confirmed email. Only a literal true counts.
-      claimed_identity_verified:
-        (acceptance.payload as Record<string, unknown> | null)?._claimed_identity_verified === true,
+      // True only for a RECOGNISED counterpart-account acceptance (row 11)
+      // with grant provenance and a coherent recorded identity: its address
+      // is that account's confirmed email. A stored flag on any other row,
+      // legacy or unmatched, is not read (Codex T283 finding 1).
+      claimed_identity_verified: isVerifiedCounterpartAcceptance(acceptance, contract),
       // How the accepting party got in — which for an acceptance is always
       // a consumed invitation and never an authentication event. Both the
       // coarse legacy string and the structured record are returned; the

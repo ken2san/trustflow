@@ -582,6 +582,36 @@ export function isCounterpartAccountRow(
     && actorId !== contract.earner_user_id
 }
 
+/**
+ * Whether a stored row is a counterpart-account ACCEPTANCE whose recorded
+ * identity may be read as a verified account address (Codex T283 finding 1).
+ * Every piece must agree; a lone `_claimed_identity_verified: true` on any
+ * other row (legacy, unmatched, owner, malformed) is never enough:
+ *   - the acceptance type, recognised by isCounterpartAccountRow (v5,
+ *     counterpart issuer kind and actor role, the bound account, not the owner);
+ *   - grant provenance: a credential id and `_authentication.credential =
+ *     'entry_agent_grant'`;
+ *   - a coherent identity: `_claimed_identity` a non-blank string equal to
+ *     `counterparty_email`, and the recorded flag a literal true.
+ */
+export function isVerifiedCounterpartAcceptance(
+  row: Record<string, unknown> | null | undefined,
+  contract: Record<string, unknown>,
+): boolean {
+  if (!row || row.type !== 'dod.consent_recorded') return false
+  const payload = row.payload as Record<string, unknown> | null | undefined
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false
+  const actorRole = typeof payload._actor_role === 'string' ? payload._actor_role : null
+  const actorId = typeof row.actor_id === 'string' ? row.actor_id : null
+  if (!isCounterpartAccountRow(actorId, contract, actorRole, row)) return false
+  if (typeof row.credential_id !== 'string' || row.credential_id.length === 0) return false
+  if (recordedCredential(row) !== 'entry_agent_grant') return false
+  const identity = payload._claimed_identity
+  return payload._claimed_identity_verified === true
+    && typeof identity === 'string' && identity.trim().length > 0
+    && identity === payload.counterparty_email
+}
+
 export function describeActor(
   actorId: string | null,
   contract: Record<string, unknown>,

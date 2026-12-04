@@ -599,9 +599,11 @@ export function claimantOfActorId(actorId, viewerUserId, provenance) {
 export function claimantOfShapedActor(actor, provenance) {
   if (!hasServerProvenance(provenance)) return null
   if (!actor || typeof actor !== 'object') return null
-  // The guest reading is the counterparty, whether it accepted as a guest or
-  // through its verified account (row 11).
-  if (actor.role === 'guest_hirer' || actor.role === 'counterpart_account') return 'you'
+  if (actor.role === 'guest_hirer') return 'you'
+  // A counterpart-account act (row 11) is named in the third person, never
+  // "you": a guest bearer does not authenticate the recorded account, and a
+  // reissued or forwarded link reads the same record (Codex T283 finding 2).
+  if (actor.role === 'counterpart_account') return "the counterparty's verified account"
   if (actor.role === 'earner' && typeof actor.label === 'string' && actor.label.trim()) return actor.label.trim()
   return null
 }
