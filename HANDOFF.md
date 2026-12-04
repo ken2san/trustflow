@@ -1,14 +1,14 @@
 # HANDOFF
 
-Last updated: **2026-12-04** (T384). Current state:
+Last updated: **2026-12-04** (T388). Current state:
 - **B5 is complete on production.** The migration `20261201120000_entry_credential_caps` is applied; Edge `manage-entry-agent-credential` v4 runs `ezbr` `b2b929b2…`.
-- **The gate is ON** since 2026-12-03 8:35 PM ET (`ENTRY_CREDENTIAL_ISSUANCE=on`); 8a verified in T375. **8b PASS** (Kenji, 2026-12-04): owner credential `7980e47c…` issued ~11:31 AM ET on the production "Deploy check" deal and revoked 11:33 AM ET; that deal is now permanent evidence.
-- **Row 10 Slice 3 front end is live on production** (T382, released at `67d222a`; Vercel production is now the docs-push rebuild `dpl_E8Pz2Qmd6XPU2dKJVbUBQsGKV9bL` / `2466895`, same app; a later docs push rebuilds again; previous `dpl_5Vk8y6eBL8JbtiNjKeHv6cuShVku` is the rollback target).
-  - **Checks a–e PASS:** CI verify; Vercel READY + aliased; `smoke:prod` 16/16; Kenji's signed-in owner panel lists with no error; the bundle has no counterpart flag key.
-  - **`VITE_COUNTERPART_CREDENTIALS_UI` is unset on production**, so the counterpart section never mounts. Turning it on is a separate Vercel env change plus redeploy, and waits on the post-acceptance revoke UI decision (T336 risk 1).
-  - S3-6 passed on hosted E2E (T378 10/10, T379 15/15); the E2E gate is back to absent.
-- **Next:** only **the E4 flag question**.
-- **M2 not claimed.**
+- **The gate is ON** since 2026-12-03 8:35 PM ET (`ENTRY_CREDENTIAL_ISSUANCE=on`); 8a verified (T375); **8b PASS** (owner credential `7980e47c…` issued and revoked 11:31–11:33 AM ET on the production "Deploy check" deal, now permanent evidence).
+- **Row 10 is complete: E4 done.** The counterpart credentials UI is live on production: the invite-screen section (issue, list, revoke) and the post-acceptance list/revoke section on the guest agreement page (T385).
+  - `VITE_COUNTERPART_CREDENTIALS_UI=on` in Vercel **Production only** (Kenji, 12:13 PM ET); the owner flag stays on.
+  - E4 checks (T387): CI, Vercel READY + aliased, `smoke:prod` 16/16, the counterpart flag `"on"` in the bundle; (e) Kenji's owner panel lists with no error (12:39 PM ET); (f) skipped (covered by the bundle check and the offline spec, T385 18/18).
+  - **Current prod:** see the latest T388 line (a docs-push rebuild of the same app as `dpl_AnBG3L2UkZfVGjTsmz7YzvgVacm9`). **Rollback target (flagless):** `dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`, only with Kenji's OK.
+  - S3-6 passed on hosted E2E (T378, T379); the E2E gate is back to absent.
+- **Next: row 11.** **M2 not claimed.**
 
 **This file says where the project is**, not what each session did — that is
 what `git log` and `.ada/claude-report-*.md` are for. It was a session log of
@@ -1455,3 +1455,4 @@ Kept as constraints, not stories.
 - 2026-12-04 T385 (Claude, local only; Kenji OK 11:42 ET): post-acceptance counterpart list/revoke in `3e64fec`. Guest agreement page, behind `VITE_COUNTERPART_CREDENTIALS_UI`: `CounterpartEntrySection mode="manage"` (own CAPTCHA slot `counterpartManage`) + `CredentialsPanel canIssue={false}` + `mountCounterpartCredentialSession({ manageOnly: true, invite: null })` (issue sends nothing). No server change (list/revoke are issuer-scoped). Tests: entryCredentials/counterpartEntry/captchaSendGate unit pass; row6 offline browser config 18/18. Not pushed; next: Codex review. Report `.ada/claude-report-385.md`.
 - 2026-12-04 T386 (Claude, Kenji OK 12:04 ET, E4 step 1): pushed `5d6c7c9..688b152` (post-acceptance counterpart list/revoke, Codex T280 GO) with `VITE_COUNTERPART_CREDENTIALS_UI` still unset on Vercel Production (names read). CI verify `47383204181` success; Vercel prod **`dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`** READY + aliased; `smoke:prod` 16/16 (bundle `index-DjpADppc.js`); bundle has no counterpart flag key, so neither counterpart section mounts. **`dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn` is the flagless rollback target for E4.** Steps 2 (Kenji sets the prod env) and 3 not started. This HANDOFF commit is local only. Report `.ada/claude-report-386.md`.
 - 2026-12-04 T387 (Claude, Kenji OK 12:04 ET, E4 step 3): Kenji set `VITE_COUNTERPART_CREDENTIALS_UI` (Production only) 12:13 ET; rebuild by pushing `391955d`. CI verify `47384766004` success; Vercel prod **`dpl_AnBG3L2UkZfVGjTsmz7YzvgVacm9`** READY + aliased; `smoke:prod` 16/16 (bundle `index-CIymRd8c.js`); bundle carries the counterpart flag `"on"`. **Waiting on Kenji:** (e) signed-in owner panel list; (f) eyeball the counterpart sections on an existing invite / post-accept guest page (unverifiable by me without creating rows). Rollback target (flagless) `dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`, separate OK. This HANDOFF commit is local only. Report `.ada/claude-report-387.md`.
+- 2026-12-04 T388 (Claude): **E4 done.** (e) OK: Kenji's 12:39 PM ET screenshot of the production "Deploy check" deal shows the owner panel listing `7980e47c…` REVOKED, "0 of 5 active credentials", no error. (f) skipped (bundle check + offline spec). Header refreshed: row 10 complete, next row 11, M2 unclaimed. 棟梁's `Roadmap.md`/`docs/schedule.md` committed; docs pushed (prod rebuild, same app). Report `.ada/claude-report-388.md`.
