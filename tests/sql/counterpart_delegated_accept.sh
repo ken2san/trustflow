@@ -265,4 +265,26 @@ expect accepted "$(deal 14; grant 14 14 > /dev/null; propose 14 14
      encode(sha256(convert_to('secret-14', 'UTF8')), 'hex'), '$xmin', '$(jq -r .digest "$work/p.json")',
      \$n\$Agent of CP\$n\$, \$e\$$(jq -c .event "$work/p.json")\$e\$::jsonb)->>'status'")" 'accept runs as service_role'
 
+# ── 7. R11-5: a proposal built the way the Edge route builds it ─────────────
+# From invite_acceptance_context's contract (not the full row), the issuer read
+# by credential id + deal + secret hash as service_role, and the INVITED address
+# under the frozen normalization (no auth.users read). The real writer must
+# accept it byte for byte.
+deal 16; grant 16 16 > /dev/null
+q "set role service_role; select public.invite_acceptance_context('$(inv 16)')" > "$work/ctx.json"
+expect ok "$(jq -r .status "$work/ctx.json")" 'Edge pre-read: context ok'
+issuer="$(q "set role service_role; select issuer_id from public.entry_agent_credentials where id = '$(gid 16)'
+  and contract_id = '$(cid 16)' and secret_hash = encode(sha256(convert_to('secret-16', 'UTF8')), 'hex')")"
+expect "$cp" "$issuer" 'Edge pre-read: issuer by id + deal + secret hash, as service_role'
+expect '' "$(q "set role service_role; select issuer_id from public.entry_agent_credentials where id = '$(gid 16)'
+  and contract_id = '$(cid 16)' and secret_hash = encode(sha256(convert_to('wrong', 'UTF8')), 'hex')")" 'Edge pre-read: a wrong secret learns no issuer'
+jq -n --slurpfile x "$work/ctx.json" --arg i "$issuer" --arg g "$(gid 16)" \
+  '{contract: $x[0].contract, issuerId: $i, issuerEmail: $x[0].contract.invited_hirer_email, credentialId: $g,
+    counterpartyName: "Agent of CP", tip: $x[0].chain_tip}' \
+  | deno run --no-lock --quiet tests/sql/counterpart_accept_proposal.ts build > "$work/p.json"
+expect accepted "$(q "set role service_role; select public.accept_invitation_delegated('$(inv 16)', '$(gid 16)',
+  encode(sha256(convert_to('secret-16', 'UTF8')), 'hex'), '$(jq -r .row_version "$work/ctx.json")', '$(jq -r .digest "$work/p.json")',
+  \$n\$Agent of CP\$n\$, \$e\$$(jq -c .event "$work/p.json")\$e\$::jsonb)->>'status'")" 'Edge-shaped proposal accepted by the real writer'
+expect 'cp-r113@example.test' "$(q "select hirer_email from public.contracts where id = '$(cid 16)'")" 'Edge-shaped: recorded address = normalized invited = normalized account'
+
 echo "ALL PASS ($pass checks)"
