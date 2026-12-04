@@ -54,16 +54,61 @@ function fakeServer(over = {}) {
 }
 
 describe('counterpart accept agent (R11-6 harness, offline)', () => {
-  it('passes the full sequence against a correct route, refusals before the accept', async () => {
+  // What each call was: 'grant' / 'grant+bearer' carry the REAL secret; the rest carry none.
+  const kindOf = c => c.kind !== 'accept' ? 'preview'
+    : c.grant === null ? 'none'
+      : c.grant.endsWith(SECRET) ? (c.extra?.length ? 'grant+bearer' : 'grant')
+        : (c.extra?.length ? 'fake+bearer' : 'fake')
+  const realGrantCalls = calls => calls.filter(c => c.kind === 'accept' && c.grant?.endsWith(SECRET))
+
+  it('passes the full sequence: no capability before the one write, the real-grant mixed probe only after consumption', async () => {
     const { calls, client } = fakeServer()
     expect(await runAcceptAgent({ dir, env: {}, client })).toEqual([])
-    const kinds = calls.map(c => c.kind === 'accept' ? (c.grant === null ? 'none' : c.extra?.length ? 'mixed' : c.grant.endsWith(SECRET) ? 'grant' : 'wrong') : 'preview')
-    expect(kinds).toEqual(['preview', 'wrong', 'mixed', 'none', 'grant', 'grant', 'grant', 'preview'])
+    expect(calls.map(kindOf)).toEqual(['preview', 'fake', 'none', 'fake+bearer', 'grant', 'grant', 'grant+bearer', 'grant', 'preview'])
     // The digest an outside agent computes from the published specification.
     expect(calls.filter(c => c.kind === 'accept').every(c => c.digest === digestV2(PREVIEW))).toBe(true)
     expect(out.join('\n')).not.toContain(SECRET)
     expect(out.join('\n')).not.toContain(INVITE)
     expect(out.join('\n')).not.toContain('cp@example.test')
+  })
+
+  // Blocker 1 (R11-6 NO-GO): fail fast, zero writes on any pre-write failure.
+  it('never sends the real grant when any pre-write check fails', async () => {
+    const answers = [
+      { status: 201, error: 'none', json: { status: 'accepted' } },
+      { status: 200, error: 'none', json: { status: 'replayed' } },
+      { status: 500, error: 'internal_error', json: {} },
+      { status: 503, error: 'delegated_accept_unavailable', json: {} },
+      { status: 401, error: 'unexpected', json: {} },
+      { status: 403, error: 'other_word', json: {} },
+    ]
+    for (const probe of [0, 1, 2]) {
+      for (const wrongAnswer of answers) {
+        let n = 0
+        const { calls, client } = fakeServer({ accept: () => {
+          const i = n++
+          if (i === probe) return wrongAnswer
+          return { status: 403, error: 'delegation_refused', json: { error: 'delegation_refused' } }
+        } })
+        const failures = await runAcceptAgent({ dir, env: {}, client })
+        expect(failures.length, `probe ${probe} answered ${wrongAnswer.status}`).toBe(1)
+        expect(realGrantCalls(calls), `probe ${probe} answered ${wrongAnswer.status}`).toEqual([])
+        expect(calls.filter(c => c.kind === 'accept')).toHaveLength(probe + 1)
+      }
+    }
+  })
+
+  it('never sends any accept when the invitation cannot be read or digested', async () => {
+    for (const shown of [
+      { status: 410, error: 'already_used', json: { error: 'already_used' } },
+      { status: 503, error: 'unexpected', json: null },
+      { status: 200, error: 'none', json: [PREVIEW] },
+    ]) {
+      const calls = []
+      const client = { preview: async () => { calls.push('preview'); return shown }, accept: async () => { calls.push('accept'); return { status: 201 } } }
+      expect((await runAcceptAgent({ dir, env: {}, client })).length).toBe(1)
+      expect(calls).toEqual(['preview'])
+    }
   })
 
   it('a 503 is reported as the route or gate being off, never as a pass, and stops', async () => {

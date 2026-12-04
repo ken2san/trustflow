@@ -12,16 +12,22 @@
 // No account, address, password, session or service key. It refuses to start
 // if any credential-named variable is set (as owner-delegate-agent.mjs).
 //
-// WHAT IT DOES, IN ORDER (each step must hold, or the run fails)
+// WHAT IT DOES, IN ORDER. FAIL FAST: the run stops at the first failed check,
+// and the one acceptance write is sent ONLY if every pre-write check held.
+//   Pre-write (no request here can write: none carries the grant's secret)
 //   1. reads the invitation (validate-invite-token preview) and computes the
 //      v2 shown-terms digest from the PUBLISHED specification
 //      (scripts/agents/published-digest.mjs), as an outside agent would;
-//   2. refusals that write nothing: a wrong secret, a grant plus a bearer
-//      (mixed), no grant: each 403 delegation_refused;
-//   3. accepts once: 201, a v5 counterpart_account acceptance of this grant;
-//   4. sends the same request again: 200 replayed, the SAME event and contract;
-//   5. sends it with another display name: 409 intent_mismatch;
-//   6. the invitation preview now answers 410 already_used.
+//   2. three refusals, each exactly 403 delegation_refused: the grant id with
+//      a random secret; no grant; a random-secret grant plus a bearer (mixed).
+//   The write (the first and only pre-consumption use of the real grant)
+//   3. accepts once: 201, a v5 counterpart_account acceptance of this grant.
+//   Post-write (the invite is consumed, so none of these can write again)
+//   4. the same request again: 200 replayed, the SAME event and contract;
+//   5. the REAL grant plus a bearer (mixed): 403, so a bearer never adds
+//      authority and is never a fallback;
+//   6. another display name: 409 intent_mismatch;
+//   7. the invitation preview now answers 410 already_used.
 // A 503 is reported as the route (or the v5 gate) being off, never as a pass.
 //
 // E2E only (scripts/lib/pinnedFetch.mjs). Output: status codes, error words,
@@ -80,18 +86,29 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
   const pub = cfg.publishable_key
   const name = cfg.name ?? `agent ${cfg.run}`
 
+  // ── Pre-write: nothing below carries the grant's secret, so nothing can write ──
   const shown = await client.preview(pub, cfg.invite_token)
-  if (!r.ok('read the invitation', shown.status === 200 && shown.json && typeof shown.json === 'object', `HTTP ${shown.status} ${shown.status === 200 ? '' : shown.error}`)) return r.failures
-  const digest = digestV2(shown.json)
+  if (!r.ok('read the invitation', shown.status === 200 && shown.json && typeof shown.json === 'object' && !Array.isArray(shown.json),
+    `HTTP ${shown.status} ${shown.status === 200 ? '' : shown.error}`)) return r.failures
+  let digest
+  try { digest = digestV2(shown.json) } catch { digest = null }
+  if (!r.ok('computed the v2 digest from the published specification', /^[0-9a-f]{64}$/.test(digest ?? ''))) return r.failures
   const base = { pub, invite: cfg.invite_token, digest, name }
+  const noCapability = () => `${grantId}.${randomBytes(32).toString('hex')}`
+  const refused = res => res.status === 403 && res.error === 'delegation_refused'
 
-  const wrong = await client.accept({ ...base, grant: `${grantId}.${randomBytes(32).toString('hex')}` })
-  r.ok('a wrong secret is refused', wrong.status === 403 && wrong.error === 'delegation_refused', `HTTP ${wrong.status} ${wrong.error}`)
-  const mixed = await client.accept({ ...base, grant, extra: [['Authorization', `Bearer ${pub}`]] })
-  r.ok('a grant with a bearer (mixed) is refused', mixed.status === 403 && mixed.error === 'delegation_refused', `HTTP ${mixed.status} ${mixed.error}`)
-  const none = await client.accept({ ...base, grant: null })
-  r.ok('no grant is refused', none.status === 403 && none.error === 'delegation_refused', `HTTP ${none.status} ${none.error}`)
+  for (const [label, req] of [
+    ['a wrong secret is refused', { ...base, grant: noCapability() }],
+    ['no grant is refused', { ...base, grant: null }],
+    ['a grant with a bearer (mixed) is refused', { ...base, grant: noCapability(), extra: [['Authorization', `Bearer ${pub}`]] }],
+  ]) {
+    const res = await client.accept(req)
+    // Fail fast: any other answer means the route is not behaving as reviewed,
+    // so the real grant is never sent.
+    if (!r.ok(label, refused(res), `HTTP ${res.status} ${res.error}`)) return r.failures
+  }
 
+  // ── The write: the first and only use of the real grant before consumption ──
   const first = await client.accept({ ...base, grant })
   const accepted = first.status === 201 && first.json?.status === 'accepted' && isOwnAcceptance(first.json, grantId)
   r.ok('accepted once under the grant', accepted,
@@ -101,10 +118,13 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
   const contractId = first.json.contract_id
   console.log(`      contract ${contractId}  event ${eventId}`)
 
+  // ── Post-write: the invite is consumed, so no request below can write ──
   const again = await client.accept({ ...base, grant })
   r.ok('the same request again replays the same acceptance',
     again.status === 200 && again.json?.status === 'replayed' && isOwnAcceptance(again.json, grantId)
       && again.json.event.id === eventId && again.json.contract_id === contractId, `HTTP ${again.status} ${word(again.json?.status ?? again.error)}`)
+  const realMixed = await client.accept({ ...base, grant, extra: [['Authorization', `Bearer ${pub}`]] })
+  r.ok('the real grant with a bearer (mixed) is refused: a bearer is never a fallback', refused(realMixed), `HTTP ${realMixed.status} ${realMixed.error}`)
   const other = await client.accept({ ...base, grant, name: `${name} (changed)` })
   r.ok('another display name is a different intent', other.status === 409 && other.error === 'intent_mismatch', `HTTP ${other.status} ${other.error}`)
   const after = await client.preview(pub, cfg.invite_token)
