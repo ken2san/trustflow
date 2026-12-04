@@ -310,6 +310,51 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     expect(checkLogsLocally({ dir, logs: conflictingJoinFnId }).findings)
       .toEqual(expect.arrayContaining(['inconsistent_canary_identity', 'missing_canary_execution_join']))
 
+    // Same-row alias disagreement on header, execution_id, or identity is rejected (no first-match hiding).
+    const sameRowHeaderConflict = makeCleanBundle()
+    sameRowHeaderConflict.sources.function_edge_logs = okSrc([makeCanaryEdgeRow({
+      metadata: { request: { headers: { traceparent: '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01' } } },
+    })])
+    expect(checkLogsLocally({ dir, logs: sameRowHeaderConflict }).findings)
+      .toEqual(expect.arrayContaining(['inconsistent_canary_identity', 'missing_canary_anchor', 'missing_canary_execution_join']))
+
+    const sameRowAnchorSlugConflict = makeCleanBundle()
+    sameRowAnchorSlugConflict.sources.function_edge_logs = okSrc([makeCanaryEdgeRow({
+      function_name: 'delegated-counterpart-accept',
+      slug: 'log-event',
+    })])
+    expect(checkLogsLocally({ dir, logs: sameRowAnchorSlugConflict }).findings)
+      .toEqual(expect.arrayContaining(['inconsistent_canary_identity', 'missing_canary_anchor', 'missing_canary_execution_join']))
+
+    const sameRowAnchorExecConflict = makeCleanBundle()
+    sameRowAnchorExecConflict.sources.function_edge_logs = okSrc([makeCanaryEdgeRow({
+      metadata: { execution_id: 'exec-other-999' },
+    })])
+    expect(checkLogsLocally({ dir, logs: sameRowAnchorExecConflict }).findings)
+      .toEqual(expect.arrayContaining(['inconsistent_canary_identity', 'missing_canary_anchor', 'missing_canary_execution_join']))
+
+    const sameRowJoinSlugConflict = makeCleanBundle()
+    sameRowJoinSlugConflict.sources.function_logs = okSrc([makeCanaryFnRow({
+      function_name: 'delegated-counterpart-accept',
+      slug: 'log-event',
+    })])
+    expect(checkLogsLocally({ dir, logs: sameRowJoinSlugConflict }).findings)
+      .toEqual(expect.arrayContaining(['inconsistent_canary_identity', 'missing_canary_execution_join']))
+
+    const sameRowJoinFnIdConflict = makeCleanBundle()
+    sameRowJoinFnIdConflict.sources.function_logs = okSrc([makeCanaryFnRow({
+      metadata: { function_id: OTHER_FN_ID },
+    })])
+    expect(checkLogsLocally({ dir, logs: sameRowJoinFnIdConflict }).findings)
+      .toEqual(expect.arrayContaining(['inconsistent_canary_identity', 'missing_canary_execution_join']))
+
+    const sameRowJoinExecConflict = makeCleanBundle()
+    sameRowJoinExecConflict.sources.function_logs = okSrc([makeCanaryFnRow({
+      metadata: { execution_id: 'exec-other-999' },
+    })])
+    expect(checkLogsLocally({ dir, logs: sameRowJoinExecConflict }).findings)
+      .toEqual(expect.arrayContaining(['inconsistent_canary_identity', 'missing_canary_execution_join']))
+
     // Missing source, bare empty array, non-ok status, wrong project_ref, or pre-run fetched_at all fail closed.
     for (const name of ['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs']) {
       for (const badVal of [

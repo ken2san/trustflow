@@ -132,60 +132,90 @@ function entryTimestampMs(entry) {
   return parseIsoMs(entry.timestamp ?? entry.ts ?? entry.event_timestamp ?? null)
 }
 
-function entryExecutionId(entry) {
-  if (!entry || typeof entry !== 'object') return null
-  // Strict execution_id only — never fall back to request_id.
-  const raw = entry.execution_id ?? entry.metadata?.execution_id ?? null
-  if (typeof raw !== 'string') return null
-  const trimmed = raw.trim()
-  return EXEC_ID_RE.test(trimmed) ? trimmed : null
+/**
+ * Unified same-row alias consistency extractor: inspects EVERY supported
+ * populated alias (ignoring only null/undefined). If any populated alias is
+ * invalid or any two populated aliases disagree after normalization, returns
+ * `{ present: true, value: null, conflict: true, rawValues }` so first-match
+ * cannot hide same-row conflicts.
+ */
+function extractConsistent(rawValues, normalize) {
+  const populated = rawValues.filter(v => v !== undefined && v !== null)
+  if (populated.length === 0) return { present: false, value: null, conflict: false, values: [] }
+  const normalized = []
+  let invalid = false
+  for (const v of populated) {
+    const n = normalize(v)
+    if (n === null) { invalid = true; continue }
+    if (!normalized.includes(n)) normalized.push(n)
+  }
+  if (invalid || normalized.length !== 1) {
+    return { present: true, value: null, conflict: true, values: normalized }
+  }
+  return { present: true, value: normalized[0], conflict: false, values: normalized }
 }
 
-function entryPathname(entry) {
-  if (!entry || typeof entry !== 'object') return null
-  const raw = entry.request?.pathname ?? entry.metadata?.request?.pathname ?? entry.pathname ?? null
-  return typeof raw === 'string' ? raw.trim() : null
-}
+const normNonEmpty = v => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : null)
+const normLower = v => { const s = normNonEmpty(v); return s ? s.toLowerCase() : null }
+const normExecId = v => { const s = normNonEmpty(v); return s && EXEC_ID_RE.test(s) ? s : null }
+const normTraceparent = v => { const s = normLower(v); return s && TRACEPARENT_RE.test(s) ? s : null }
+const normStatusCode = v => (typeof v === 'number' && Number.isInteger(v) ? v : null)
 
-function entryStatusCode(entry) {
-  if (!entry || typeof entry !== 'object') return null
-  const raw = entry.response?.status_code ?? entry.metadata?.response?.status_code ?? entry.status_code ?? null
-  return typeof raw === 'number' && Number.isInteger(raw) ? raw : null
-}
-
-function entryTraceparent(entry) {
-  if (!entry || typeof entry !== 'object') return null
-  // Documented structured request header ONLY (nested or exact flattened key);
-  // never top-level `traceparent` or `trace_id`.
+function extractRowFields(entry) {
   const attrs = entry.log_attributes && typeof entry.log_attributes === 'object' ? entry.log_attributes : null
-  const raw = entry.request?.headers?.traceparent
-    ?? entry.metadata?.request?.headers?.traceparent
-    ?? entry['request.headers.traceparent']
-    ?? entry['metadata.request.headers.traceparent']
-    ?? attrs?.['request.headers.traceparent']
-    ?? attrs?.request?.headers?.traceparent
-    ?? null
-  if (typeof raw !== 'string') return null
-  const trimmed = raw.trim().toLowerCase()
-  return TRACEPARENT_RE.test(trimmed) ? trimmed : null
-}
-
-function entryFunctionId(entry) {
-  if (!entry || typeof entry !== 'object') return null
-  const raw = entry.function_id ?? entry.metadata?.function_id ?? null
-  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
-}
-
-function entryFunctionSlug(entry) {
-  if (!entry || typeof entry !== 'object') return null
-  const raw = entry.function_name ?? entry.slug ?? entry.metadata?.function_name ?? entry.metadata?.slug ?? null
-  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
-}
-
-function entryProjectRef(entry) {
-  if (!entry || typeof entry !== 'object') return null
-  const raw = entry.project_ref ?? entry.metadata?.project_ref ?? null
-  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
+  return {
+    traceparent: extractConsistent([
+      entry.request?.headers?.traceparent,
+      entry.metadata?.request?.headers?.traceparent,
+      entry['request.headers.traceparent'],
+      entry['metadata.request.headers.traceparent'],
+      attrs?.['request.headers.traceparent'],
+      attrs?.request?.headers?.traceparent,
+    ], normTraceparent),
+    pathname: extractConsistent([
+      entry.request?.pathname,
+      entry.metadata?.request?.pathname,
+      entry['request.pathname'],
+      attrs?.['request.pathname'],
+      entry.pathname,
+    ], normNonEmpty),
+    statusCode: extractConsistent([
+      entry.response?.status_code,
+      entry.metadata?.response?.status_code,
+      entry['response.status_code'],
+      attrs?.['response.status_code'],
+      entry.status_code,
+    ], normStatusCode),
+    executionId: extractConsistent([
+      entry.execution_id,
+      entry.metadata?.execution_id,
+      attrs?.execution_id,
+    ], normExecId),
+    functionId: extractConsistent([
+      entry.function_id,
+      entry.metadata?.function_id,
+      attrs?.function_id,
+    ], normNonEmpty),
+    functionSlug: extractConsistent([
+      entry.function_name,
+      entry.slug,
+      entry.metadata?.function_name,
+      entry.metadata?.slug,
+      attrs?.function_name,
+      attrs?.slug,
+    ], normNonEmpty),
+    projectRef: extractConsistent([
+      entry.project_ref,
+      entry.metadata?.project_ref,
+      attrs?.project_ref,
+    ], normNonEmpty),
+    grantId: extractConsistent([
+      entry.credential_id,
+      entry.grant_id,
+      entry.metadata?.credential_id,
+      entry.metadata?.grant_id,
+    ], normLower),
+  }
 }
 
 function inRunWindow(tsMs, startMs, endMs) {
@@ -283,34 +313,36 @@ export function checkLogsLocally({ dir: given, logs }) {
     sourceRows[name] = src.rows
   }
 
-  // Positive control 1: exact canary 403 anchor in `function_edge_logs` ONLY,
-  // bound by this run's unique non-secret `canary_traceparent` in the documented
-  // request header, exact pathname, exact status 403 (never 200/201), run UTC
-  // window, exact `execution_id`, and non-conflicting function/project identity.
+  // Positive control 1: exact canary 403 anchor in `function_edge_logs` ONLY.
+  // Reject any same-row alias conflict BEFORE accepting an anchor.
   const fnEdgeEntries = sourceRows.function_edge_logs ?? []
   const anchors = []
   let anchorIdentityConflict = false
   for (const entry of fnEdgeEntries) {
     if (!entry || typeof entry !== 'object') continue
     if (!inRunWindow(entryTimestampMs(entry), startMs, endMs)) continue
-    if (entryPathname(entry) !== ROUTE_PATH) continue
-    if (entryStatusCode(entry) !== 403) continue
-    if (entryTraceparent(entry) !== corr.canary_traceparent) continue
-    const rowProj = entryProjectRef(entry)
-    const rowSlug = entryFunctionSlug(entry)
-    const seenGrant = entry.credential_id ?? entry.grant_id ?? null
-    if ((rowProj !== null && rowProj !== E2E_PROJECT_REF)
-      || (rowSlug !== null && rowSlug !== ROUTE_SLUG)
-      || (seenGrant !== null && String(seenGrant).toLowerCase() !== grantId.toLowerCase())) {
+    const f = extractRowFields(entry)
+    const mentionsCanaryMarker = f.traceparent.values.includes(corr.canary_traceparent)
+    if (!mentionsCanaryMarker) continue
+    // Any same-row alias disagreement on a row carrying this canary marker fails closed.
+    if (f.traceparent.conflict || f.pathname.conflict || f.statusCode.conflict || f.executionId.conflict
+      || f.functionId.conflict || f.functionSlug.conflict || f.projectRef.conflict || f.grantId.conflict) {
       anchorIdentityConflict = true
       continue
     }
-    const execId = entryExecutionId(entry)
-    if (!execId) continue
+    if (f.pathname.value !== ROUTE_PATH) continue
+    if (f.statusCode.value !== 403) continue
+    if ((f.projectRef.present && f.projectRef.value !== E2E_PROJECT_REF)
+      || (f.functionSlug.present && f.functionSlug.value !== ROUTE_SLUG)
+      || (f.grantId.present && f.grantId.value !== grantId.toLowerCase())) {
+      anchorIdentityConflict = true
+      continue
+    }
+    if (!f.executionId.present) continue
     anchors.push({
-      executionId: execId,
-      functionId: entryFunctionId(entry),
-      slug: rowSlug,
+      executionId: f.executionId.value,
+      functionId: f.functionId.value,
+      slug: f.functionSlug.value,
     })
   }
   const uniqueExecIds = [...new Set(anchors.map(a => a.executionId))]
@@ -334,32 +366,31 @@ export function checkLogsLocally({ dir: given, logs }) {
 
   // Positive control 2: join the anchored `function_edge_logs` 403 row to
   // `function_logs` via exact `execution_id` + consistent compatible function/
-  // project identity inside this run's UTC window. Reject any conflicting
-  // function name/slug, function_id, project_ref, or credential_id on any row
-  // sharing that execution_id.
+  // project identity inside this run's UTC window. Reject any same-row alias
+  // disagreement OR cross-row conflict on any row referencing that execution_id.
   let executionJoin = false
   if (anchor) {
-    const fnEntries = (sourceRows.function_logs ?? []).filter(entry => (
-      entry && typeof entry === 'object'
-      && inRunWindow(entryTimestampMs(entry), startMs, endMs)
-      && entryExecutionId(entry) === anchor.executionId
-    ))
     let joinIdentityConflict = false
     let hasPositiveMatch = false
     const seenFnIds = new Set(anchor.functionId ? [anchor.functionId] : [])
-    for (const entry of fnEntries) {
-      const rowProj = entryProjectRef(entry)
-      const rowFnId = entryFunctionId(entry)
-      const rowSlug = entryFunctionSlug(entry)
-      const seenGrant = entry.credential_id ?? entry.grant_id ?? null
-      if (rowProj !== null && rowProj !== E2E_PROJECT_REF) { joinIdentityConflict = true; continue }
-      if (rowSlug !== null && rowSlug !== ROUTE_SLUG) { joinIdentityConflict = true; continue }
-      if (seenGrant !== null && String(seenGrant).toLowerCase() !== grantId.toLowerCase()) { joinIdentityConflict = true; continue }
-      if (rowFnId) {
-        if (seenFnIds.size > 0 && !seenFnIds.has(rowFnId)) { joinIdentityConflict = true; continue }
-        seenFnIds.add(rowFnId)
+    for (const entry of sourceRows.function_logs ?? []) {
+      if (!entry || typeof entry !== 'object') continue
+      if (!inRunWindow(entryTimestampMs(entry), startMs, endMs)) continue
+      const f = extractRowFields(entry)
+      if (!f.executionId.values.includes(anchor.executionId)) continue
+      if (f.executionId.conflict || f.functionId.conflict || f.functionSlug.conflict
+        || f.projectRef.conflict || f.grantId.conflict) {
+        joinIdentityConflict = true
+        continue
       }
-      if ((anchor.functionId && rowFnId === anchor.functionId) || rowSlug === ROUTE_SLUG) {
+      if (f.projectRef.present && f.projectRef.value !== E2E_PROJECT_REF) { joinIdentityConflict = true; continue }
+      if (f.functionSlug.present && f.functionSlug.value !== ROUTE_SLUG) { joinIdentityConflict = true; continue }
+      if (f.grantId.present && f.grantId.value !== grantId.toLowerCase()) { joinIdentityConflict = true; continue }
+      if (f.functionId.present) {
+        if (seenFnIds.size > 0 && !seenFnIds.has(f.functionId.value)) { joinIdentityConflict = true; continue }
+        seenFnIds.add(f.functionId.value)
+      }
+      if ((anchor.functionId && f.functionId.value === anchor.functionId) || f.functionSlug.value === ROUTE_SLUG) {
         hasPositiveMatch = true
       }
     }
