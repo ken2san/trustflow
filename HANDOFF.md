@@ -1410,3 +1410,7 @@ Kept as constraints, not stories.
 - 2026-12-04 ~01:05 UTC B5 progress (Kenji's own steps):
   - **1c:** PASS. Production state `cron_db|postgres` + `cron|no-extension`, 0 jobs; evidence `.ada/b5-1c-evidence.txt`, taken `2026-12-04T01:00:15Z`, signed `verdict|PASS|kenji`, and its checksum file checks.
   - **Step 2:** done. Kenji deleted `ENTRY_CREDENTIAL_ISSUANCE` and confirmed it is gone. His written confirmation, verbatim in chat: "Step 2 done: I deleted ENTRY_CREDENTIAL_ISSUANCE on production fqgpzhwvvfsxswlnbbgg and confirmed it is gone (gate off). There is no Supabase GitHub integration and no automatic migration apply. Until step 4 ends, no privileged SQL session or job runs except my b5-production.sh. That includes the Dashboard SQL Editor, other operators, and the operator login cli_login_postgres (a member of postgres). I will not change cron.job either."
+- 2026-12-04 01:10 UTC **2v PASS** (Claude, under the batched OK):
+  - `supabase secrets list` returned 13 names, none of them `ENTRY_CREDENTIAL_ISSUANCE` (names only).
+  - Four probes, 15 s apart, from 01:09:19 to 01:10:05Z, each returned `503 {"error":"issuance_disabled"}`. They used the legacy anon JWT (claims `role=anon`, `ref=fqgpzhwvvfsxswlnbbgg`; from the connector's `get_publishable_keys`, because the frontend bundle carries only `sb_publishable_`) in both the `apikey` and `Authorization` headers. The body was `{"action":"issue"}`, which cannot write.
+  - Next: Kenji's 4-pre → 4. The evidence must be used before 2026-12-05T01:00:15Z.
