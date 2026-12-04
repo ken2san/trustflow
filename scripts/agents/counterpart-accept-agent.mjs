@@ -72,8 +72,10 @@ export function isOwnAcceptance(json, grantId) {
 }
 
 const ROUTE_PATH = '/functions/v1/delegated-counterpart-accept'
+const E2E_PROJECT_REF = 'yqjtawffpesplqyurlpj'
 const REQUIRED_LOG_SOURCES = Object.freeze(['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs'])
 const HEX64 = /^[0-9a-f]{64}$/
+const REQ_ID_RE = /^[A-Za-z0-9._:-]{6,128}$/
 const WINDOW_BEFORE_MS = 5_000
 const WINDOW_AFTER_MS = 60_000
 const sha256Hex = s => createHash('sha256').update(s, 'utf8').digest('hex')
@@ -127,6 +129,15 @@ function entryTimestampMs(entry) {
   return parseIsoMs(entry.timestamp ?? entry.ts ?? entry.event_timestamp ?? null)
 }
 
+function entryRequestId(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const raw = entry.request_id ?? entry.requestId ?? entry.sb_request_id
+    ?? entry.execution_id ?? entry.metadata?.request_id ?? entry.metadata?.execution_id ?? null
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return REQ_ID_RE.test(trimmed) ? trimmed : null
+}
+
 function inRunWindow(tsMs, startMs, endMs) {
   return tsMs !== null && tsMs >= startMs - WINDOW_BEFORE_MS && tsMs <= endMs + WINDOW_AFTER_MS
 }
@@ -161,9 +172,14 @@ function readPrivacyInputs(dir) {
 /**
  * Match structured fetched logs locally against privately retained canary,
  * grant, invite, and privacy inputs (`privacy.json`: counterpart address +
- * guest tokens). Requires structured coverage of all 4 named sources and
- * positive evidence correlated to THIS run/canary (time window + path + status
- * + run grant_id/contract_id/event_id). Returns ONLY non-secret category labels.
+ * guest tokens). Requires:
+ * - explicit successful fetch metadata (`status: 'ok'`, E2E `project_ref`,
+ *   post-run `fetched_at`, `rows` array) for ALL 4 named sources (never bare
+ *   empty arrays);
+ * - positive HTTP edge evidence AND function_logs evidence correlated to THIS
+ *   run/canary AND linked by a shared `request_id` (matching any captured
+ *   response `canary_request_id`/`accept_request_id`).
+ * Returns ONLY non-secret category labels. Fails closed on any schema/fetch gap.
  */
 export function checkLogsLocally({ dir: given, logs }) {
   if (!given) throw new ClientError('TF_CHANNEL_DIR is not set')
@@ -185,57 +201,95 @@ export function checkLogsLocally({ dir: given, logs }) {
     try { parsed = JSON.parse(logs) } catch { parsed = null }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.sources || typeof parsed.sources !== 'object' || Array.isArray(parsed.sources)) {
-    return { ok: false, sourcesChecked: [], canaryEvidence: false, runCorrelation: false, findings: ['invalid_log_bundle'] }
+    return {
+      ok: false, sourcesChecked: [], canaryEvidence: false, runCorrelation: false, sharedRequestLink: false,
+      findings: ['invalid_log_bundle'],
+    }
   }
 
   const findings = []
   const addFinding = label => { if (!findings.includes(label)) findings.push(label) }
   const sourcesChecked = []
+  const sourceRows = {}
   for (const name of REQUIRED_LOG_SOURCES) {
-    if (!Array.isArray(parsed.sources[name])) {
-      addFinding(`missing_source:${name}`)
-    } else {
-      sourcesChecked.push(name)
+    const src = parsed.sources[name]
+    if (!src || typeof src !== 'object' || Array.isArray(src)) {
+      addFinding(`unverified_source:${name}`)
+      continue
     }
+    const fetchedMs = parseIsoMs(src.fetched_at)
+    if (src.status !== 'ok' || src.project_ref !== E2E_PROJECT_REF || fetchedMs === null || fetchedMs < endMs || !Array.isArray(src.rows)) {
+      addFinding(`unverified_source:${name}`)
+      continue
+    }
+    sourcesChecked.push(name)
+    sourceRows[name] = src.rows
   }
 
   // Positive control 1: HTTP edge logs show THIS run's canary/route request
-  // within this run's UTC window (rejects unrelated route lines outside the window).
+  // within this run's UTC window, carrying a valid non-secret request_id.
   const httpEntries = [
-    ...(Array.isArray(parsed.sources.edge_logs) ? parsed.sources.edge_logs : []),
-    ...(Array.isArray(parsed.sources.function_edge_logs) ? parsed.sources.function_edge_logs : []),
+    ...(sourceRows.edge_logs ?? []),
+    ...(sourceRows.function_edge_logs ?? []),
   ]
   const expectedCanaryStatus = typeof corr.canary_status === 'number' ? corr.canary_status : 403
-  const canaryEvidence = httpEntries.some((entry) => {
-    if (!entry || typeof entry !== 'object') return false
+  const expectedCanaryReqId = typeof corr.canary_request_id === 'string' && REQ_ID_RE.test(corr.canary_request_id)
+    ? corr.canary_request_id : null
+  const expectedAcceptReqId = typeof corr.accept_request_id === 'string' && REQ_ID_RE.test(corr.accept_request_id)
+    ? corr.accept_request_id : null
+
+  const matchedHttpReqIds = new Set()
+  let canaryEvidence = false
+  for (const entry of httpEntries) {
+    if (!entry || typeof entry !== 'object') continue
     const tsMs = entryTimestampMs(entry)
-    if (!inRunWindow(tsMs, startMs, endMs)) return false
+    if (!inRunWindow(tsMs, startMs, endMs)) continue
     const text = JSON.stringify(entry).toLowerCase()
-    if (!text.includes(ROUTE_PATH)) return false
-    const status = entry.status ?? entry.status_code ?? entry.response?.status_code ?? null
-    if (Number(status) !== expectedCanaryStatus) return false
-    // If the entry carries a grant/credential id, it must match this run's grant_id.
+    if (!text.includes(ROUTE_PATH)) continue
+    const reqId = entryRequestId(entry)
+    if (!reqId) continue
     const seenGrant = entry.credential_id ?? entry.grant_id ?? null
-    if (seenGrant !== null && String(seenGrant).toLowerCase() !== grantId.toLowerCase()) return false
-    return true
-  })
+    if (seenGrant !== null && String(seenGrant).toLowerCase() !== grantId.toLowerCase()) continue
+    const status = Number(entry.status ?? entry.status_code ?? entry.response?.status_code ?? NaN)
+    if (status === expectedCanaryStatus) {
+      if (!expectedCanaryReqId || reqId === expectedCanaryReqId) {
+        canaryEvidence = true
+        matchedHttpReqIds.add(reqId)
+      }
+    } else if (status === 201 || status === 200) {
+      if (!expectedAcceptReqId || reqId === expectedAcceptReqId) {
+        matchedHttpReqIds.add(reqId)
+      }
+    }
+  }
   if (!canaryEvidence) addFinding('missing_canary_evidence')
 
-  // Positive control 2: function/app logs show THIS run's non-secret correlation
-  // id (grant_id, and contract_id/event_id when present) inside this run's UTC window.
-  const fnEntries = Array.isArray(parsed.sources.function_logs) ? parsed.sources.function_logs : []
-  const runCorrelation = fnEntries.some((entry) => {
-    if (!entry || typeof entry !== 'object') return false
+  // Positive control 2: function_logs shows THIS run's non-secret grant_id
+  // inside this run's UTC window with a valid request_id.
+  const fnEntries = sourceRows.function_logs ?? []
+  const matchedFnReqIds = new Set()
+  for (const entry of fnEntries) {
+    if (!entry || typeof entry !== 'object') continue
     const tsMs = entryTimestampMs(entry)
-    if (!inRunWindow(tsMs, startMs, endMs)) return false
+    if (!inRunWindow(tsMs, startMs, endMs)) continue
     const text = JSON.stringify(entry).toLowerCase()
-    if (!text.includes(grantId.toLowerCase())) return false
-    if (corr.contract_id && text.includes('contract_id') && !text.includes(corr.contract_id.toLowerCase())) return false
-    return true
-  })
+    if (!text.includes(grantId.toLowerCase())) continue
+    if (corr.contract_id && text.includes('contract_id') && !text.includes(corr.contract_id.toLowerCase())) continue
+    const reqId = entryRequestId(entry)
+    if (!reqId) continue
+    matchedFnReqIds.add(reqId)
+  }
+  const runCorrelation = matchedFnReqIds.size > 0
   if (!runCorrelation) addFinding('missing_run_correlation')
 
-  // Privacy & capability scan across EVERY entry in all present sources.
+  // Positive control 3: HTTP edge evidence and function_logs evidence MUST
+  // share at least one request_id belonging to this run.
+  const sharedReqIds = [...matchedHttpReqIds].filter(id => matchedFnReqIds.has(id))
+  const sharedRequestLink = sharedReqIds.length > 0
+    && (!expectedCanaryReqId || sharedReqIds.includes(expectedCanaryReqId) || (expectedAcceptReqId !== null && sharedReqIds.includes(expectedAcceptReqId)))
+  if (!sharedRequestLink) addFinding('missing_shared_request_id')
+
+  // Privacy & capability scan across EVERY entry in all verified sources.
   const canaryToken = `${grantId}.${canarySecret}`.toLowerCase()
   const canarySha = sha256Hex(canarySecret)
   const grantToken = grant.toLowerCase()
@@ -245,7 +299,7 @@ export function checkLogsLocally({ dir: given, logs }) {
   const guestTokensLower = guestTokens.map(t => t.toLowerCase())
 
   for (const name of sourcesChecked) {
-    for (const entry of parsed.sources[name]) {
+    for (const entry of sourceRows[name]) {
       const raw = typeof entry === 'string' ? entry : JSON.stringify(entry ?? '')
       const lower = raw.toLowerCase()
       if (lower.includes(canaryToken)) addFinding('canary_token')
@@ -266,7 +320,7 @@ export function checkLogsLocally({ dir: given, logs }) {
     }
   }
 
-  return { ok: findings.length === 0, sourcesChecked, canaryEvidence, runCorrelation, findings }
+  return { ok: findings.length === 0, sourcesChecked, canaryEvidence, runCorrelation, sharedRequestLink, findings }
 }
 
 /**
@@ -295,6 +349,8 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
     started_at: new Date().toISOString(),
     canary_sent_at: null,
     canary_status: null,
+    canary_request_id: null,
+    accept_request_id: null,
     finished_at: null,
   }
   const saveCorrelation = () => {
@@ -333,6 +389,9 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
       const res = await client.accept(req)
       if (idx === 0) {
         correlation.canary_status = res.status
+        if (typeof res.requestId === 'string' && REQ_ID_RE.test(res.requestId)) {
+          correlation.canary_request_id = res.requestId
+        }
         saveCorrelation()
       }
       // Fail fast: any other answer means the route is not behaving as reviewed,
@@ -342,6 +401,10 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
 
     // ── The write: the first and only use of the real grant before consumption ──
     const first = await client.accept({ ...base, grant })
+    if (typeof first.requestId === 'string' && REQ_ID_RE.test(first.requestId)) {
+      correlation.accept_request_id = first.requestId
+      saveCorrelation()
+    }
     const accepted = first.status === 201 && first.json?.status === 'accepted' && isOwnAcceptance(first.json, grantId)
     r.ok('accepted once under the grant', accepted,
       `HTTP ${first.status} ${first.status === 201 ? 'accepted' : first.status === 503 ? 'unavailable (route or v5 gate off; not a pass)' : first.error}`)
@@ -379,7 +442,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
       if (!logFile) throw new ClientError('usage: --check-logs <fetched-log-json-file>')
       const rawLogs = readPrivateFile(logFile, 'the fetched log file')
       const res = checkLogsLocally({ dir: process.env.TF_CHANNEL_DIR, logs: rawLogs })
-      console.log(`logs: ${res.ok ? 'PASS' : 'FAIL'} (sources=${res.sourcesChecked.length}/${REQUIRED_LOG_SOURCES.length}, canary=${res.canaryEvidence}, run_corr=${res.runCorrelation}, findings=${res.findings.length ? res.findings.join(',') : 'none'})`)
+      console.log(`logs: ${res.ok ? 'PASS' : 'FAIL'} (sources=${res.sourcesChecked.length}/${REQUIRED_LOG_SOURCES.length}, canary=${res.canaryEvidence}, run_corr=${res.runCorrelation}, shared_req=${res.sharedRequestLink}, findings=${res.findings.length ? res.findings.join(',') : 'none'})`)
       if (!res.ok) process.exit(1)
       return
     }

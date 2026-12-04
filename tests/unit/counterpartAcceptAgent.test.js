@@ -46,9 +46,14 @@ function fakeServer(over = {}) {
     calls.push({ kind: 'accept', ...req })
     if (over.accept) return over.accept(req, { accepted, set: () => { accepted = true } })
     const [id, secret] = String(req.grant ?? '').split('.')
-    if (!req.grant || id !== GID || secret !== SECRET || (req.extra ?? []).length) return { status: 403, error: 'delegation_refused', json: { error: 'delegation_refused' } }
+    if (!req.grant || id !== GID || secret !== SECRET || (req.extra ?? []).length) {
+      return { status: 403, error: 'delegation_refused', json: { error: 'delegation_refused' }, requestId: 'req-canary-1' }
+    }
     if (req.digest !== digestV2(PREVIEW)) return { status: 409, error: 'terms_changed', json: {} }
-    if (!accepted) { accepted = true; return { status: 201, error: 'none', json: { status: 'accepted', contract_id: CID, event: event() } } }
+    if (!accepted) {
+      accepted = true
+      return { status: 201, error: 'none', json: { status: 'accepted', contract_id: CID, event: event() }, requestId: 'req-accept-1' }
+    }
     if (req.name !== 'agent r11-6-test') return { status: 409, error: 'intent_mismatch', json: { error: 'intent_mismatch' } }
     return { status: 200, error: 'none', json: { status: 'replayed', contract_id: CID, event: event() } }
   }
@@ -175,6 +180,8 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
       event_id: EID,
       path: '/functions/v1/delegated-counterpart-accept',
       canary_status: 403,
+      canary_request_id: 'req-canary-1',
+      accept_request_id: 'req-accept-1',
     })
     expect(typeof corr.started_at).toBe('string')
     expect(typeof corr.canary_sent_at).toBe('string')
@@ -196,7 +203,7 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     expect(readFileSync(canaryPath, 'utf8').trim()).toMatch(/^[0-9a-f]{64}$/)
   })
 
-  it('checkLogsLocally requires all 4 sources, run/canary correlation, and private privacy.json checks without echoing secrets', async () => {
+  it('checkLogsLocally requires verified fetch metadata for all 4 sources, shared request_id provenance, and private privacy.json checks without echoing secrets', async () => {
     const { client } = fakeServer()
     expect(await runAcceptAgent({ dir, env: {}, client })).toEqual([])
     const canarySecret = readFileSync(path.join(dir, 'canary.secret'), 'utf8').trim()
@@ -204,22 +211,24 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     const sha = s => createHash('sha256').update(s, 'utf8').digest('hex')
     const GUEST_TOK = '66666666-6666-4666-8666-666666666666'
     const OTHER_GID = '77777777-7777-4777-8777-777777777777'
+    const fetchedAt = new Date(Date.parse(corr.finished_at) + 2_000).toISOString()
+    const okSrc = rows => ({ status: 'ok', fetched_at: fetchedAt, project_ref: 'yqjtawffpesplqyurlpj', rows })
 
     const makeCleanBundle = () => ({
       sources: {
-        edge_logs: [
-          { timestamp: corr.canary_sent_at, path: '/functions/v1/delegated-counterpart-accept', status: 403, header: 'x-trustflow-grant: [redacted]' },
-        ],
-        function_edge_logs: [
-          { timestamp: corr.finished_at, path: '/functions/v1/delegated-counterpart-accept', status: 201 },
-        ],
-        function_logs: [
-          { timestamp: corr.canary_sent_at, credential_id: GID, reason: 'delegation_refused' },
-          { timestamp: corr.finished_at, credential_id: GID, contract_id: CID, event_id: EID },
-        ],
-        postgres_logs: [
+        edge_logs: okSrc([
+          { timestamp: corr.canary_sent_at, request_id: 'req-canary-1', path: '/functions/v1/delegated-counterpart-accept', status: 403, header: 'x-trustflow-grant: [redacted]' },
+        ]),
+        function_edge_logs: okSrc([
+          { timestamp: corr.finished_at, request_id: 'req-accept-1', path: '/functions/v1/delegated-counterpart-accept', status: 201 },
+        ]),
+        function_logs: okSrc([
+          { timestamp: corr.canary_sent_at, request_id: 'req-canary-1', credential_id: GID, reason: 'delegation_refused' },
+          { timestamp: corr.finished_at, request_id: 'req-accept-1', credential_id: GID, contract_id: CID, event_id: EID },
+        ]),
+        postgres_logs: okSrc([
           { timestamp: corr.finished_at, message: `accept_invitation_delegated contract_id=${CID}` },
-        ],
+        ]),
       },
     })
 
@@ -231,12 +240,13 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     expect(() => checkLogsLocally({ dir, logs: makeCleanBundle() })).toThrow(/0600/)
     chmodSync(privPath, 0o600)
 
-    // Clean structured bundle with all 4 sources and correlated canary/run evidence passes.
+    // Clean structured bundle with verified fetch metadata, all 4 sources, and shared request_id passes.
     expect(checkLogsLocally({ dir, logs: makeCleanBundle() })).toEqual({
       ok: true,
       sourcesChecked: ['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs'],
       canaryEvidence: true,
       runCorrelation: true,
+      sharedRequestLink: true,
       findings: [],
     })
 
@@ -244,34 +254,59 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     expect(checkLogsLocally({ dir, logs: 'plain text /functions/v1/delegated-counterpart-accept' }).findings)
       .toContain('invalid_log_bundle')
 
-    // Missing any required source fails closed with missing_source:<name>.
-    for (const missing of ['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs']) {
-      const b = makeCleanBundle()
-      delete b.sources[missing]
-      const res = checkLogsLocally({ dir, logs: b })
-      expect(res.ok, missing).toBe(false)
-      expect(res.findings, missing).toContain(`missing_source:${missing}`)
+    // Missing source, bare empty array, non-ok status, wrong project_ref, or pre-run fetched_at all fail closed.
+    for (const name of ['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs']) {
+      for (const badVal of [
+        undefined,
+        [],
+        { status: 'error', fetched_at: fetchedAt, project_ref: 'yqjtawffpesplqyurlpj', rows: [] },
+        { status: 'ok', fetched_at: fetchedAt, project_ref: 'fqgpzhwvvfsxswlnbbgg', rows: [] },
+        { status: 'ok', fetched_at: new Date(Date.parse(corr.started_at) - 10_000).toISOString(), project_ref: 'yqjtawffpesplqyurlpj', rows: [] },
+      ]) {
+        const b = makeCleanBundle()
+        if (badVal === undefined) delete b.sources[name]
+        else b.sources[name] = badVal
+        const res = checkLogsLocally({ dir, logs: b })
+        expect(res.ok, `${name} bad fetch`).toBe(false)
+        expect(res.findings, `${name} bad fetch`).toContain(`unverified_source:${name}`)
+      }
     }
 
-    // Rejects unrelated route evidence (stale timestamp, wrong status, or different grant_id).
+    // Rejects HTTP + function evidence that do NOT share a request_id (unlinked provenance).
+    const unlinkedBundle = makeCleanBundle()
+    unlinkedBundle.sources.function_edge_logs = okSrc([])
+    unlinkedBundle.sources.function_logs = okSrc([
+      { timestamp: corr.canary_sent_at, request_id: 'req-different-999', credential_id: GID, reason: 'delegation_refused' },
+    ])
+    const unlinkedRes = checkLogsLocally({ dir, logs: unlinkedBundle })
+    expect(unlinkedRes.ok).toBe(false)
+    expect(unlinkedRes.canaryEvidence).toBe(true)
+    expect(unlinkedRes.runCorrelation).toBe(true)
+    expect(unlinkedRes.sharedRequestLink).toBe(false)
+    expect(unlinkedRes.findings).toContain('missing_shared_request_id')
+
+    // Rejects unrelated route evidence (stale timestamp, wrong request_id, or different grant_id).
     const staleTs = new Date(Date.parse(corr.started_at) - 600_000).toISOString()
     const staleBundle = makeCleanBundle()
-    staleBundle.sources.edge_logs = [{ timestamp: staleTs, path: '/functions/v1/delegated-counterpart-accept', status: 403 }]
-    staleBundle.sources.function_edge_logs = []
-    staleBundle.sources.function_logs = [{ timestamp: staleTs, credential_id: GID }]
+    staleBundle.sources.edge_logs = okSrc([{ timestamp: staleTs, request_id: 'req-canary-1', path: '/functions/v1/delegated-counterpart-accept', status: 403 }])
+    staleBundle.sources.function_edge_logs = okSrc([])
+    staleBundle.sources.function_logs = okSrc([{ timestamp: staleTs, request_id: 'req-canary-1', credential_id: GID }])
     const staleRes = checkLogsLocally({ dir, logs: staleBundle })
     expect(staleRes.ok).toBe(false)
     expect(staleRes.canaryEvidence).toBe(false)
     expect(staleRes.runCorrelation).toBe(false)
-    expect(staleRes.findings).toEqual(expect.arrayContaining(['missing_canary_evidence', 'missing_run_correlation']))
+    expect(staleRes.sharedRequestLink).toBe(false)
+    expect(staleRes.findings).toEqual(expect.arrayContaining(['missing_canary_evidence', 'missing_run_correlation', 'missing_shared_request_id']))
 
     const wrongGrantBundle = makeCleanBundle()
-    wrongGrantBundle.sources.edge_logs = [{ timestamp: corr.canary_sent_at, path: '/functions/v1/delegated-counterpart-accept', status: 403, credential_id: OTHER_GID }]
-    wrongGrantBundle.sources.function_logs = [{ timestamp: corr.canary_sent_at, credential_id: OTHER_GID, contract_id: CID }]
+    wrongGrantBundle.sources.edge_logs = okSrc([{ timestamp: corr.canary_sent_at, request_id: 'req-other-1', path: '/functions/v1/delegated-counterpart-accept', status: 403, credential_id: OTHER_GID }])
+    wrongGrantBundle.sources.function_edge_logs = okSrc([])
+    wrongGrantBundle.sources.function_logs = okSrc([{ timestamp: corr.canary_sent_at, request_id: 'req-other-1', credential_id: OTHER_GID, contract_id: CID }])
     const wrongGrantRes = checkLogsLocally({ dir, logs: wrongGrantBundle })
     expect(wrongGrantRes.ok).toBe(false)
     expect(wrongGrantRes.canaryEvidence).toBe(false)
     expect(wrongGrantRes.runCorrelation).toBe(false)
+    expect(wrongGrantRes.sharedRequestLink).toBe(false)
 
     // Every documented privacy/capability leak across any source is caught without echoing the value.
     const leakCases = [
@@ -289,7 +324,7 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     ]
     for (const [expectedFinding, source, message, leakedValue] of leakCases) {
       const b = makeCleanBundle()
-      b.sources[source].push({ timestamp: corr.finished_at, message })
+      b.sources[source].rows.push({ timestamp: corr.finished_at, message })
       const res = checkLogsLocally({ dir, logs: b })
       expect(res.ok, `${expectedFinding} in ${source}`).toBe(false)
       expect(res.findings, `${expectedFinding} in ${source}`).toContain(expectedFinding)
@@ -304,7 +339,7 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
       env: { PATH: process.env.PATH, HOME: process.env.HOME, TF_CHANNEL_DIR: dir },
       encoding: 'utf8',
     })
-    expect(cliOut).toContain('logs: PASS (sources=4/4, canary=true, run_corr=true, findings=none)')
+    expect(cliOut).toContain('logs: PASS (sources=4/4, canary=true, run_corr=true, shared_req=true, findings=none)')
     expect(cliOut).not.toContain(SECRET)
     expect(cliOut).not.toContain(canarySecret)
     expect(cliOut).not.toContain('cp@example.test')

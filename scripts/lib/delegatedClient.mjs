@@ -92,9 +92,14 @@ export async function delegatedRequest({ fn, pub, grantHeader, body, extra = [],
   if (grantHeader !== null) headers.append(GRANT_HEADER, grantHeader)
   for (const [k, v] of extra) headers.append(k, v)
   const r = await fetch(`${E2E_ORIGIN}/functions/v1/${fn}`, { method: 'POST', headers, body: JSON.stringify(body) })
+  const requestId = r.headers?.get?.('sb-request-id')
+    ?? r.headers?.get?.('x-request-id')
+    ?? r.headers?.get?.('x-sb-request-id')
+    ?? r.headers?.get?.('cf-ray')
+    ?? null
   let json = null
   try { json = JSON.parse(await r.text()) } catch { /* compared by status only */ }
-  return { status: r.status, error: word(json?.error), json }
+  return { status: r.status, error: word(json?.error), json, ...(requestId ? { requestId } : {}) }
 }
 
 /** The deal's owner projection and receipt, under the grant's `read` scope. */
