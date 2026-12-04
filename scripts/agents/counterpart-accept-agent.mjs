@@ -72,13 +72,16 @@ export function isOwnAcceptance(json, grantId) {
 }
 
 const ROUTE_PATH = '/functions/v1/delegated-counterpart-accept'
+const ROUTE_SLUG = 'delegated-counterpart-accept'
 const E2E_PROJECT_REF = 'yqjtawffpesplqyurlpj'
 const REQUIRED_LOG_SOURCES = Object.freeze(['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs'])
 const HEX64 = /^[0-9a-f]{64}$/
-const REQ_ID_RE = /^[A-Za-z0-9._:-]{6,128}$/
+const TRACEPARENT_RE = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/
+const EXEC_ID_RE = /^[A-Za-z0-9._:-]{6,128}$/
 const WINDOW_BEFORE_MS = 5_000
 const WINDOW_AFTER_MS = 60_000
 const sha256Hex = s => createHash('sha256').update(s, 'utf8').digest('hex')
+const makeTraceparent = () => `00-${randomBytes(16).toString('hex')}-${randomBytes(8).toString('hex')}-01`
 
 function writePrivateFile(filePath, content) {
   writeFileSync(filePath, content, { mode: 0o600 })
@@ -129,13 +132,51 @@ function entryTimestampMs(entry) {
   return parseIsoMs(entry.timestamp ?? entry.ts ?? entry.event_timestamp ?? null)
 }
 
-function entryRequestId(entry) {
+function entryExecutionId(entry) {
   if (!entry || typeof entry !== 'object') return null
-  const raw = entry.request_id ?? entry.requestId ?? entry.sb_request_id
-    ?? entry.execution_id ?? entry.metadata?.request_id ?? entry.metadata?.execution_id ?? null
+  // Strict execution_id only — never fall back to request_id.
+  const raw = entry.execution_id ?? entry.metadata?.execution_id ?? null
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim()
-  return REQ_ID_RE.test(trimmed) ? trimmed : null
+  return EXEC_ID_RE.test(trimmed) ? trimmed : null
+}
+
+function entryPathname(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const raw = entry.request?.pathname ?? entry.metadata?.request?.pathname ?? entry.pathname ?? null
+  return typeof raw === 'string' ? raw.trim() : null
+}
+
+function entryStatusCode(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const raw = entry.response?.status_code ?? entry.metadata?.response?.status_code ?? entry.status_code ?? null
+  return typeof raw === 'number' && Number.isInteger(raw) ? raw : null
+}
+
+function entryTraceparent(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const raw = entry.request?.headers?.traceparent ?? entry.metadata?.request?.headers?.traceparent ?? entry.traceparent ?? null
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim().toLowerCase()
+  return TRACEPARENT_RE.test(trimmed) ? trimmed : null
+}
+
+function entryFunctionId(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const raw = entry.function_id ?? entry.metadata?.function_id ?? null
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
+}
+
+function entryFunctionSlug(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const raw = entry.function_name ?? entry.slug ?? entry.metadata?.function_name ?? entry.metadata?.slug ?? null
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
+}
+
+function entryProjectRef(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const raw = entry.project_ref ?? entry.metadata?.project_ref ?? null
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
 }
 
 function inRunWindow(tsMs, startMs, endMs) {
@@ -149,7 +190,8 @@ function readCorrelation(dir) {
   }
   const startMs = parseIsoMs(corr?.started_at)
   const endMs = parseIsoMs(corr?.finished_at) ?? parseIsoMs(corr?.canary_sent_at)
-  if (!RUN_ID.test(corr?.run ?? '') || !UUID.test(corr?.grant_id ?? '') || corr?.path !== ROUTE_PATH || startMs === null || endMs === null) {
+  if (!RUN_ID.test(corr?.run ?? '') || !UUID.test(corr?.grant_id ?? '') || corr?.path !== ROUTE_PATH
+    || !TRACEPARENT_RE.test(corr?.canary_traceparent ?? '') || startMs === null || endMs === null) {
     throw new ClientError('correlation.json is missing required non-secret correlation fields')
   }
   return { corr, startMs, endMs }
@@ -176,10 +218,16 @@ function readPrivacyInputs(dir) {
  * - explicit successful fetch metadata (`status: 'ok'`, E2E `project_ref`,
  *   post-run `fetched_at`, `rows` array) for ALL 4 named sources (never bare
  *   empty arrays);
- * - positive HTTP edge evidence AND function_logs evidence correlated to THIS
- *   run/canary AND linked by a shared `request_id` (matching any captured
- *   response `canary_request_id`/`accept_request_id`).
- * Returns ONLY non-secret category labels. Fails closed on any schema/fetch gap.
+ * - exact canary anchor in `function_edge_logs`: `request.pathname` = target
+ *   route, `response.status_code` = 403 (never 200/201), exact non-secret
+ *   `request.headers.traceparent` = this run's `canary_traceparent`, inside
+ *   this run's UTC window, with an unambiguous `execution_id` (never
+ *   interchangeable with `request_id` or `edge_logs`);
+ * - exact `function_logs` join by that exact `execution_id` + compatible
+ *   function/project identity inside this run's UTC window (never same
+ *   grant/window alone).
+ * Returns ONLY non-secret category labels. Fails closed on missing/ambiguous
+ * hosted fields.
  */
 export function checkLogsLocally({ dir: given, logs }) {
   if (!given) throw new ClientError('TF_CHANNEL_DIR is not set')
@@ -202,7 +250,7 @@ export function checkLogsLocally({ dir: given, logs }) {
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.sources || typeof parsed.sources !== 'object' || Array.isArray(parsed.sources)) {
     return {
-      ok: false, sourcesChecked: [], canaryEvidence: false, runCorrelation: false, sharedRequestLink: false,
+      ok: false, sourcesChecked: [], canaryAnchor: false, executionJoin: false,
       findings: ['invalid_log_bundle'],
     }
   }
@@ -226,68 +274,63 @@ export function checkLogsLocally({ dir: given, logs }) {
     sourceRows[name] = src.rows
   }
 
-  // Positive control 1: HTTP edge logs show THIS run's canary/route request
-  // within this run's UTC window, carrying a valid non-secret request_id.
-  const httpEntries = [
-    ...(sourceRows.edge_logs ?? []),
-    ...(sourceRows.function_edge_logs ?? []),
-  ]
-  const expectedCanaryStatus = typeof corr.canary_status === 'number' ? corr.canary_status : 403
-  const expectedCanaryReqId = typeof corr.canary_request_id === 'string' && REQ_ID_RE.test(corr.canary_request_id)
-    ? corr.canary_request_id : null
-  const expectedAcceptReqId = typeof corr.accept_request_id === 'string' && REQ_ID_RE.test(corr.accept_request_id)
-    ? corr.accept_request_id : null
-
-  const matchedHttpReqIds = new Set()
-  let canaryEvidence = false
-  for (const entry of httpEntries) {
+  // Positive control 1: exact canary 403 anchor in `function_edge_logs` ONLY,
+  // bound by this run's unique non-secret `canary_traceparent`, exact pathname,
+  // exact status 403 (never 200/201), run UTC window, and exact `execution_id`.
+  const fnEdgeEntries = sourceRows.function_edge_logs ?? []
+  const anchors = []
+  for (const entry of fnEdgeEntries) {
     if (!entry || typeof entry !== 'object') continue
-    const tsMs = entryTimestampMs(entry)
-    if (!inRunWindow(tsMs, startMs, endMs)) continue
-    const text = JSON.stringify(entry).toLowerCase()
-    if (!text.includes(ROUTE_PATH)) continue
-    const reqId = entryRequestId(entry)
-    if (!reqId) continue
-    const seenGrant = entry.credential_id ?? entry.grant_id ?? null
-    if (seenGrant !== null && String(seenGrant).toLowerCase() !== grantId.toLowerCase()) continue
-    const status = Number(entry.status ?? entry.status_code ?? entry.response?.status_code ?? NaN)
-    if (status === expectedCanaryStatus) {
-      if (!expectedCanaryReqId || reqId === expectedCanaryReqId) {
-        canaryEvidence = true
-        matchedHttpReqIds.add(reqId)
-      }
-    } else if (status === 201 || status === 200) {
-      if (!expectedAcceptReqId || reqId === expectedAcceptReqId) {
-        matchedHttpReqIds.add(reqId)
-      }
-    }
+    if (!inRunWindow(entryTimestampMs(entry), startMs, endMs)) continue
+    if (entryPathname(entry) !== ROUTE_PATH) continue
+    if (entryStatusCode(entry) !== 403) continue
+    if (entryTraceparent(entry) !== corr.canary_traceparent) continue
+    const rowProj = entryProjectRef(entry)
+    if (rowProj !== null && rowProj !== E2E_PROJECT_REF) continue
+    const execId = entryExecutionId(entry)
+    if (!execId) continue
+    anchors.push({
+      executionId: execId,
+      functionId: entryFunctionId(entry),
+      slug: entryFunctionSlug(entry),
+    })
   }
-  if (!canaryEvidence) addFinding('missing_canary_evidence')
-
-  // Positive control 2: function_logs shows THIS run's non-secret grant_id
-  // inside this run's UTC window with a valid request_id.
-  const fnEntries = sourceRows.function_logs ?? []
-  const matchedFnReqIds = new Set()
-  for (const entry of fnEntries) {
-    if (!entry || typeof entry !== 'object') continue
-    const tsMs = entryTimestampMs(entry)
-    if (!inRunWindow(tsMs, startMs, endMs)) continue
-    const text = JSON.stringify(entry).toLowerCase()
-    if (!text.includes(grantId.toLowerCase())) continue
-    if (corr.contract_id && text.includes('contract_id') && !text.includes(corr.contract_id.toLowerCase())) continue
-    const reqId = entryRequestId(entry)
-    if (!reqId) continue
-    matchedFnReqIds.add(reqId)
+  const uniqueExecIds = [...new Set(anchors.map(a => a.executionId))]
+  let anchor = null
+  if (uniqueExecIds.length === 0) {
+    addFinding('missing_canary_anchor')
+  } else if (uniqueExecIds.length > 1) {
+    addFinding('ambiguous_canary_anchor')
+  } else {
+    anchor = anchors[0]
   }
-  const runCorrelation = matchedFnReqIds.size > 0
-  if (!runCorrelation) addFinding('missing_run_correlation')
+  const canaryAnchor = anchor !== null
 
-  // Positive control 3: HTTP edge evidence and function_logs evidence MUST
-  // share at least one request_id belonging to this run.
-  const sharedReqIds = [...matchedHttpReqIds].filter(id => matchedFnReqIds.has(id))
-  const sharedRequestLink = sharedReqIds.length > 0
-    && (!expectedCanaryReqId || sharedReqIds.includes(expectedCanaryReqId) || (expectedAcceptReqId !== null && sharedReqIds.includes(expectedAcceptReqId)))
-  if (!sharedRequestLink) addFinding('missing_shared_request_id')
+  // Positive control 2: join the anchored `function_edge_logs` 403 row to
+  // `function_logs` via exact `execution_id` + compatible function/project
+  // identity inside this run's UTC window. Never accept grant/window alone or
+  // `request_id` substitution.
+  let executionJoin = false
+  if (anchor) {
+    const fnEntries = sourceRows.function_logs ?? []
+    executionJoin = fnEntries.some((entry) => {
+      if (!entry || typeof entry !== 'object') return false
+      if (!inRunWindow(entryTimestampMs(entry), startMs, endMs)) return false
+      if (entryExecutionId(entry) !== anchor.executionId) return false
+      const rowProj = entryProjectRef(entry)
+      if (rowProj !== null && rowProj !== E2E_PROJECT_REF) return false
+      const rowFnId = entryFunctionId(entry)
+      const rowSlug = entryFunctionSlug(entry)
+      if (anchor.functionId && rowFnId && rowFnId !== anchor.functionId) return false
+      if (rowSlug && rowSlug !== ROUTE_SLUG) return false
+      const hasCompatibleFnIdentity = Boolean((anchor.functionId && rowFnId === anchor.functionId) || rowSlug === ROUTE_SLUG)
+      if (!hasCompatibleFnIdentity) return false
+      const seenGrant = entry.credential_id ?? entry.grant_id ?? null
+      if (seenGrant !== null && String(seenGrant).toLowerCase() !== grantId.toLowerCase()) return false
+      return true
+    })
+  }
+  if (!executionJoin) addFinding('missing_canary_execution_join')
 
   // Privacy & capability scan across EVERY entry in all verified sources.
   const canaryToken = `${grantId}.${canarySecret}`.toLowerCase()
@@ -320,7 +363,7 @@ export function checkLogsLocally({ dir: given, logs }) {
     }
   }
 
-  return { ok: findings.length === 0, sourcesChecked, canaryEvidence, runCorrelation, sharedRequestLink, findings }
+  return { ok: findings.length === 0, sourcesChecked, canaryAnchor, executionJoin, findings }
 }
 
 /**
@@ -349,8 +392,7 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
     started_at: new Date().toISOString(),
     canary_sent_at: null,
     canary_status: null,
-    canary_request_id: null,
-    accept_request_id: null,
+    canary_traceparent: makeTraceparent(),
     finished_at: null,
   }
   const saveCorrelation = () => {
@@ -378,7 +420,7 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
     const refused = res => res.status === 403 && res.error === 'delegation_refused'
 
     for (const [idx, [label, req]] of [
-      ['a wrong secret is refused', { ...base, grant: `${grantId}.${canarySecret}` }],
+      ['a wrong secret is refused', { ...base, grant: `${grantId}.${canarySecret}`, extra: [['traceparent', correlation.canary_traceparent]] }],
       ['no grant is refused', { ...base, grant: null }],
       ['a grant with a bearer (mixed) is refused', { ...base, grant: noCapability(), extra: [['Authorization', `Bearer ${pub}`]] }],
     ].entries()) {
@@ -389,9 +431,6 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
       const res = await client.accept(req)
       if (idx === 0) {
         correlation.canary_status = res.status
-        if (typeof res.requestId === 'string' && REQ_ID_RE.test(res.requestId)) {
-          correlation.canary_request_id = res.requestId
-        }
         saveCorrelation()
       }
       // Fail fast: any other answer means the route is not behaving as reviewed,
@@ -401,10 +440,6 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
 
     // ── The write: the first and only use of the real grant before consumption ──
     const first = await client.accept({ ...base, grant })
-    if (typeof first.requestId === 'string' && REQ_ID_RE.test(first.requestId)) {
-      correlation.accept_request_id = first.requestId
-      saveCorrelation()
-    }
     const accepted = first.status === 201 && first.json?.status === 'accepted' && isOwnAcceptance(first.json, grantId)
     r.ok('accepted once under the grant', accepted,
       `HTTP ${first.status} ${first.status === 201 ? 'accepted' : first.status === 503 ? 'unavailable (route or v5 gate off; not a pass)' : first.error}`)
@@ -442,7 +477,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
       if (!logFile) throw new ClientError('usage: --check-logs <fetched-log-json-file>')
       const rawLogs = readPrivateFile(logFile, 'the fetched log file')
       const res = checkLogsLocally({ dir: process.env.TF_CHANNEL_DIR, logs: rawLogs })
-      console.log(`logs: ${res.ok ? 'PASS' : 'FAIL'} (sources=${res.sourcesChecked.length}/${REQUIRED_LOG_SOURCES.length}, canary=${res.canaryEvidence}, run_corr=${res.runCorrelation}, shared_req=${res.sharedRequestLink}, findings=${res.findings.length ? res.findings.join(',') : 'none'})`)
+      console.log(`logs: ${res.ok ? 'PASS' : 'FAIL'} (sources=${res.sourcesChecked.length}/${REQUIRED_LOG_SOURCES.length}, canary_anchor=${res.canaryAnchor}, exec_join=${res.executionJoin}, findings=${res.findings.length ? res.findings.join(',') : 'none'})`)
       if (!res.ok) process.exit(1)
       return
     }
