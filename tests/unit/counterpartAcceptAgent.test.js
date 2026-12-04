@@ -1,0 +1,100 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { readAcceptConfig, runAcceptAgent, isOwnAcceptance } from '../../scripts/agents/counterpart-accept-agent.mjs'
+import { digestV2 } from '../../scripts/agents/published-digest.mjs'
+import { ClientError } from '../../scripts/lib/delegatedClient.mjs'
+
+// The R11-6 counterpart accept agent, offline: the client is injected, so no
+// request leaves the process. What is pinned is the order of the checks, what
+// counts as a pass, and that nothing secret is printed.
+
+const CID = '11111111-1111-4111-8111-111111111111'
+const GID = '22222222-2222-4222-8222-222222222222'
+const EID = '33333333-3333-4333-8333-333333333333'
+const INVITE = '44444444-4444-4444-8444-444444444444'
+const SECRET = 'ab'.repeat(32)
+const PUB = 'sb_publishable_test_key_1'
+const PREVIEW = { contract_id: CID, project_name: 'Deal', dod: ['Deliver'], amount_jpy: null, amount_minor: 1000,
+  currency: 'CAD', deadline: '2026-12-20', earner_display_name: 'Owner', invited_hirer_email: 'cp@example.test', performed_by: 'creator' }
+const event = (over = {}) => ({ id: EID, contract_id: CID, type: 'dod.consent_recorded', hash_version: 5,
+  issuer_kind: 'counterpart_account', credential_id: GID, idempotency_key: `acceptance:${CID}`, ...over })
+
+let dir, out
+beforeEach(() => {
+  dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'tf-accept-agent-')))
+  chmodSync(dir, 0o700)
+  writeFileSync(path.join(dir, 'grant'), `${GID}.${SECRET}\n`); chmodSync(path.join(dir, 'grant'), 0o600)
+  writeFileSync(path.join(dir, 'accept.json'), JSON.stringify({ run: 'r11-6-test', grant_id: GID, invite_token: INVITE, publishable_key: PUB }))
+  out = []
+  vi.spyOn(console, 'log').mockImplementation((l) => out.push(String(l)))
+})
+afterEach(() => { vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }) })
+
+/** A fake server that behaves like the reviewed route, recording each call. */
+function fakeServer(over = {}) {
+  const calls = []
+  let accepted = false
+  const preview = async (pub, invite) => {
+    calls.push({ kind: 'preview', pub, invite })
+    return accepted ? { status: 410, error: 'already_used', json: { error: 'already_used' } } : { status: 200, error: 'none', json: PREVIEW }
+  }
+  const accept = async (req) => {
+    calls.push({ kind: 'accept', ...req })
+    if (over.accept) return over.accept(req, { accepted, set: () => { accepted = true } })
+    const [id, secret] = String(req.grant ?? '').split('.')
+    if (!req.grant || id !== GID || secret !== SECRET || (req.extra ?? []).length) return { status: 403, error: 'delegation_refused', json: { error: 'delegation_refused' } }
+    if (req.digest !== digestV2(PREVIEW)) return { status: 409, error: 'terms_changed', json: {} }
+    if (!accepted) { accepted = true; return { status: 201, error: 'none', json: { status: 'accepted', contract_id: CID, event: event() } } }
+    if (req.name !== 'agent r11-6-test') return { status: 409, error: 'intent_mismatch', json: { error: 'intent_mismatch' } }
+    return { status: 200, error: 'none', json: { status: 'replayed', contract_id: CID, event: event() } }
+  }
+  return { calls, client: { preview, accept } }
+}
+
+describe('counterpart accept agent (R11-6 harness, offline)', () => {
+  it('passes the full sequence against a correct route, refusals before the accept', async () => {
+    const { calls, client } = fakeServer()
+    expect(await runAcceptAgent({ dir, env: {}, client })).toEqual([])
+    const kinds = calls.map(c => c.kind === 'accept' ? (c.grant === null ? 'none' : c.extra?.length ? 'mixed' : c.grant.endsWith(SECRET) ? 'grant' : 'wrong') : 'preview')
+    expect(kinds).toEqual(['preview', 'wrong', 'mixed', 'none', 'grant', 'grant', 'grant', 'preview'])
+    // The digest an outside agent computes from the published specification.
+    expect(calls.filter(c => c.kind === 'accept').every(c => c.digest === digestV2(PREVIEW))).toBe(true)
+    expect(out.join('\n')).not.toContain(SECRET)
+    expect(out.join('\n')).not.toContain(INVITE)
+    expect(out.join('\n')).not.toContain('cp@example.test')
+  })
+
+  it('a 503 is reported as the route or gate being off, never as a pass, and stops', async () => {
+    const { client } = fakeServer({ accept: (req) => (req.grant && req.grant.endsWith(SECRET) && !(req.extra ?? []).length
+      ? { status: 503, error: 'delegated_accept_unavailable', json: {} } : { status: 403, error: 'delegation_refused', json: {} }) })
+    const failures = await runAcceptAgent({ dir, env: {}, client })
+    expect(failures).toEqual(['accepted once under the grant'])
+    expect(out.join('\n')).toMatch(/unavailable \(route or v5 gate off; not a pass\)/)
+  })
+
+  it('a replay that returns another event, or another grant\'s acceptance, fails', async () => {
+    const other = '55555555-5555-4555-8555-555555555555'
+    const { client } = fakeServer({ accept: (req, s) => {
+      if (!req.grant || !req.grant.endsWith(SECRET) || (req.extra ?? []).length) return { status: 403, error: 'delegation_refused', json: {} }
+      if (!s.accepted) { s.set(); return { status: 201, json: { status: 'accepted', contract_id: CID, event: event() } } }
+      return { status: 200, json: { status: 'replayed', contract_id: CID, event: event({ id: other }) } }
+    } })
+    expect(await runAcceptAgent({ dir, env: {}, client })).toContain('the same request again replays the same acceptance')
+    expect(isOwnAcceptance({ contract_id: CID, event: event({ credential_id: other }) }, GID)).toBe(false)
+    expect(isOwnAcceptance({ contract_id: CID, event: event({ issuer_kind: 'owner_account' }) }, GID)).toBe(false)
+    expect(isOwnAcceptance({ contract_id: CID, event: event({ hash_version: 4 }) }, GID)).toBe(false)
+  })
+
+  it('refuses a credential-bearing environment, a public channel dir and a mismatched config', async () => {
+    await expect(runAcceptAgent({ dir, env: { SUPABASE_SERVICE_ROLE_KEY: 'x' }, client: fakeServer().client })).rejects.toBeInstanceOf(ClientError)
+    chmodSync(dir, 0o755)
+    await expect(runAcceptAgent({ dir, env: {}, client: fakeServer().client })).rejects.toThrow(/0700/)
+    chmodSync(dir, 0o700)
+    writeFileSync(path.join(dir, 'accept.json'), JSON.stringify({ run: 'r11-6-test', grant_id: CID, invite_token: INVITE, publishable_key: PUB }))
+    await expect(runAcceptAgent({ dir, env: {}, client: fakeServer().client })).rejects.toThrow(/different grants/)
+    writeFileSync(path.join(dir, 'accept.json'), JSON.stringify({ run: 'X', grant_id: GID, invite_token: 'nope', publishable_key: 'k' }))
+    expect(() => readAcceptConfig(dir)).toThrow(/run, invite_token, publishable_key/)
+  })
+})
