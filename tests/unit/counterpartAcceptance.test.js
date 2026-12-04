@@ -14,7 +14,8 @@ import { writeFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
-  buildCounterpartAcceptanceV5, counterpartAcceptancePayload, normalizedAccountEmail, validCounterpartyName,
+  buildCounterpartAcceptanceV5, counterpartAcceptancePayload, inDelegatedDomain, normalizedAccountEmail,
+  validCounterpartyName,
 } from '../../supabase/functions/_shared/delegatedEvent.ts'
 import { shownTermsDigest } from '../../supabase/functions/_shared/shownTerms.ts'
 import { roleInAgreement, acceptanceFacts, PARTIES } from '../../supabase/functions/_shared/eventRecord.ts'
@@ -380,5 +381,29 @@ describe('T394: Codex T284 findings', () => {
     }
     // A shaped actor that merely claims the flag without the role reads as before.
     expect(claimantOfShapedActor({ role: 'unknown', verified_account: true }, SERVER_RECORDED_PROVENANCE)).toBeNull()
+  })
+})
+
+// Codex T285: the integer rule, TS side of the planned TS<->SQL parity
+// vectors. The SQL side (outline §1, TF940) is checked in R11-2.
+describe('T285: integer range parity vectors (TS side)', () => {
+  const MAX = 9007199254740991
+  it('accepts both inclusive safe-integer endpoints with the bytes SQL must reproduce', () => {
+    for (const [value, bytes] of [[MAX, '9007199254740991'], [-MAX, '-9007199254740991'], [0, '0'], [-1, '-1'],
+      [JSON.parse('1e3'), '1000'], [-0, '0']]) {
+      expect(inDelegatedDomain(value), String(value)).toBe(true)
+      expect(stableStringify(value), String(value)).toBe(bytes)
+    }
+    expect(Number.isSafeInteger(MAX) && !Number.isSafeInteger(MAX + 1)).toBe(true)
+  })
+
+  it('refuses values just outside the range, and non-integers', () => {
+    for (const value of [MAX + 1, -(MAX + 1), 1e16, 1.5, 0.1, Number.NaN, Infinity]) {
+      expect(inDelegatedDomain(value), String(value)).toBe(false)
+      expect(inDelegatedDomain({ amount: value }), String(value)).toBe(false)
+    }
+    // 1.0 is the integer 1 in JS; the SQL side refuses the text '1.0', which
+    // JSON.stringify never produces.
+    expect(stableStringify(1.0)).toBe('1')
   })
 })
