@@ -189,10 +189,23 @@ d)  # (d) after 3b a new call is refused; a clean run is applied and equal to th
   ev=$(r1_evidence); echo 'verdict|PASS|someone-else' >> "$ev"
   entry preflight evidence="$ev"; rc=$?; run=$ENTRY_RUN
   expect_exit "$rc" 1 "evidence with two verdicts"; expect_stop "$run" "1c: the evidence needs exactly one admin PASS verdict"
+  # Production's state (T374): pg_cron preloaded, extension never created.
   admin -c "drop extension pg_cron" > /dev/null
   entry onec; rc=$?
-  expect_exit "$rc" 1 "extension absent in cron_db"; grep -qF 'STOP: 1c: pg_cron is loaded but its extension is absent' "$B5_R1_DIR/entry.out" || fail "absent extension not refused"
-  pass "stopped: pg_cron loaded, extension absent"
+  expect_exit "$rc" 0 "1c records with the extension absent"
+  [[ $(grep -E '^(cron_db|cron|ext|vis|job)\|' "$B5_R1_DIR/entry.out") == $'cron_db|postgres\ncron|no-extension' ]] \
+    || fail "records with the extension absent: $(tr '\n' ' ' < "$B5_R1_DIR/entry.out")"
+  pass "records: cron_db|postgres, cron|no-extension (no visibility row, no jobs)"
+  ev=$(r1_evidence)
+  entry preflight evidence="$ev"; rc=$?
+  expect_exit "$rc" 0 "evidence and 4-pre both without the extension"
+  ev2="$B5_R1_DIR/evidence-vis"; { cat "$ev"; echo 'vis|PASS'; } > "$ev2"
+  entry preflight evidence="$ev2"; rc=$?; run=$ENTRY_RUN
+  expect_exit "$rc" 1 "a visibility row while the extension is absent"; expect_stop "$run" "1c: the evidence does not carry exactly one visibility row"
+  admin -c "create extension pg_cron" > /dev/null
+  entry preflight evidence="$ev"; rc=$?; run=$ENTRY_RUN
+  # Now 4-pre's own records carry a visibility row the evidence lacks: the first check that differs.
+  expect_exit "$rc" 1 "extension created after step 1"; expect_stop "$run" "1c: the evidence does not carry exactly one visibility row"
   [[ $(execute_granted) == t ]] || fail "a write happened"; pass "no write: EXECUTE untouched"
   ;;
 e)  # (e) a changed owner is caught by preflight before any write; injected

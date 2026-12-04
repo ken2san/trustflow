@@ -15,6 +15,15 @@ _Last updated: 2026-11-30_
 
 ## Current scope
 
+### [2026-12-03] — B5 1c: "pg_cron preloaded, extension not created" is a recorded state, not a STOP
+
+**Decision, by the owner** (Kenji, 2026-12-03 evening, in chat: 「そっちで実行できるやろ」, after Kenji's 1-a stopped on production with "the pg_cron extension is missing"). **Status:** implemented locally (T374); **needs Codex review before 4-pre**.
+
+- **Production's state:** `cron.database_name = postgres`, so pg_cron is preloaded, but the `pg_cron` extension is not created in `postgres`. So `cron.job` doesn't exist, and no cron job can exist either.
+- **Change:** `onec_records` now records `cron_db|postgres` + `cron|no-extension` instead of STOP. It first checks, as before, that `cron.job` is really absent; if it exists → STOP. In this state there is no visibility row and no jobs. 4-pre takes the records again in its own run, so creating the extension in between makes them differ and the run stops before any write.
+- **Rejected:** creating the extension in production. That would be a schema write, and it would add exactly what 1c guards against. Also rejected: skipping 1c.
+- **Why:** the earlier rule (Codex T265: the extension is required) assumed pg_cron is either fully absent or fully present. Production is neither, and the check that matters — "no job can write the table" — holds even more strongly when no `cron.job` table exists.
+
 ### [2026-12-03] — B5: R1 approved, G accepted in writing, one batched production OK
 
 **Decision, by the owner** (Kenji, 2026-12-03, in chat, after Codex T270 GO on `667d831`). **Status:** recorded in T363; no production step has run yet. Runbook: `.ada/claude-report-353.md`, with step 4 now the psql Option A script (`scripts/b5/`).

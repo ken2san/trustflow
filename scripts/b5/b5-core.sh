@@ -126,7 +126,14 @@ onec_records() {
   [[ $cron_db =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || stop "1c: cron.database_name is not a plain database name"
   echo "cron_db|$cron_db"
   ext=$(q b5-script "$cron_db" -c "select coalesce((select extversion from pg_extension where extname = 'pg_cron'), '')") || stop "1c: cannot read $cron_db"
-  [[ -n $ext ]] || stop "1c: pg_cron is loaded but its extension is absent in $cron_db"
+  if [[ -z $ext ]]; then
+    # Preloaded but never created in cron_db (production's state, T374): with no
+    # cron.job table no job can exist. Recorded as its own state; creating the
+    # extension later changes the records, so 4-pre's comparison stops.
+    v=$(q b5-script "$cron_db" -c "select to_regclass('cron.job') is null") || stop "1c: cannot prove cron.job is absent in $cron_db"
+    [[ $v == t ]] || stop "1c: pg_cron's extension is absent in $cron_db but cron.job exists"
+    echo "cron|no-extension"; return 0
+  fi
   echo "ext|$ext"
   cols=$(q b5-script "$cron_db" -c "select string_agg(attname, ',' order by attname) from pg_attribute
     where attrelid = 'cron.job'::regclass and attnum > 0 and not attisdropped
@@ -156,9 +163,9 @@ onec_check() {   # $1 the step 1 evidence file
   now=$(date -u +%s)
   (( taken > 0 && taken <= now && now - taken <= B5_EVIDENCE_MAX_AGE )) || stop "1c: the evidence is not from the last 24 h"
   [[ $(grep -c '^verdict|' "$1") == 1 ]] && grep -qE '^verdict\|PASS\|[^|]+$' "$1" || stop "1c: the evidence needs exactly one admin PASS verdict"
-  # Visibility, checked on each side on its own: one PASS when pg_cron is
-  # there, none when it is not loaded.
-  local want_vis=0; grep -q '^cron_db|' "$B5_RUN_DIR/1c.records" && want_vis=1
+  # Visibility, checked on each side on its own: one PASS when pg_cron's
+  # extension is there, none when it is not loaded or not created.
+  local want_vis=0; grep -q '^ext|' "$B5_RUN_DIR/1c.records" && want_vis=1
   [[ $(grep -c '^vis|' "$B5_RUN_DIR/1c.records") == "$want_vis" ]] || stop "1c: my visibility check is not exactly one PASS"
   [[ $(grep -c '^vis|' "$1") == "$want_vis" ]] || stop "1c: the evidence does not carry exactly one visibility row"
   (( want_vis == 0 )) || grep -qE '^vis\|([^|]+\|)?PASS$' "$1" || stop "1c: the evidence's visibility row is not PASS"
