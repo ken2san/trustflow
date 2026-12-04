@@ -1,6 +1,7 @@
 # HANDOFF
 
-Last updated: **2026-12-04** (T388). Current state:
+Last updated: **2026-12-04** (T389). Current state:
+- **M2 (Phase 1 production, planned 2026-12-07) is MET**: declared with Kenji's OK at 12:47 PM ET on 2026-12-04, about 3 calendar days early. Basis: the row 9 production release, 8b real issue/revoke PASS, and row 10 complete including E4 (`dpl_AnBG3L2UkZfVGjTsmz7YzvgVacm9`; current prod is the docs rebuild `dpl_3o1ohD3HexFskJszs9wYLz835exH`).
 - **B5 is complete on production.** The migration `20261201120000_entry_credential_caps` is applied; Edge `manage-entry-agent-credential` v4 runs `ezbr` `b2b929b2…`.
 - **The gate is ON** since 2026-12-03 8:35 PM ET (`ENTRY_CREDENTIAL_ISSUANCE=on`); 8a verified (T375); **8b PASS** (owner credential `7980e47c…` issued and revoked 11:31–11:33 AM ET on the production "Deploy check" deal, now permanent evidence).
 - **Row 10 is complete: E4 done.** The counterpart credentials UI is live on production: the invite-screen section (issue, list, revoke) and the post-acceptance list/revoke section on the guest agreement page (T385).
@@ -8,7 +9,7 @@ Last updated: **2026-12-04** (T388). Current state:
   - E4 checks (T387): CI, Vercel READY + aliased, `smoke:prod` 16/16, the counterpart flag `"on"` in the bundle; (e) Kenji's owner panel lists with no error (12:39 PM ET); (f) skipped (covered by the bundle check and the offline spec, T385 18/18).
   - **Current prod:** see the latest T388 line (a docs-push rebuild of the same app as `dpl_AnBG3L2UkZfVGjTsmz7YzvgVacm9`). **Rollback target (flagless):** `dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`, only with Kenji's OK.
   - S3-6 passed on hosted E2E (T378, T379); the E2E gate is back to absent.
-- **Next: row 11.** **M2 not claimed.**
+- **Next: row 11** (counterpart AI one-shot accept). Not started until Kenji is back.
 
 **This file says where the project is**, not what each session did — that is
 what `git log` and `.ada/claude-report-*.md` are for. It was a session log of
@@ -1456,3 +1457,4 @@ Kept as constraints, not stories.
 - 2026-12-04 T386 (Claude, Kenji OK 12:04 ET, E4 step 1): pushed `5d6c7c9..688b152` (post-acceptance counterpart list/revoke, Codex T280 GO) with `VITE_COUNTERPART_CREDENTIALS_UI` still unset on Vercel Production (names read). CI verify `47383204181` success; Vercel prod **`dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`** READY + aliased; `smoke:prod` 16/16 (bundle `index-DjpADppc.js`); bundle has no counterpart flag key, so neither counterpart section mounts. **`dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn` is the flagless rollback target for E4.** Steps 2 (Kenji sets the prod env) and 3 not started. This HANDOFF commit is local only. Report `.ada/claude-report-386.md`.
 - 2026-12-04 T387 (Claude, Kenji OK 12:04 ET, E4 step 3): Kenji set `VITE_COUNTERPART_CREDENTIALS_UI` (Production only) 12:13 ET; rebuild by pushing `391955d`. CI verify `47384766004` success; Vercel prod **`dpl_AnBG3L2UkZfVGjTsmz7YzvgVacm9`** READY + aliased; `smoke:prod` 16/16 (bundle `index-CIymRd8c.js`); bundle carries the counterpart flag `"on"`. **Waiting on Kenji:** (e) signed-in owner panel list; (f) eyeball the counterpart sections on an existing invite / post-accept guest page (unverifiable by me without creating rows). Rollback target (flagless) `dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`, separate OK. This HANDOFF commit is local only. Report `.ada/claude-report-387.md`.
 - 2026-12-04 T388 (Claude): **E4 done.** (e) OK: Kenji's 12:39 PM ET screenshot of the production "Deploy check" deal shows the owner panel listing `7980e47c…` REVOKED, "0 of 5 active credentials", no error. (f) skipped (bundle check + offline spec). Header refreshed: row 10 complete, next row 11, M2 unclaimed. 棟梁's `Roadmap.md`/`docs/schedule.md` committed; docs pushed (prod rebuild, same app). Report `.ada/claude-report-388.md`.
+- 2026-12-04 T389 (Claude, local only): **M2 declared met** (Kenji OK 12:47 PM ET), about 3 days ahead of the 2026-12-07 plan. Basis: row 9 prod release, 8b PASS, row 10 complete incl. E4 (`dpl_AnBG3…`; current prod `dpl_3o1ohD3HexFskJszs9wYLz835exH`). 棟梁's `Roadmap.md`/`docs/schedule.md` committed with this. Not pushed (no prod rebuild while Kenji is away). Next: row 11, not started. Report `.ada/claude-report-389.md`.
