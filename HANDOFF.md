@@ -1414,3 +1414,8 @@ Kept as constraints, not stories.
   - `supabase secrets list` returned 13 names, none of them `ENTRY_CREDENTIAL_ISSUANCE` (names only).
   - Four probes, 15 s apart, from 01:09:19 to 01:10:05Z, each returned `503 {"error":"issuance_disabled"}`. They used the legacy anon JWT (claims `role=anon`, `ref=fqgpzhwvvfsxswlnbbgg`; from the connector's `get_publishable_keys`, because the frontend bundle carries only `sb_publishable_`) in both the `apikey` and `Authorization` headers. The body was `{"action":"issue"}`, which cannot write.
   - Next: Kenji's 4-pre → 4. The evidence must be used before 2026-12-05T01:00:15Z.
+- 2026-12-04 01:12 UTC **Step 4 applied** (Kenji's script, run `~/.b5/runs/20261204T011111Z-b5-apply-e911c8bb-…`):
+  - preflight passed; 1c matched the evidence.
+  - 3b revoked at 01:11:32Z; 3c passed at 01:11:40Z.
+  - The apply committed at 01:11:55Z (`apply_exit 0`); readback `outcome applied` at 01:12:09Z. `after.snapshot` is byte-equal to `expected-applied.snapshot`, and `4pre_exit=0`.
+  - Next: step 5 (Claude, batched OK).
