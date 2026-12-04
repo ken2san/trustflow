@@ -15,6 +15,20 @@ _Last updated: 2026-11-30_
 
 ## Current scope
 
+### [2026-12-04] — Row 11: counterpart AI one-shot accept, design decisions D1–D7 and Codex T281/T282 changes
+
+**Decision, by the owner** (Kenji's standing rule for row 11: adopt Codex's verdicts; he weighs in on pre-production migration review results). Plan: `.ada/claude-report-390.md`, deltas `.ada/claude-report-391.md` and `.ada/claude-report-392.md`; SQL outline `.ada/row11-accept-delegated-outline.sql` (local, not applied). **Status:** plan GO-with-changes (Codex T281, T282); slice R11-1 (readers) is being built; nothing is applied anywhere.
+
+- **D1:** a dedicated, default-off Edge route `delegated-counterpart-accept` (flag `ENTRY_DELEGATED_ACCEPT`), grant-only admission. The legacy guest accept stays an independent invite-authorized operation; a refused grant is never retried through it.
+- **D2:** an agent accept leaves `guest_access_token` and its expiry NULL; neither response shape carries a guest capability. Owner reissue stays separate.
+- **D3:** `actor_id` is the resolved issuer UUID; the payload records `_actor_role = 'counterpart_account'`, separate from `_authentication` provenance; `guest_hirer` keeps its legacy meaning. The recorded identity is the verified account email with `_claimed_identity_verified = true`.
+- **D4:** explicit shown-terms v2 only. The writer recomputes the v2 digest from the locked contract (`shownTerms.ts` names and defaults), compares it, and builds `_shown_terms_check` itself.
+- **D5:** reader support (R11-1) precedes every acceptance write, including local SQL test suites.
+- **D6:** stable scope copy and no live badge. Live copy, if ever added, needs a server-derived capability reflecting the deployed route and the gate; missing or stale reads as unknown; service availability is described separately from deal eligibility.
+- **D7:** grants and their recorded scopes are preserved; replay is a separately authorized receipt read.
+- **Codex T281/T282 changes adopted:** replay authenticated before lookup with a same-intent rule; the writer rebuilds payload, snapshot, DoD and shown terms from locked rows and hashes them in SQL (`private.stable_stringify`, byte-identical to `stableStringify`, pinned TS↔SQL by vectors incl. nulls, integer boundaries, Unicode and control characters); any mismatch after the first mutation raises and rolls back, including both guest-access columns and the persisted snapshot inputs; lock order contract → grant → `auth.users` → gate with one clock sample; scope rejection `('accept' = any(d.scopes)) is distinct from true`.
+- **Rejected:** a branch inside `validate-invite-token` (risk to the live guest path); copying a caller-supplied `verified: true`; a build-time availability badge.
+
 ### [2026-12-03] — B5 1c: "pg_cron preloaded, extension not created" is a recorded state, not a STOP
 
 **Decision, by the owner** (Kenji, 2026-12-03 evening, in chat: 「そっちで実行できるやろ」, after Kenji's 1-a stopped on production with "the pg_cron extension is missing"). **Status:** implemented locally (T374); **needs Codex review before 4-pre**.
