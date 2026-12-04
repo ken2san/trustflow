@@ -31,7 +31,9 @@ created_dump=0
 bg_pids=()
 cleanup() {
   local p
-  for p in "${bg_pids[@]}"; do kill "$p" 2>/dev/null || true; done
+  # Bash 3.2 (macOS /bin/bash) treats an empty "${a[@]}" as unbound under
+  # set -u; the +-expansion yields nothing for zero children instead.
+  for p in ${bg_pids[@]+"${bg_pids[@]}"}; do kill "$p" 2>/dev/null || true; done
   if [[ $created_db == 1 ]]; then
     docker exec "$container" dropdb -U supabase_admin --if-exists --force "$db" >/dev/null 2>&1 || echo "Could not drop disposable database $db" >&2
   fi
@@ -52,6 +54,7 @@ q() { psql_db -c "$1"; }
   || fail "fixture: $db already exists (not ours; not touched)"
 docker exec "$container" createdb -U supabase_admin -O postgres "$db"
 created_db=1
+echo "fixture: database $db (owned by this run)"
 docker exec "$container" test ! -e "$dump" || fail "fixture: $dump already exists in the container (not ours)"
 docker exec "$container" pg_dump -U supabase_admin -d postgres --schema-only -Fc -f "$dump"
 created_dump=1
@@ -119,6 +122,10 @@ create function t.state(p_id uuid) returns text language sql as \$f\$
 \$f\$;
 SQL
 
+# Fault injection for tests/sql/counterpart_delegated_accept_races_cleanup_check.sh:
+# fail after the whole fixture exists but before any race (no child yet).
+[[ "${TF_FIXTURE_FAULT:-}" != after_fixture ]] || fail 'FAULT-INJECTED: after_fixture'
+
 cid() { printf 'c0000000-0000-4000-8000-%012d' "$1"; }
 inv() { printf 'a0000000-0000-4000-8000-%012d' "$1"; }
 gid() { printf 'b0000000-0000-4000-8000-%012d' "$1"; }
@@ -179,6 +186,9 @@ race() {
   exec 3>&-
   ast=0; wait "$apid" || ast=$?
   bst=0; wait "$bpid" || bst=$?
+  # Both children are reaped: stop tracking them, so cleanup never signals a
+  # PID the system may have reused.
+  bg_pids=()
   [[ $ast == 0 && $bst == 0 ]] || fail "$label: session exit A=$ast B=$bst (A: $(cat "$work/a.out") B: $(cat "$work/b.out"))"
   ! grep -qi deadlock "$work/a.out" "$work/b.out" || fail "$label: deadlock"
   A="$(cat "$work/a.out")"; B="$(cat "$work/b.out")"
