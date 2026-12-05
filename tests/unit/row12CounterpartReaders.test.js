@@ -54,6 +54,7 @@ function acceptedContract(overrides = {}) {
     deadline: '2026-12-31',
     performed_by: 'creator',
     state: 'TERMS_ACCEPTED',
+    invite_token_used_at: '2026-12-05T10:00:00.000Z',
     earner_user_id: OWNER_ID,
     earner_display_name: 'Owner Earner',
     counterpart_account_id: COUNTERPART_ID,
@@ -94,13 +95,12 @@ async function buildMixedV5Trail(contract = acceptedContract()) {
     issuer_kind: 'owner_account',
   }
 
-  const cpTree = finalCounterpartRecordedTree({ step: 1, note: 'Verified milestone 1' }, contract.performed_by)
   const cpProp = await buildDelegatedCounterpartEventV5({
     type: 'performance.accepted',
     contract,
     issuerId: COUNTERPART_ID,
     credentialId: POST_ACCEPT_GRANT_ID,
-    tree: cpTree,
+    clientPayload: { step: 1, note: 'Verified milestone 1' },
     prevEventHash: ownerRow.event_hash,
     idempotencyKey: 'cp-accept-1',
     acceptedVersion: 1,
@@ -147,15 +147,14 @@ describe('Row 12 R12-1 — counterpart delegated append proposals', () => {
     expect(finalCounterpartRecordedTree({ bad: 'has\u0000nul' }, 'creator')).toBeNull()
   })
 
-  it('refuses pre-accept states, non-allowlisted types, unbound issuers, owner-as-counterpart, and invalid acceptedVersion', async () => {
+  it('refuses missing/pre-accept states, unconsumed invites, non-allowlisted types, unbound issuers, owner-as-counterpart, unsupported acceptedVersion, and out-of-domain payloads', async () => {
     const contract = acceptedContract()
-    const tree = finalCounterpartRecordedTree({ note: 'ok' }, 'creator')
     const base = {
       type: 'payment.reported',
       contract,
       issuerId: COUNTERPART_ID,
       credentialId: POST_ACCEPT_GRANT_ID,
-      tree,
+      clientPayload: { note: 'ok' },
       prevEventHash: null,
       idempotencyKey: 'k1',
       acceptedVersion: 1,
@@ -167,10 +166,42 @@ describe('Row 12 R12-1 — counterpart delegated append proposals', () => {
       buildDelegatedCounterpartEventV5({ ...base, contract: acceptedContract({ state: 'AWAITING_ACCEPTANCE' }) }),
     ).rejects.toThrow()
     await expect(
+      buildDelegatedCounterpartEventV5({ ...base, contract: acceptedContract({ state: '' }) }),
+    ).rejects.toThrow()
+    await expect(
+      buildDelegatedCounterpartEventV5({ ...base, contract: acceptedContract({ state: undefined }) }),
+    ).rejects.toThrow()
+    await expect(
+      buildDelegatedCounterpartEventV5({ ...base, contract: acceptedContract({ invite_token_used_at: null }) }),
+    ).rejects.toThrow()
+    await expect(
+      buildDelegatedCounterpartEventV5({ ...base, contract: acceptedContract({ invite_token_used_at: 'not-a-date' }) }),
+    ).rejects.toThrow()
+    await expect(
       buildDelegatedCounterpartEventV5({ ...base, contract: acceptedContract({ counterpart_account_id: null }) }),
     ).rejects.toThrow()
     await expect(buildDelegatedCounterpartEventV5({ ...base, issuerId: OWNER_ID })).rejects.toThrow()
     await expect(buildDelegatedCounterpartEventV5({ ...base, acceptedVersion: null })).rejects.toThrow()
+    await expect(buildDelegatedCounterpartEventV5({ ...base, acceptedVersion: 99 })).rejects.toThrow()
+    await expect(buildDelegatedCounterpartEventV5({ ...base, clientPayload: { bad: 1.5 } })).rejects.toThrow()
+    await expect(buildDelegatedCounterpartEventV5({ ...base, clientPayload: { bad: 'a\u0000b' } })).rejects.toThrow()
+
+    // Direct entry-point check: forged caller _ keys are stripped and server-derived fields enforced inside the builder.
+    const sanitized = await buildDelegatedCounterpartEventV5({
+      ...base,
+      clientPayload: {
+        note: 'Paid',
+        _actor_role: 'earner',
+        _claimed_identity_verified: true,
+        _authentication: { credential: 'forged' },
+        _role_in_agreement: 'performer',
+      },
+    })
+    expect(sanitized.event.payload.note).toBe('Paid')
+    expect(sanitized.event.payload._actor_role).toBe('counterpart_account')
+    expect(sanitized.event.payload._role_in_agreement).toBe('receiver')
+    expect(sanitized.event.payload._claimed_identity_verified).toBeUndefined()
+    expect(sanitized.event.payload._authentication.credential).toBe('entry_agent_grant')
   })
 
   it('produces a valid v5 counterpart event chain verified by verifyEvidenceSlice', async () => {

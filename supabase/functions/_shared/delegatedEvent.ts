@@ -18,7 +18,8 @@
 
 import { assuranceForRecord, grantAssurance, legacyAuthMethod } from './authAssurance.ts'
 import {
-  GENESIS_HASH, SNAPSHOT_VERSION, buildAgreementSnapshot, deriveAgreementHash, deriveDodHash, payloadHash, sha256Hex,
+  GENESIS_HASH, SNAPSHOT_VERSION, buildAgreementSnapshot, deriveAgreementHash, deriveDodHash,
+  isSupportedSnapshotVersion, payloadHash, sha256Hex,
 } from './eventCanonical.ts'
 import { buildEventCanonicalV5, V5_HASH_VERSION } from './eventCanonicalV5.ts'
 import { ACCEPTANCE_TYPE, PRE_ACCEPTANCE_STATES, acceptanceFacts, roleInAgreement } from './eventRecord.ts'
@@ -307,15 +308,18 @@ export function finalCounterpartRecordedTree(
 
 /**
  * Build one post-accept counterpart delegated v5 proposal from a pre-read
- * contract. Refuses pre-acceptance states, non-allowlisted event types,
- * unbound or owner-matching issuers, and missing/invalid acceptedVersion.
+ * contract. Enforces positive post-acceptance evidence (non-empty non-pre-accept
+ * state, consumed invite timestamp, bound counterpart_account_id !== owner,
+ * supported accepted snapshot version) and derives the sanitized recorded tree
+ * internally from `clientPayload` + server-derived `performedBy` so caller
+ * `_`-prefixed fields can never bypass reserved-field stripping.
  */
 export async function buildDelegatedCounterpartEventV5(input: {
   type: string
   contract: Record<string, unknown>
   issuerId: string
   credentialId: string
-  tree: Record<string, unknown>
+  clientPayload: unknown
   prevEventHash: string | null
   idempotencyKey: string | null
   acceptedVersion: number
@@ -329,8 +333,13 @@ export async function buildDelegatedCounterpartEventV5(input: {
     throw new Error('counterpart delegated append needs a lowercase UUID issuer and credential')
   }
   const contract = input.contract
-  if (PRE_ACCEPTANCE_STATES.has(String(contract.state ?? ''))) {
+  if (typeof contract.state !== 'string' || contract.state.trim().length === 0
+      || PRE_ACCEPTANCE_STATES.has(contract.state)) {
     throw new Error('counterpart delegated append requires a post-acceptance contract state')
+  }
+  if (typeof contract.invite_token_used_at !== 'string' || contract.invite_token_used_at.trim().length === 0
+      || !Number.isFinite(Date.parse(contract.invite_token_used_at))) {
+    throw new Error('counterpart delegated append requires a consumed invitation timestamp')
   }
   if (typeof contract.counterpart_account_id !== 'string' || input.issuerId !== contract.counterpart_account_id) {
     throw new Error('counterpart delegated append requires issuer matching contract.counterpart_account_id')
@@ -338,17 +347,22 @@ export async function buildDelegatedCounterpartEventV5(input: {
   if (input.issuerId === contract.earner_user_id) {
     throw new Error('the owner cannot append as the counterpart')
   }
-  if (typeof input.acceptedVersion !== 'number' || !Number.isSafeInteger(input.acceptedVersion)) {
-    throw new Error('counterpart delegated append requires a valid accepted snapshot version')
+  if (typeof input.acceptedVersion !== 'number' || !Number.isSafeInteger(input.acceptedVersion)
+      || !isSupportedSnapshotVersion(input.acceptedVersion)) {
+    throw new Error('counterpart delegated append requires a supported accepted snapshot version')
   }
 
   const performedBy: PerformedBy = contract.performed_by === 'counterparty' ? 'counterparty' : 'creator'
+  const tree = finalCounterpartRecordedTree(input.clientPayload, performedBy)
+  if (tree === null) {
+    throw new Error('counterpart delegated append payload is outside the delegated domain')
+  }
   const dod = contract.dod ?? []
   const agreement = buildAgreementSnapshot(contract, input.acceptedVersion)
   const [dodHash, agreementHash, substanceHash] = await Promise.all([
     deriveDodHash(dod),
     deriveAgreementHash(contract, input.acceptedVersion),
-    payloadHash(input.tree),
+    payloadHash(tree),
   ])
   const prev = input.prevEventHash ?? GENESIS_HASH
   const createdAt = (input.now ?? (() => new Date()))().toISOString()
@@ -363,7 +377,7 @@ export async function buildDelegatedCounterpartEventV5(input: {
   return {
     event: {
       id, type: input.type, contract_id: String(contract.id), actor_id: input.issuerId, dod_hash: dodHash,
-      created_at: createdAt, prev_event_hash: prev, payload: input.tree, payload_hash: substanceHash,
+      created_at: createdAt, prev_event_hash: prev, payload: tree, payload_hash: substanceHash,
       agreement_hash: agreementHash, event_hash: await sha256Hex(built.canonical),
       idempotency_key: input.idempotencyKey,
     },
