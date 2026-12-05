@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
-  fetchSources, queriesFor, readCredential, readKeychainCredential, decodeKeyringValue, KEYCHAIN_ARGS, assertQuietRuntime, carriesCredential, countFrom, ROW_LIMIT, TOKEN_ENV, MAX_RESPONSE_BYTES,
+  fetchSources, queriesFor, PATHNAME_ALIAS, readCredential, readKeychainCredential, decodeKeyringValue, KEYCHAIN_ARGS, assertQuietRuntime, carriesCredential, countFrom, ROW_LIMIT, TOKEN_ENV, MAX_RESPONSE_BYTES,
 } from '../../scripts/agents/accept-log-fetch.mjs'
 import { assembleBundle } from '../../scripts/agents/accept-log-intake.mjs'
 import { auditAcceptLogs, ROUTE_PATH, REQUIRED_LOG_SOURCES } from '../../scripts/agents/accept-log-audit.mjs'
@@ -105,7 +105,31 @@ describe('hosted log fetch (mocked HTTP, offline)', () => {
       const { rows } = queriesFor(source)
       expect(rows).not.toMatch(/select \*|, \*|\*,/)
       expect(rows).toMatch(/^select id, timestamp, source, severity_text, event_message, log_attributes, /)
-      expect(rows).toContain("coalesce(nullIf(log_attributes['request.pathname'], ''), nullIf(log_attributes['request.path'], '')) as pathname")
+      expect(rows).toContain(PATHNAME_ALIAS)
+    }
+  })
+
+  // The alias's ClickHouse semantics (measured on E2E with constants), mirrored
+  // here so each case can be run through the unchanged audit.
+  const pathnameOf = (p1 = '', p2 = '') =>
+    (p1 !== '' && p2 !== '' && p1.replace(/^ +| +$/g, '') !== p2.replace(/^ +| +$/g, '')) ? '' : (p1 || p2 || null)
+  it.each([
+    ['request.pathname only', { 'request.pathname': ROUTE_PATH }, true],
+    ['request.path only', { 'request.path': ROUTE_PATH }, true],
+    ['both keys, agreeing', { 'request.pathname': ROUTE_PATH, 'request.path': ROUTE_PATH }, true],
+    ['both keys, conflicting', { 'request.pathname': ROUTE_PATH, 'request.path': '/functions/v1/other' }, false],
+    ['both keys, conflicting the other way', { 'request.pathname': '/functions/v1/other', 'request.path': ROUTE_PATH }, false],
+  ])('path aliases on the 201 row: %s', async (_l, keys, passes) => {
+    const row = { ...hostedRows.function_edge_logs[0], log_attributes: { ...keys, 'response.status_code': '201' },
+      pathname: pathnameOf(keys['request.pathname'], keys['request.path']) }
+    await run(mockApi({ 'function_edge_logs:rows': reply(200, { result: [row] }) }).fetchImpl)
+    expect(assembleBundle({ dir, nowMs: NOW })).toMatchObject({ ok: true })
+    const logs = JSON.parse(readFileSync(path.join(dir, 'logs.fetched.json'), 'utf8'))
+    const r = auditAcceptLogs({ dir, logs, nowMs: NOW })
+    expect(r.ok).toBe(passes)
+    if (!passes) {
+      expect(r.anchor).toBe('none')
+      expect(r.findings.some(f => ['inconsistent_anchor_identity', 'ambiguous_route_rows', 'missing_positive_anchor'].includes(f))).toBe(true)
     }
   })
 

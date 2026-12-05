@@ -76,8 +76,15 @@ const COLUMNS = ['id', 'timestamp', 'source', 'severity_text', 'event_message', 
 // Top-level aliases the audit recognizes. Values in log_attributes are strings;
 // a missing key reads as '', so nullIf keeps it out (the audit ignores null).
 // function_edge_logs names the path `request.pathname`, edge_logs `request.path`.
+// `pathname` takes whichever single key is set. When BOTH are set and differ
+// (after trimming spaces), it is '' — a populated value the audit normalizes to
+// invalid, so that row's path is a same-row conflict and fails closed instead
+// of one key hiding the other. Semantics measured on E2E with constants only.
+export const PATHNAME_ALIAS = "if(log_attributes['request.pathname'] != '' and log_attributes['request.path'] != ''"
+  + " and trimBoth(log_attributes['request.pathname']) != trimBoth(log_attributes['request.path']), '',"
+  + " coalesce(nullIf(log_attributes['request.pathname'], ''), nullIf(log_attributes['request.path'], ''))) as pathname"
 const ALIASES = [
-  "coalesce(nullIf(log_attributes['request.pathname'], ''), nullIf(log_attributes['request.path'], '')) as pathname",
+  PATHNAME_ALIAS,
   "toInt32OrNull(nullIf(log_attributes['response.status_code'], '')) as status_code",
   "nullIf(log_attributes['execution_id'], '') as execution_id",
   "nullIf(log_attributes['function_id'], '') as function_id",
