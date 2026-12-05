@@ -265,3 +265,109 @@ export async function buildCounterpartAcceptanceV5(input: {
     hash_version: V5_HASH_VERSION, credential_id: input.credentialId, issuer_kind: 'counterpart_account',
   }
 }
+
+// ── Row 12 (R12-1): post-accept counterpart delegated append proposal ───────
+//
+// Pure canonical builder for post-acceptance counterpart-account assertions
+// (performance.* and payment.*). Mirrors the owner delegated append builder
+// above, with two stricter invariants frozen in Decisions.md (2026-12-05
+// OD-1..OD-3):
+//   - strictly post-acceptance (never PRE_ACCEPTANCE_STATES, always non-null
+//     acceptedVersion and agreement_hash);
+//   - actor_id must equal contract.counterpart_account_id and never the owner;
+//   - _actor_role is 'counterpart_account' and _claimed_identity_verified is
+//     never set on non-acceptance rows (acceptance-only per Codex T283/T284).
+
+/** The four server fields a post-accept counterpart delegated row must carry. */
+export function expectedCounterpartReservedFields(performedBy: PerformedBy): Record<string, unknown> {
+  return {
+    _actor_role: 'counterpart_account',
+    _role_in_agreement: roleInAgreement('counterpart_account', performedBy),
+    _auth_method: legacyAuthMethod(grantAssurance()),
+    _authentication: assuranceForRecord(grantAssurance()),
+  }
+}
+
+/**
+ * The final recorded tree for a counterpart delegated append, or null when the
+ * client payload or result is outside the delegated domain. Strips all caller
+ * `_`-prefixed keys before applying the four server-derived fields.
+ */
+export function finalCounterpartRecordedTree(
+  clientPayload: unknown,
+  performedBy: PerformedBy,
+): Record<string, unknown> | null {
+  const client = clientPayload ?? {}
+  if (typeof client !== 'object' || Array.isArray(client) || !inDelegatedDomain(client)) return null
+  const partyAsserted = Object.fromEntries(
+    Object.entries(client as Record<string, unknown>).filter(([key]) => !key.startsWith('_')))
+  const tree = { ...partyAsserted, ...expectedCounterpartReservedFields(performedBy) }
+  return inDelegatedDomain(tree) ? tree : null
+}
+
+/**
+ * Build one post-accept counterpart delegated v5 proposal from a pre-read
+ * contract. Refuses pre-acceptance states, non-allowlisted event types,
+ * unbound or owner-matching issuers, and missing/invalid acceptedVersion.
+ */
+export async function buildDelegatedCounterpartEventV5(input: {
+  type: string
+  contract: Record<string, unknown>
+  issuerId: string
+  credentialId: string
+  tree: Record<string, unknown>
+  prevEventHash: string | null
+  idempotencyKey: string | null
+  acceptedVersion: number
+  now?: () => Date
+  id?: string
+}): Promise<DelegatedProposal> {
+  if (!DELEGATED_TYPES.has(input.type)) {
+    throw new Error(`counterpart delegated append refuses event type: ${input.type}`)
+  }
+  if (!UUID_RE.test(input.issuerId) || !UUID_RE.test(input.credentialId)) {
+    throw new Error('counterpart delegated append needs a lowercase UUID issuer and credential')
+  }
+  const contract = input.contract
+  if (PRE_ACCEPTANCE_STATES.has(String(contract.state ?? ''))) {
+    throw new Error('counterpart delegated append requires a post-acceptance contract state')
+  }
+  if (typeof contract.counterpart_account_id !== 'string' || input.issuerId !== contract.counterpart_account_id) {
+    throw new Error('counterpart delegated append requires issuer matching contract.counterpart_account_id')
+  }
+  if (input.issuerId === contract.earner_user_id) {
+    throw new Error('the owner cannot append as the counterpart')
+  }
+  if (typeof input.acceptedVersion !== 'number' || !Number.isSafeInteger(input.acceptedVersion)) {
+    throw new Error('counterpart delegated append requires a valid accepted snapshot version')
+  }
+
+  const performedBy: PerformedBy = contract.performed_by === 'counterparty' ? 'counterparty' : 'creator'
+  const dod = contract.dod ?? []
+  const agreement = buildAgreementSnapshot(contract, input.acceptedVersion)
+  const [dodHash, agreementHash, substanceHash] = await Promise.all([
+    deriveDodHash(dod),
+    deriveAgreementHash(contract, input.acceptedVersion),
+    payloadHash(input.tree),
+  ])
+  const prev = input.prevEventHash ?? GENESIS_HASH
+  const createdAt = (input.now ?? (() => new Date()))().toISOString()
+  const id = input.id ?? crypto.randomUUID()
+  const built = buildEventCanonicalV5({
+    hash_version: V5_HASH_VERSION, id, type: input.type, contract_id: String(contract.id),
+    actor_id: input.issuerId, dod_hash: dodHash, created_at: createdAt, prev_event_hash: prev,
+    payload_hash: substanceHash, agreement_hash: agreementHash,
+    credential_id: input.credentialId, issuer_kind: 'counterpart_account',
+  })
+  if (!built.ok) throw new Error(`counterpart delegated v5 proposal invalid at ${built.field}: ${built.reason}`)
+  return {
+    event: {
+      id, type: input.type, contract_id: String(contract.id), actor_id: input.issuerId, dod_hash: dodHash,
+      created_at: createdAt, prev_event_hash: prev, payload: input.tree, payload_hash: substanceHash,
+      agreement_hash: agreementHash, event_hash: await sha256Hex(built.canonical),
+      idempotency_key: input.idempotencyKey,
+    },
+    hashedInputs: { dod, agreement },
+    performedBy,
+  }
+}
