@@ -15,6 +15,7 @@ import {
   TEST_DEAL_PREFIX,
   TEST_PERFORMED_BY,
   assertChannelDirOutsideRepo,
+  assertOwnerAuthAbsent,
   disposeOwnerAuthFile,
   parseCliArgs,
   readOwnerAuthInput,
@@ -615,6 +616,139 @@ describe('R11-6 Step 3 option (b) fixture helper (offline)', () => {
     symlinkSync(decoy, path.join(channelDir, 'owner-auth.private.json'))
     expect(disposeOwnerAuthFile(channelDir)).toBe('refused_unsafe_file')
     expect(existsSync(decoy)).toBe(true)
+  })
+
+  it('rev4: unresolved owner-auth disposal is a hard stop after create (preserving recovery) and mint-grant requires verified absence (regular file, symlink, broken symlink, IO error)', async () => {
+    // 1. Unsafe symlink at owner-auth.private.json during create-deal:
+    //    preserves deal.private.json + fixture-state.json, does NOT return status 'ok'.
+    const decoy = path.join(baseDir, 'decoy-auth.json')
+    writePrivate(decoy, '{}')
+    symlinkSync(decoy, path.join(channelDir, 'owner-auth.private.json'))
+
+    const refusedRes = await runCreateDeal({
+      dir: channelDir,
+      env: {},
+      repoRoot,
+      now: () => FIXED_NOW,
+      getOwnerSession: async () => ({ token: OWNER_TOKEN, userId: EARNER_ID, apiKey: PUB_KEY }),
+      createDealRpc: async (req) => ({
+        status: 200,
+        body: {
+          status: 'created',
+          contract: {
+            id: CONTRACT_ID,
+            earner_user_id: EARNER_ID,
+            invite_token: INVITE_TOKEN,
+            project_name: req.payload.p_project_name,
+            invited_hirer_email: req.payload.p_invited_hirer_email,
+          },
+        },
+      }),
+    })
+    expect(refusedRes).toEqual({
+      status: 'failed',
+      stage: 'create_deal',
+      project_ref: E2E_REF,
+      run: RUN,
+      contract_id: CONTRACT_ID,
+      reason: 'owner_auth_disposal_failed',
+      owner_auth_disposed: 'refused_unsafe_file',
+    })
+    expect(existsSync(path.join(channelDir, 'deal.private.json'))).toBe(true)
+    expect(existsSync(path.join(channelDir, 'fixture-state.json'))).toBe(true)
+    expect(existsSync(decoy)).toBe(true)
+
+    // 2. mint-grant refuses while symlink is still present (zero key/RPC calls).
+    let mintCalls = 0
+    const mustNotRun = async () => { mintCalls += 1; throw new Error('must not be called') }
+    await expect(runMintGrant({
+      dir: channelDir,
+      env: {},
+      repoRoot,
+      getPublishableKey: mustNotRun,
+      getServiceRoleKey: mustNotRun,
+      issueGrantRpc: mustNotRun,
+      readbackGrant: mustNotRun,
+    })).rejects.toThrow(/owner_auth_file_still_present_refusing_mint/)
+    expect(mintCalls).toBe(0)
+
+    // 3. Broken symlink at owner-auth.private.json also blocks mint-grant.
+    rmSync(path.join(channelDir, 'owner-auth.private.json'))
+    symlinkSync(path.join(baseDir, 'nonexistent-target'), path.join(channelDir, 'owner-auth.private.json'))
+    await expect(runMintGrant({
+      dir: channelDir,
+      env: {},
+      repoRoot,
+      getPublishableKey: mustNotRun,
+      getServiceRoleKey: mustNotRun,
+      issueGrantRpc: mustNotRun,
+      readbackGrant: mustNotRun,
+    })).rejects.toThrow(/owner_auth_file_still_present_refusing_mint/)
+
+    // 4. Regular file at owner-auth.private.json blocks mint-grant.
+    rmSync(path.join(channelDir, 'owner-auth.private.json'))
+    writePrivate(path.join(channelDir, 'owner-auth.private.json'), '{"email":"a@b.invalid","password":"x"}')
+    await expect(runMintGrant({
+      dir: channelDir,
+      env: {},
+      repoRoot,
+      getPublishableKey: mustNotRun,
+      getServiceRoleKey: mustNotRun,
+      issueGrantRpc: mustNotRun,
+      readbackGrant: mustNotRun,
+    })).rejects.toThrow(/owner_auth_file_still_present_refusing_mint/)
+    rmSync(path.join(channelDir, 'owner-auth.private.json'))
+
+    // 5. Non-ENOENT IO error on absence check blocks mint-grant.
+    const eacces = Object.assign(new Error('EACCES'), { code: 'EACCES' })
+    expect(() => assertOwnerAuthAbsent(channelDir, () => { throw eacces })).toThrow(/owner_auth_absence_check_failed/)
+    await expect(runMintGrant({
+      dir: channelDir,
+      env: {},
+      repoRoot,
+      lstatFn: () => { throw eacces },
+      getPublishableKey: mustNotRun,
+      getServiceRoleKey: mustNotRun,
+      issueGrantRpc: mustNotRun,
+      readbackGrant: mustNotRun,
+    })).rejects.toThrow(/owner_auth_absence_check_failed/)
+    expect(mintCalls).toBe(0)
+
+    // 6. IO failure during create-deal disposal ('failed') also stops with status 'failed' and preserves recovery.
+    rmSync(path.join(channelDir, 'deal.private.json'))
+    rmSync(path.join(channelDir, 'fixture-state.json'))
+    const ioFailRes = await runCreateDeal({
+      dir: channelDir,
+      env: {},
+      repoRoot,
+      now: () => FIXED_NOW,
+      disposeOwnerAuth: () => 'failed',
+      getOwnerSession: async () => ({ token: OWNER_TOKEN, userId: EARNER_ID, apiKey: PUB_KEY }),
+      createDealRpc: async (req) => ({
+        status: 200,
+        body: {
+          status: 'created',
+          contract: {
+            id: CONTRACT_ID,
+            earner_user_id: EARNER_ID,
+            invite_token: INVITE_TOKEN,
+            project_name: req.payload.p_project_name,
+            invited_hirer_email: req.payload.p_invited_hirer_email,
+          },
+        },
+      }),
+    })
+    expect(ioFailRes).toEqual({
+      status: 'failed',
+      stage: 'create_deal',
+      project_ref: E2E_REF,
+      run: RUN,
+      contract_id: CONTRACT_ID,
+      reason: 'owner_auth_disposal_failed',
+      owner_auth_disposed: 'failed',
+    })
+    expect(existsSync(path.join(channelDir, 'deal.private.json'))).toBe(true)
+    expect(JSON.parse(readFileSync(path.join(channelDir, 'fixture-state.json'), 'utf8')).error).toBe('owner_auth_disposal_failed')
   })
 
   it('refuses automatic repeat after ambiguous create-deal or mint-grant writes', async () => {

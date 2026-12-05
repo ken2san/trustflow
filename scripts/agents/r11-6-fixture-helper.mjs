@@ -358,6 +358,22 @@ export function disposeOwnerAuthFile(channelDir) {
 }
 
 /**
+ * Require verified absence (`ENOENT`) of `<channelDir>/owner-auth.private.json`
+ * before `mint-grant`. Uses `lstat` so regular files, symlinks, broken
+ * symlinks, and non-ENOENT IO failures all fail closed.
+ */
+export function assertOwnerAuthAbsent(channelDir, lstatFn = lstatSync) {
+  const ownerAuthPath = path.join(channelDir, 'owner-auth.private.json')
+  try {
+    lstatFn(ownerAuthPath)
+  } catch (err) {
+    if (err?.code === 'ENOENT') return true
+    throw new ClientError('owner_auth_absence_check_failed')
+  }
+  throw new ClientError('owner_auth_file_still_present_refusing_mint')
+}
+
+/**
  * Ephemeral in-memory QA earner sign-in on pinned E2E origin.
  * Never writes a session cache file anywhere on disk.
  */
@@ -566,6 +582,7 @@ export async function runCreateDeal({
   now = () => Date.now(),
   getOwnerSession,
   createDealRpc = postCreateDeal,
+  disposeOwnerAuth = disposeOwnerAuthFile,
 } = {}) {
   const projectRef = assertStep3bEnvironment({ supabaseUrl, env, repoRoot })
   const channelDir = assertChannelDirOutsideRepo(dir, repoRoot)
@@ -607,7 +624,7 @@ export async function runCreateDeal({
 
   let ownerAuthDisposed = null
   const disposeOnce = () => {
-    if (ownerAuthDisposed === null) ownerAuthDisposed = disposeOwnerAuthFile(channelDir)
+    if (ownerAuthDisposed === null) ownerAuthDisposed = disposeOwnerAuth(channelDir)
     return ownerAuthDisposed
   }
 
@@ -765,14 +782,29 @@ export async function runCreateDeal({
       created_at: new Date(now()).toISOString(),
     }
     await writeCredentialFile(dealPath, dealPrivate, { noClobber: true })
+
+    const disposalOk = disposed === 'deleted' || disposed === 'not_present'
     await updatePrivateState(statePath, {
       ...initialState,
-      phase: 'deal_created',
+      phase: disposalOk ? 'deal_created' : 'deal_created_owner_auth_disposal_failed',
       deal_status: 'created',
       contract_id: c.id,
       owner_auth_disposed: disposed,
+      ...(disposalOk ? {} : { error: 'owner_auth_disposal_failed' }),
       updated_at: new Date(now()).toISOString(),
     })
+
+    if (!disposalOk) {
+      return {
+        status: 'failed',
+        stage: 'create_deal',
+        project_ref: projectRef,
+        run: input.run,
+        contract_id: c.id,
+        reason: 'owner_auth_disposal_failed',
+        owner_auth_disposed: disposed,
+      }
+    }
 
     return {
       status: 'ok',
@@ -808,9 +840,11 @@ export async function runMintGrant({
   getServiceRoleKey,
   issueGrantRpc = postIssueGrant,
   readbackGrant = fetchGrantReadback,
+  lstatFn = lstatSync,
 } = {}) {
   const projectRef = assertStep3bEnvironment({ supabaseUrl, env, repoRoot })
   const channelDir = assertChannelDirOutsideRepo(dir, repoRoot)
+  assertOwnerAuthAbsent(channelDir, lstatFn)
   const input = readFixtureInput(channelDir)
   const counterpartId = input.counterpart_lookup.user_id
 
