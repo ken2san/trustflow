@@ -3,15 +3,19 @@
 // workers never do, because it needs his Supabase Management API token.
 //
 //   set +x
-//   TF_CHANNEL_DIR=/tmp/tf-r116-normal.yVuSY8 \
-//     node scripts/agents/accept-log-fetch.mjs --op-ref '<Kenji's op:// reference>'
+//   TF_CHANNEL_DIR=/tmp/tf-r116-normal.yVuSY8 node scripts/agents/accept-log-fetch.mjs --keychain
+//   TF_CHANNEL_DIR=... node scripts/agents/accept-log-fetch.mjs --op-ref '<op:// reference>'
 //
-// The script runs the credential reader itself (`op read <ref>`: only the
-// reference is in argv), captures its stdout in memory (bounded), and uses the
-// value ONLY if the reader exited 0. The reader's stderr is discarded (never
-// shown, never buffered), so nothing it prints reaches this process's output. A non-zero exit, a signal, a timeout,
-// oversized or malformed output is refused before any request, whatever the
-// reader printed. The credential is never in an environment variable, argv, a
+// --keychain reads the Supabase CLI's own login token from the macOS login
+// keychain (`/usr/bin/security find-generic-password -s "Supabase CLI" -a
+// supabase -w`, fixed arguments; go-keyring's base64/hex encodings decoded).
+// --op-ref reads a 1Password item (`op read <ref>`: only the reference in argv).
+// Either way the script runs the credential reader itself (no shell),
+// captures its stdout in memory (bounded), and uses the value ONLY if the
+// reader exited 0. The reader's stderr is discarded (never shown, never
+// buffered), so nothing it prints reaches this process's output. A non-zero
+// exit, a signal, a timeout, oversized or malformed output is refused before
+// any request, whatever the reader printed. The credential is never in an environment variable, argv, a
 // URL, a file, or output; it is sent only as the Authorization header to
 // https://api.supabase.com. Refused before reading the credential:
 // SUPABASE_ACCESS_TOKEN in the environment, NODE_DEBUG / NODE_OPTIONS set, or
@@ -85,7 +89,7 @@ export function queriesFor(source) {
  * environment, Node debug/option variables, or extra Node flags.
  */
 export function assertQuietRuntime({ env = process.env, execArgv = process.execArgv } = {}) {
-  if (env[TOKEN_ENV] !== undefined) throw new ClientError(`refusing: ${TOKEN_ENV} is set in the environment; use --op-ref`)
+  if (env[TOKEN_ENV] !== undefined) throw new ClientError(`refusing: ${TOKEN_ENV} is set in the environment; use --keychain or --op-ref`)
   if (env.NODE_DEBUG) throw new ClientError('refusing: NODE_DEBUG is set')
   if (env.NODE_OPTIONS) throw new ClientError('refusing: NODE_OPTIONS is set')
   if (execArgv.length) throw new ClientError('refusing: node was started with extra flags')
@@ -97,17 +101,48 @@ export function assertQuietRuntime({ env = process.env, execArgv = process.execA
  */
 export function readCredential({ ref, program = 'op', timeoutMs = 120_000 }) {
   if (typeof ref !== 'string' || !/^op:\/\/[^\s'"`$\\]{3,256}$/.test(ref)) throw new ClientError('refusing: --op-ref is not an op:// reference')
+  return runReader(program, ['read', ref], timeoutMs)
+}
+
+export const KEYCHAIN_ARGS = Object.freeze(['find-generic-password', '-s', 'Supabase CLI', '-a', 'supabase', '-w'])
+
+/**
+ * The Supabase CLI login token from the macOS login keychain, under the same
+ * exit-0 gate. `program` is injectable for tests; the arguments are fixed.
+ */
+export function readKeychainCredential({ program = '/usr/bin/security', timeoutMs = 120_000 } = {}) {
+  return decodeKeyringValue(runReader(program, [...KEYCHAIN_ARGS], timeoutMs, { validate: false }))
+}
+
+/** go-keyring stores values plain, `go-keyring-base64:<b64>` or `go-keyring-encoded:<hex>`. */
+export function decodeKeyringValue(value) {
+  let token = value
+  const b64 = /^go-keyring-base64:([A-Za-z0-9+/]+={0,2})$/.exec(value)
+  const hex = /^go-keyring-encoded:((?:[0-9a-f]{2})+)$/i.exec(value)
+  if (b64) token = Buffer.from(b64[1], 'base64').toString('utf8')
+  else if (hex) token = Buffer.from(hex[1], 'hex').toString('utf8')
+  else if (/^go-keyring-/i.test(value)) throw new ClientError('refusing: the credential reader returned no usable token')
+  if (!TOKEN_RE.test(token)) throw new ClientError('refusing: the credential reader returned no usable token')
+  return token
+}
+
+/**
+ * Run a credential reader without a shell: stdout captured in memory (≤1 KiB),
+ * stderr discarded, value released only after exit 0 with no signal or error.
+ */
+function runReader(program, args, timeoutMs, { validate = true } = {}) {
   let res
   try {
-    res = spawnSync(program, ['read', ref], { encoding: 'utf8', maxBuffer: 1024, timeout: timeoutMs, stdio: ['inherit', 'pipe', 'ignore'] })
+    res = spawnSync(program, args, { encoding: 'utf8', maxBuffer: 1024, timeout: timeoutMs, stdio: ['inherit', 'pipe', 'ignore'] })
   } catch {
     throw new ClientError('refusing: the credential reader could not run')
   }
   const out = typeof res.stdout === 'string' ? res.stdout : ''
   if (res.error || res.signal || res.status !== 0) throw new ClientError('refusing: the credential reader did not exit successfully')
-  const token = out.replace(/\r?\n$/, '')
-  if (!TOKEN_RE.test(token)) throw new ClientError('refusing: the credential reader returned no usable token')
-  return token
+  const value = out.replace(/\r?\n$/, '')
+  if (validate && !TOKEN_RE.test(value)) throw new ClientError('refusing: the credential reader returned no usable token')
+  if (!validate && !/^[\x21-\x7e]{1,1024}$/.test(value)) throw new ClientError('refusing: the credential reader returned no usable token')
+  return value
 }
 
 /** Decode each run of %XX escapes (up to 3 rounds); an undecodable run is left as is. */
@@ -241,13 +276,13 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     process.umask(0o077)
     const args = process.argv.slice(2)
     let projectRef = E2E_PROJECT_REF
-    if (!((args.length === 2 || args.length === 4) && args[0] === '--op-ref' && (args.length === 2 || args[2] === '--project-ref'))) {
-      throw new ClientError('usage: accept-log-fetch.mjs --op-ref <op://...> [--project-ref yqjtawffpesplqyurlpj]')
-    }
-    if (args.length === 4) projectRef = args[3]
+    const usage = 'usage: accept-log-fetch.mjs (--keychain | --op-ref <op://...>) [--project-ref yqjtawffpesplqyurlpj]'
+    const rest = args[0] === '--keychain' ? args.slice(1) : args[0] === '--op-ref' && args.length >= 2 ? args.slice(2) : null
+    if (rest === null || !(rest.length === 0 || (rest.length === 2 && rest[0] === '--project-ref'))) throw new ClientError(usage)
+    if (rest.length === 2) projectRef = rest[1]
     if (projectRef !== E2E_PROJECT_REF) throw new ClientError('refusing: project ref is not the E2E project')
     assertQuietRuntime()
-    const token = readCredential({ ref: args[1] })
+    const token = args[0] === '--keychain' ? readKeychainCredential() : readCredential({ ref: args[1] })
     const results = await fetchSources({ dir: process.env.TF_CHANNEL_DIR, token, projectRef })
     for (const r of results) {
       console.log(`fetch: ${r.source} ${r.label}${r.rows === undefined ? '' : ` rows=${r.rows} count=${r.count ?? 'unknown'}`}`)

@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
-  fetchSources, queriesFor, readCredential, assertQuietRuntime, carriesCredential, countFrom, ROW_LIMIT, TOKEN_ENV, MAX_RESPONSE_BYTES,
+  fetchSources, queriesFor, readCredential, readKeychainCredential, decodeKeyringValue, KEYCHAIN_ARGS, assertQuietRuntime, carriesCredential, countFrom, ROW_LIMIT, TOKEN_ENV, MAX_RESPONSE_BYTES,
 } from '../../scripts/agents/accept-log-fetch.mjs'
 import { assembleBundle } from '../../scripts/agents/accept-log-intake.mjs'
 import { auditAcceptLogs, ROUTE_PATH, REQUIRED_LOG_SOURCES } from '../../scripts/agents/accept-log-audit.mjs'
@@ -289,6 +289,31 @@ describe('hosted log fetch (mocked HTTP, offline)', () => {
         expect(() => readCredential({ ref, program: producer(`touch '${marker}'; exit 0`) })).toThrow(ClientError)
         expect(() => statSync(marker)).toThrow()
       })
+    it('keychain mode passes only the fixed find-generic-password arguments, and releases only after exit 0', () => {
+      const argsFile = path.join(dir, 'args.txt')
+      const prog = producer(`printf '%s\\n' "$@" > '${argsFile}'; printf '%s\\n' '${TOKEN}'; exit 0`, 'fake-security')
+      expect(readKeychainCredential({ program: prog })).toBe(TOKEN)
+      expect(readFileSync(argsFile, 'utf8').trim().split('\n')).toEqual([...KEYCHAIN_ARGS])
+      expect(KEYCHAIN_ARGS).toEqual(['find-generic-password', '-s', 'Supabase CLI', '-a', 'supabase', '-w'])
+    })
+    it.each([
+      ['plain', TOKEN],
+      ['go-keyring-base64', `go-keyring-base64:${Buffer.from(TOKEN).toString('base64')}`],
+      ['go-keyring-encoded (hex)', `go-keyring-encoded:${Buffer.from(TOKEN).toString('hex')}`],
+    ])('keychain mode decodes a %s value', (_l, stored) => {
+      expect(readKeychainCredential({ program: producer(`printf '%s\\n' '${stored}'; exit 0`, 'fake-security') })).toBe(TOKEN)
+    })
+    it.each([
+      ['a valid value, then a non-zero exit', `printf '%s\\n' '${TOKEN}'; exit 44`],
+      ['empty output', 'exit 0'],
+      ['base64 that decodes to a non-token', `printf '%s\\n' 'go-keyring-base64:${Buffer.from('short').toString('base64')}'; exit 0`],
+      ['malformed base64 prefix', "printf '%s\\n' 'go-keyring-base64:!!!'; exit 0"],
+    ])('keychain mode refuses %s', (_l, body) => {
+      expect(() => readKeychainCredential({ program: producer(body, 'fake-security') })).toThrow(ClientError)
+    })
+    it('decodeKeyringValue never returns a non-token', () => {
+      expect(() => decodeKeyringValue(`go-keyring-encoded:${Buffer.from('a b c d e f g h i j k l').toString('hex')}`)).toThrow(ClientError)
+    })
     it.each([
       ['the token in the environment', { env: { [TOKEN_ENV]: 'x' }, execArgv: [] }],
       ['NODE_DEBUG', { env: { NODE_DEBUG: 'fetch,http' }, execArgv: [] }],
@@ -331,6 +356,11 @@ describe('hosted log fetch (mocked HTTP, offline)', () => {
       [['--op-ref', 'op://invented/item/field', '--project-ref', 'fqgpzhwvvfsxswlnbbgg'], {}, 'not the E2E project'],
       [['--op-ref', 'op://invented/item/field'], { [TOKEN_ENV]: TOKEN }, 'set in the environment'],
       [['--op-ref', 'op://invented/item/field'], { NODE_DEBUG: 'fetch' }, 'NODE_DEBUG'],
+      // --keychain cases refused BEFORE the real /usr/bin/security could run:
+      [['--keychain', 'extra'], {}, 'usage'],
+      [['--keychain', '--project-ref', 'fqgpzhwvvfsxswlnbbgg'], {}, 'not the E2E project'],
+      [['--keychain'], { NODE_DEBUG: 'fetch' }, 'NODE_DEBUG'],
+      [['--keychain'], { [TOKEN_ENV]: TOKEN }, 'set in the environment'],
     ]
     for (const [args, extraEnv, msg] of cases) {
       const e = cli(args, extraEnv)
