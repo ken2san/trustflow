@@ -12,7 +12,6 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import {
-  COUNTERPART_READ_REFUSALS,
   DELEGATED_COUNTERPART_READ_UNAVAILABLE,
   MAX_REQUEST_BYTES,
   handleDelegatedCounterpartRead,
@@ -183,30 +182,73 @@ describe('Row 12 R12-3 — delegated-counterpart-read Edge handler', () => {
     expect(rpcCalled).toBe(false)
   })
 
-  it('returns uniform 403 delegation_refused for mixed grant+bearer, missing/bad grant, bad apikey, and every RPC refusal status with redacted logs', async () => {
+  it('returns uniform 403 delegation_refused for missing/bad grant, bad apikey, mixed credentials, and every Migration 12a refusal status, and redacts RPC faults', async () => {
     const logs = []
     const log = (level, fields) => logs.push({ level, fields })
 
-    // Mixed grant + Authorization bearer -> 403, zero fallback, RPC never called
-    let rpcCalled = false
+    // Independent literal list of all 12 Migration 12a refusal statuses (never imported from handler).
+    const EXPECTED_12A_REFUSALS = [
+      'malformed',
+      'grant_unknown',
+      'secret_mismatch',
+      'issuer_kind',
+      'issuer_is_owner',
+      'not_accepted',
+      'account_bound',
+      'invite_generation',
+      'revoked',
+      'expired',
+      'scope',
+      'account',
+    ]
+
+    let rpcCalls = 0
+    const noRpc = async () => { rpcCalls += 1; return { data: null, error: null } }
+
+    // Missing grant header -> 403, zero RPC calls
+    const missingGrantReq = new Request(URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', apikey: PUB_KEY },
+      body: JSON.stringify({ contract_id: CONTRACT_ID }),
+    })
+    const missingGrantRes = await handleDelegatedCounterpartRead(missingGrantReq, { getEnv: makeEnv(), callRpc: noRpc, log })
+    expect(missingGrantRes.status).toBe(403)
+    expect(await missingGrantRes.json()).toEqual({ error: 'delegation_refused' })
+
+    // Malformed grant -> 403, zero RPC calls
+    const malformedGrantRes = await handleDelegatedCounterpartRead(
+      makeReq({ headers: { 'x-trustflow-grant': 'not-a-valid-grant' } }),
+      { getEnv: makeEnv(), callRpc: noRpc, log },
+    )
+    expect(malformedGrantRes.status).toBe(403)
+    expect(await malformedGrantRes.json()).toEqual({ error: 'delegation_refused' })
+
+    // Bad publishable apikey -> 403, zero RPC calls
+    const badApikeyRes = await handleDelegatedCounterpartRead(
+      makeReq({ headers: { apikey: 'sb_publishable_wrong_key' } }),
+      { getEnv: makeEnv(), callRpc: noRpc, log },
+    )
+    expect(badApikeyRes.status).toBe(403)
+    expect(await badApikeyRes.json()).toEqual({ error: 'delegation_refused' })
+
+    // Mixed grant + Authorization bearer -> 403, zero fallback, zero RPC calls
     const mixedRes = await handleDelegatedCounterpartRead(
       makeReq({ headers: { authorization: 'Bearer user-jwt' } }),
-      { getEnv: makeEnv(), callRpc: async () => { rpcCalled = true; return { data: null, error: null } }, log },
+      { getEnv: makeEnv(), callRpc: noRpc, log },
     )
     expect(mixedRes.status).toBe(403)
     expect(await mixedRes.json()).toEqual({ error: 'delegation_refused' })
-    expect(rpcCalled).toBe(false)
 
-    // Mixed grant + guest token -> 403
+    // Mixed grant + guest token -> 403, zero RPC calls
     const guestMixed = await handleDelegatedCounterpartRead(
       makeReq({ headers: { 'x-guest-access-token': CONTRACT_ID } }),
-      { getEnv: makeEnv(), callRpc: async () => { rpcCalled = true; return { data: null, error: null } }, log },
+      { getEnv: makeEnv(), callRpc: noRpc, log },
     )
     expect(guestMixed.status).toBe(403)
-    expect(rpcCalled).toBe(false)
+    expect(rpcCalls).toBe(0)
 
-    // Every single Migration 12a refusal status maps to uniform 403 delegation_refused
-    for (const status of COUNTERPART_READ_REFUSALS) {
+    // Every Migration 12a refusal status maps to uniform 403 delegation_refused
+    for (const status of EXPECTED_12A_REFUSALS) {
       const res = await handleDelegatedCounterpartRead(makeReq(), {
         getEnv: makeEnv(),
         callRpc: async () => ({ data: { status }, error: null }),
@@ -217,10 +259,61 @@ describe('Row 12 R12-3 — delegated-counterpart-read Edge handler', () => {
       expect(await res.json()).toEqual({ error: 'delegation_refused' })
     }
 
-    // No raw secret ever reaches logs
+    // Fabricated RPC fault: arbitrary diagnostic text/code stays out of both response and logs
+    const faultRes = await handleDelegatedCounterpartRead(makeReq(), {
+      getEnv: makeEnv(),
+      callRpc: async () => ({
+        data: null,
+        error: { code: 'XX999', message: 'SENSITIVE_DB_DETAIL_DO_NOT_LOG' },
+      }),
+      log,
+    })
+    expect(faultRes.status).toBe(500)
+    expect(faultRes.headers.get('cache-control')).toBe('private, no-store')
+    expect(await faultRes.json()).toEqual({ error: 'internal_error' })
+
+    // Missing RPC (PGRST202) -> 503 delegated_counterpart_read_unavailable
+    const missingRpcRes = await handleDelegatedCounterpartRead(makeReq(), {
+      getEnv: makeEnv(),
+      callRpc: async () => ({ data: null, error: { code: 'PGRST202' } }),
+      log,
+    })
+    expect(missingRpcRes.status).toBe(503)
+    expect(await missingRpcRes.json()).toEqual({ error: DELEGATED_COUNTERPART_READ_UNAVAILABLE.error })
+
+    // No raw secret or raw DB diagnostic text ever reaches logs
     const serializedLogs = JSON.stringify(logs)
     expect(serializedLogs).not.toContain(SECRET_HEX)
     expect(serializedLogs).not.toContain(VALID_GRANT)
+    expect(serializedLogs).not.toContain('SENSITIVE_DB_DETAIL_DO_NOT_LOG')
+    expect(serializedLogs).not.toContain('XX999')
+  })
+
+  it('returns 500 response_too_large with private, no-store when encoded UTF-8 response exceeds 2 MiB (multibyte safe)', async () => {
+    const logs = []
+    const okData = await sampleOkRpcResult()
+    // 3-byte UTF-8 character ('あ') repeated 750,000 times = 750,000 JS chars (< 2 MiB chars)
+    // but 2,250,000 UTF-8 bytes (> 2 MiB = 2,097,152 bytes), proving UTF-8 byte counting.
+    const multibyteNote = 'あ'.repeat(750_000)
+    okData.events[1].payload = { ...okData.events[1].payload, note: multibyteNote }
+
+    const res = await handleDelegatedCounterpartRead(makeReq(), {
+      getEnv: makeEnv(),
+      callRpc: async () => ({ data: okData, error: null }),
+      log: (level, fields) => logs.push({ level, fields }),
+    })
+
+    expect(res.status).toBe(500)
+    expect(res.headers.get('cache-control')).toBe('private, no-store')
+    const bodyText = await res.text()
+    expect(JSON.parse(bodyText)).toEqual({ error: 'response_too_large' })
+    expect(bodyText.length).toBeLessThan(128)
+    expect(bodyText).not.toContain('あ')
+
+    const serializedLogs = JSON.stringify(logs)
+    expect(serializedLogs).toContain('response_too_large')
+    expect(serializedLogs).not.toContain('あ')
+    expect(serializedLogs).not.toContain(SECRET_HEX)
   })
 
   it('returns 200 envelope with private, no-store, verified offline receipt, and passes only SHA-256(secret) to POST RPC', async () => {
