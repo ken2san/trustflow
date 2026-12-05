@@ -15,6 +15,7 @@ import {
   TEST_DEAL_PREFIX,
   TEST_PERFORMED_BY,
   assertChannelDirOutsideRepo,
+  disposeOwnerAuthFile,
   parseCliArgs,
   readOwnerAuthInput,
   runCreateDeal,
@@ -139,6 +140,10 @@ afterEach(() => {
 
 describe('R11-6 Step 3 option (b) fixture helper (offline)', () => {
   it('completes create-deal then mint-grant with bound actors, authoritative readback, 0600 files, and zero leakage', async () => {
+    writePrivate(path.join(channelDir, 'owner-auth.private.json'), JSON.stringify({
+      email: 'earner@example.invalid',
+      password: 'synthetic-only-password',
+    }))
     const dealCalls = []
     const dealResult = await runCreateDeal({
       dir: channelDir,
@@ -176,7 +181,13 @@ describe('R11-6 Step 3 option (b) fixture helper (offline)', () => {
       project_ref: E2E_REF,
       run: RUN,
       contract_id: CONTRACT_ID,
+      owner_auth_disposed: 'deleted',
     })
+    // Only owner-auth.private.json is disposed; recovery/input files remain intact.
+    expect(existsSync(path.join(channelDir, 'owner-auth.private.json'))).toBe(false)
+    expect(existsSync(path.join(channelDir, 'fixture-input.json'))).toBe(true)
+    expect(existsSync(path.join(channelDir, 'deal.private.json'))).toBe(true)
+    expect(existsSync(path.join(channelDir, 'fixture-state.json'))).toBe(true)
 
     const dealOut = JSON.stringify(dealResult)
     for (const sensitive of [INVITE_TOKEN, EMAIL, EMAIL_NORM, OWNER_TOKEN, PUB_KEY]) {
@@ -269,7 +280,12 @@ describe('R11-6 Step 3 option (b) fixture helper (offline)', () => {
     let rpcCalls = 0
     const rpc = async () => { rpcCalls += 1; return { status: 200, body: {} } }
 
-    // Loaded QA earner auth identity !== approved_earner_user_id -> fails closed, zero writes.
+    // Loaded QA earner auth identity !== approved_earner_user_id -> fails closed, zero writes,
+    // disposes only owner-auth.private.json, and records failed_before_write in fixture-state.json.
+    writePrivate(path.join(channelDir, 'owner-auth.private.json'), JSON.stringify({
+      email: 'wrong-earner@example.invalid',
+      password: 'synthetic-only-password',
+    }))
     const mismatchRes = await runCreateDeal({
       dir: channelDir,
       env: {},
@@ -284,10 +300,13 @@ describe('R11-6 Step 3 option (b) fixture helper (offline)', () => {
       project_ref: E2E_REF,
       run: RUN,
       reason: 'earner_identity_mismatch',
+      owner_auth_disposed: 'deleted',
     })
     expect(rpcCalls).toBe(0)
-    expect(existsSync(path.join(channelDir, 'fixture-state.json'))).toBe(false)
+    expect(existsSync(path.join(channelDir, 'owner-auth.private.json'))).toBe(false)
     expect(existsSync(path.join(channelDir, 'deal.private.json'))).toBe(false)
+    expect(JSON.parse(readFileSync(path.join(channelDir, 'fixture-state.json'), 'utf8')).deal_status).toBe('failed_before_write')
+    rmSync(path.join(channelDir, 'fixture-state.json'))
 
     // Counterpart lookup email mismatch -> rejected before any write.
     writeInput({ counterpart_lookup: { normalized_email: 'other-mailbox@example.invalid' } })
@@ -541,6 +560,61 @@ describe('R11-6 Step 3 option (b) fixture helper (offline)', () => {
       getOwnerSession: async () => ({ token: OWNER_TOKEN, userId: EARNER_ID, apiKey: PUB_KEY }),
       createDealRpc: rpc,
     })).rejects.toThrow(/0700/)
+  })
+
+  it('rev3: claims write-ahead lock before auth — pending or ambiguous state refuses with ZERO auth calls and ZERO RPC calls, and disposes only owner-auth.private.json safely', async () => {
+    for (const dealStatus of ['pending', 'ambiguous']) {
+      writePrivate(path.join(channelDir, 'fixture-state.json'), JSON.stringify({
+        run: RUN,
+        project_ref: E2E_REF,
+        approved_earner_user_id: EARNER_ID,
+        counterpart_issuer_id: COUNTERPART_ID,
+        phase: dealStatus === 'pending' ? 'deal_pending' : 'deal_ambiguous',
+        deal_status: dealStatus,
+        grant_status: 'not_started',
+        contract_id: null,
+        grant_id: null,
+      }))
+      let authCalls = 0
+      let rpcCalls = 0
+      await expect(runCreateDeal({
+        dir: channelDir,
+        env: {},
+        repoRoot,
+        getOwnerSession: async () => { authCalls += 1; return { token: OWNER_TOKEN, userId: EARNER_ID, apiKey: PUB_KEY } },
+        createDealRpc: async () => { rpcCalls += 1; return { status: 200, body: {} } },
+      })).rejects.toThrow(/fixture_state_already_exists_refusing_repeat/)
+      expect(authCalls).toBe(0)
+      expect(rpcCalls).toBe(0)
+      rmSync(path.join(channelDir, 'fixture-state.json'))
+    }
+
+    // Ambiguous create-deal disposes ONLY owner-auth.private.json while preserving fixture-state.json and fixture-input.json.
+    writePrivate(path.join(channelDir, 'owner-auth.private.json'), JSON.stringify({
+      email: 'earner@example.invalid',
+      password: 'synthetic-only-password',
+    }))
+    const ambRes = await runCreateDeal({
+      dir: channelDir,
+      env: {},
+      repoRoot,
+      now: () => FIXED_NOW,
+      getOwnerSession: async () => ({ token: OWNER_TOKEN, userId: EARNER_ID, apiKey: PUB_KEY }),
+      createDealRpc: async () => { throw new Error('ECONNRESET') },
+    })
+    expect(ambRes.status).toBe('ambiguous_write')
+    expect(ambRes.owner_auth_disposed).toBe('deleted')
+    expect(existsSync(path.join(channelDir, 'owner-auth.private.json'))).toBe(false)
+    expect(existsSync(path.join(channelDir, 'fixture-state.json'))).toBe(true)
+    expect(existsSync(path.join(channelDir, 'fixture-input.json'))).toBe(true)
+
+    // disposeOwnerAuthFile returns not_present when absent and refuses symlinks without deleting target.
+    expect(disposeOwnerAuthFile(channelDir)).toBe('not_present')
+    const decoy = path.join(baseDir, 'keep-me.json')
+    writePrivate(decoy, '{}')
+    symlinkSync(decoy, path.join(channelDir, 'owner-auth.private.json'))
+    expect(disposeOwnerAuthFile(channelDir)).toBe('refused_unsafe_file')
+    expect(existsSync(decoy)).toBe(true)
   })
 
   it('refuses automatic repeat after ambiguous create-deal or mint-grant writes', async () => {

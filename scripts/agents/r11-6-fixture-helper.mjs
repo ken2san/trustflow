@@ -26,7 +26,7 @@
 import path from 'node:path'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, unlinkSync } from 'node:fs'
 import { link, open, rename, unlink } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { E2E_PROJECT_REF, assertE2EProject } from '../lib/e2eGuard.mjs'
@@ -333,6 +333,31 @@ export function readOwnerAuthInput(dir) {
 }
 
 /**
+ * Safely dispose of ONLY `owner-auth.private.json` after a `create-deal`
+ * attempt, because the QA earner password is not recovery evidence. Never
+ * follows symlinks and never touches `fixture-state.json`, `deal.private.json`,
+ * `fixture-input.json`, `grant`, or `accept.json`.
+ */
+export function disposeOwnerAuthFile(channelDir) {
+  const ownerAuthPath = path.join(channelDir, 'owner-auth.private.json')
+  let st
+  try {
+    st = lstatSync(ownerAuthPath)
+  } catch (err) {
+    return err?.code === 'ENOENT' ? 'not_present' : 'failed'
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.uid !== process.getuid()) {
+    return 'refused_unsafe_file'
+  }
+  try {
+    unlinkSync(ownerAuthPath)
+    return 'deleted'
+  } catch {
+    return 'failed'
+  }
+}
+
+/**
  * Ephemeral in-memory QA earner sign-in on pinned E2E origin.
  * Never writes a session cache file anywhere on disk.
  */
@@ -555,21 +580,9 @@ export async function runCreateDeal({
   const nowMs = now()
   const startedAt = new Date(nowMs).toISOString()
 
-  // Verify owner session & approved QA earner identity BEFORE creating write-ahead state or writing.
-  let session
-  try {
-    session = await getOwnerSession()
-  } catch {
-    return { status: 'failed', stage: 'create_deal', project_ref: projectRef, run: input.run, reason: 'owner_session_failed' }
-  }
-  if (!session?.token || !UUID.test(session.userId ?? '') || !session.apiKey) {
-    return { status: 'failed', stage: 'create_deal', project_ref: projectRef, run: input.run, reason: 'invalid_owner_session' }
-  }
-  if (session.userId !== input.approved_earner_user_id) {
-    return { status: 'failed', stage: 'create_deal', project_ref: projectRef, run: input.run, reason: 'earner_identity_mismatch' }
-  }
-
-  // Fail closed if state file already exists (no automatic repeat).
+  // Claim the write-ahead run lock BEFORE any authentication or RPC so that a
+  // pending, interrupted, ambiguous, or completed run refuses with zero auth
+  // calls and zero RPC calls.
   const initialState = {
     run: input.run,
     project_ref: projectRef,
@@ -592,97 +605,185 @@ export async function runCreateDeal({
     throw new ClientError('fixture_state_create_failed')
   }
 
-  const payload = buildTestDealPayload({
-    run: input.run,
-    invitedHirerEmail: input.invited_hirer_email,
-    nowMs,
-  })
+  let ownerAuthDisposed = null
+  const disposeOnce = () => {
+    if (ownerAuthDisposed === null) ownerAuthDisposed = disposeOwnerAuthFile(channelDir)
+    return ownerAuthDisposed
+  }
 
-  let res
   try {
-    res = await createDealRpc({ ownerToken: session.token, apiKey: session.apiKey, payload })
-  } catch {
+    // Verify owner session & approved QA earner identity BEFORE calling create_entry_contract.
+    let session
+    try {
+      session = await getOwnerSession()
+    } catch {
+      const disposed = disposeOnce()
+      await updatePrivateState(statePath, {
+        ...initialState,
+        phase: 'deal_auth_failed',
+        deal_status: 'failed_before_write',
+        error: 'owner_session_failed',
+        owner_auth_disposed: disposed,
+        updated_at: new Date(now()).toISOString(),
+      })
+      return {
+        status: 'failed',
+        stage: 'create_deal',
+        project_ref: projectRef,
+        run: input.run,
+        reason: 'owner_session_failed',
+        owner_auth_disposed: disposed,
+      }
+    }
+    if (!session?.token || !UUID.test(session.userId ?? '') || !session.apiKey) {
+      const disposed = disposeOnce()
+      await updatePrivateState(statePath, {
+        ...initialState,
+        phase: 'deal_auth_failed',
+        deal_status: 'failed_before_write',
+        error: 'invalid_owner_session',
+        owner_auth_disposed: disposed,
+        updated_at: new Date(now()).toISOString(),
+      })
+      return {
+        status: 'failed',
+        stage: 'create_deal',
+        project_ref: projectRef,
+        run: input.run,
+        reason: 'invalid_owner_session',
+        owner_auth_disposed: disposed,
+      }
+    }
+    if (session.userId !== input.approved_earner_user_id) {
+      const disposed = disposeOnce()
+      await updatePrivateState(statePath, {
+        ...initialState,
+        phase: 'deal_auth_failed',
+        deal_status: 'failed_before_write',
+        error: 'earner_identity_mismatch',
+        owner_auth_disposed: disposed,
+        updated_at: new Date(now()).toISOString(),
+      })
+      return {
+        status: 'failed',
+        stage: 'create_deal',
+        project_ref: projectRef,
+        run: input.run,
+        reason: 'earner_identity_mismatch',
+        owner_auth_disposed: disposed,
+      }
+    }
+
+    const payload = buildTestDealPayload({
+      run: input.run,
+      invitedHirerEmail: input.invited_hirer_email,
+      nowMs,
+    })
+
+    let res
+    try {
+      res = await createDealRpc({ ownerToken: session.token, apiKey: session.apiKey, payload })
+    } catch {
+      const disposed = disposeOnce()
+      await updatePrivateState(statePath, {
+        ...initialState,
+        phase: 'deal_ambiguous',
+        deal_status: 'ambiguous',
+        error: 'network_or_timeout',
+        owner_auth_disposed: disposed,
+        updated_at: new Date(now()).toISOString(),
+      })
+      return {
+        status: 'ambiguous_write',
+        stage: 'create_deal',
+        project_ref: projectRef,
+        run: input.run,
+        reason: 'network_or_timeout',
+        owner_auth_disposed: disposed,
+      }
+    }
+
+    const disposed = disposeOnce()
+    const body = res?.body
+    if (res?.status === 200 && (body?.status === 'not_authorized' || body?.status === 'invalid_terms')) {
+      const reason = safeReason(body.status, 'deal_refused')
+      await updatePrivateState(statePath, {
+        ...initialState,
+        phase: 'deal_refused',
+        deal_status: 'refused',
+        error: reason,
+        owner_auth_disposed: disposed,
+        updated_at: new Date(now()).toISOString(),
+      })
+      return {
+        status: 'refused',
+        stage: 'create_deal',
+        project_ref: projectRef,
+        run: input.run,
+        reason,
+        owner_auth_disposed: disposed,
+      }
+    }
+
+    const c = res?.status === 200 && body?.status === 'created' ? body.contract : null
+    const validContract = Boolean(c)
+      && UUID.test(c.id ?? '')
+      && UUID.test(c.invite_token ?? '')
+      && c.earner_user_id === input.approved_earner_user_id
+      && c.project_name === payload.p_project_name
+      && typeof c.invited_hirer_email === 'string'
+      && normalizeEmail(c.invited_hirer_email) === input.normalized_invited_email
+
+    if (!validContract) {
+      const reason = res?.status === 200 ? 'unexpected_response' : `http_${Number.isInteger(res?.status) ? res.status : 'unknown'}`
+      await updatePrivateState(statePath, {
+        ...initialState,
+        phase: 'deal_ambiguous',
+        deal_status: 'ambiguous',
+        error: safeReason(reason, 'ambiguous_response'),
+        owner_auth_disposed: disposed,
+        updated_at: new Date(now()).toISOString(),
+      })
+      return {
+        status: 'ambiguous_write',
+        stage: 'create_deal',
+        project_ref: projectRef,
+        run: input.run,
+        reason: safeReason(reason, 'ambiguous_response'),
+        owner_auth_disposed: disposed,
+      }
+    }
+
+    const dealPrivate = {
+      run: input.run,
+      project_ref: projectRef,
+      contract_id: c.id,
+      earner_user_id: input.approved_earner_user_id,
+      counterpart_issuer_id: input.counterpart_lookup.user_id,
+      normalized_invited_email: input.normalized_invited_email,
+      invite_token: c.invite_token,
+      created_at: new Date(now()).toISOString(),
+    }
+    await writeCredentialFile(dealPath, dealPrivate, { noClobber: true })
     await updatePrivateState(statePath, {
       ...initialState,
-      phase: 'deal_ambiguous',
-      deal_status: 'ambiguous',
-      error: 'network_or_timeout',
+      phase: 'deal_created',
+      deal_status: 'created',
+      contract_id: c.id,
+      owner_auth_disposed: disposed,
       updated_at: new Date(now()).toISOString(),
     })
+
     return {
-      status: 'ambiguous_write',
+      status: 'ok',
       stage: 'create_deal',
       project_ref: projectRef,
       run: input.run,
-      reason: 'network_or_timeout',
+      contract_id: c.id,
+      owner_auth_disposed: disposed,
     }
-  }
-
-  const body = res?.body
-  if (res?.status === 200 && (body?.status === 'not_authorized' || body?.status === 'invalid_terms')) {
-    const reason = safeReason(body.status, 'deal_refused')
-    await updatePrivateState(statePath, {
-      ...initialState,
-      phase: 'deal_refused',
-      deal_status: 'refused',
-      error: reason,
-      updated_at: new Date(now()).toISOString(),
-    })
-    return { status: 'refused', stage: 'create_deal', project_ref: projectRef, run: input.run, reason }
-  }
-
-  const c = res?.status === 200 && body?.status === 'created' ? body.contract : null
-  const validContract = Boolean(c)
-    && UUID.test(c.id ?? '')
-    && UUID.test(c.invite_token ?? '')
-    && c.earner_user_id === input.approved_earner_user_id
-    && c.project_name === payload.p_project_name
-    && typeof c.invited_hirer_email === 'string'
-    && normalizeEmail(c.invited_hirer_email) === input.normalized_invited_email
-
-  if (!validContract) {
-    const reason = res?.status === 200 ? 'unexpected_response' : `http_${Number.isInteger(res?.status) ? res.status : 'unknown'}`
-    await updatePrivateState(statePath, {
-      ...initialState,
-      phase: 'deal_ambiguous',
-      deal_status: 'ambiguous',
-      error: safeReason(reason, 'ambiguous_response'),
-      updated_at: new Date(now()).toISOString(),
-    })
-    return {
-      status: 'ambiguous_write',
-      stage: 'create_deal',
-      project_ref: projectRef,
-      run: input.run,
-      reason: safeReason(reason, 'ambiguous_response'),
-    }
-  }
-
-  const dealPrivate = {
-    run: input.run,
-    project_ref: projectRef,
-    contract_id: c.id,
-    earner_user_id: input.approved_earner_user_id,
-    counterpart_issuer_id: input.counterpart_lookup.user_id,
-    normalized_invited_email: input.normalized_invited_email,
-    invite_token: c.invite_token,
-    created_at: new Date(now()).toISOString(),
-  }
-  await writeCredentialFile(dealPath, dealPrivate, { noClobber: true })
-  await updatePrivateState(statePath, {
-    ...initialState,
-    phase: 'deal_created',
-    deal_status: 'created',
-    contract_id: c.id,
-    updated_at: new Date(now()).toISOString(),
-  })
-
-  return {
-    status: 'ok',
-    stage: 'create_deal',
-    project_ref: projectRef,
-    run: input.run,
-    contract_id: c.id,
+  } finally {
+    disposeOnce()
   }
 }
 
