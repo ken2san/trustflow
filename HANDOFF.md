@@ -1580,3 +1580,9 @@ Kept as constraints, not stories.
 
 - Codex T293 — GO for Kenji to rerun the documented one-line fetch chain once at `68a4f94`. Path alias disagreement now rejects the anchor. Both pins, 155/155 fabricated tests and lint independently verified. No hosted or credential access. See `.ada/codex-report-293.md`. Row 11 release remains NO-GO.
 - 2026-12-05 11:14 ET Codex T293 **GO** on `68a4f94`: Kenji may rerun the same one-line command once (no captures were written by the first run). Supplied-window evidence only; Row 11 release NO-GO.
+- 2026-12-05 ~11:16 ET **R11-6 normal-02 positive log audit PASS (supplied window only; NOT R3, NOT a release pass)**. Kenji ran the T293-GO one-line command on `/tmp/tf-r116-normal.yVuSY8`.
+  - Fetch: `edge_logs 4/4`, `function_edge_logs 2/2`, `function_logs 2/2`, `postgres_logs 0/0` (rows/count). Then `privacy: READY` and `intake: READY (labels=none)`.
+  - Audit: `logs: PASS (scope=supplied_window_only, sources=4/4, anchor=unverified_window_match, join=verified, findings=none)`. No grant token, secret fragment or hash, invite, counterpart address, or grant/guest header value was found in any captured row, including after URL decoding.
+  - **Scope:** the runner window only (`started_at − 5 s` → `finished_at + 60 s`). It does not cover the earlier fixture steps (create-deal, mint-grant, gate/flag changes) in ADA's wider 14:28:40Z–14:37:06Z aggregate, whose per-source counts were larger.
+  - **Not established:** a run-bound 201 (`unverified_window_match`). Formal R3 is not waived. **Row 11 release remains NO-GO.**
+  - The private run dir (now also holding `capture/`, `privacy.json`, `logs.fetched.json`, all 0600) is retained until cleanup is decided.
