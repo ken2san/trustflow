@@ -106,6 +106,26 @@ export function runWindow(dir) {
   return { fromMs: from, toMs: to, earliestFetchMs: to + INGEST_LAG_MS }
 }
 
+export const WIDE_CAPTURE_DIR = 'capture-wide'
+export const WIDE_BUNDLE_FILE = 'logs.wide.json'
+
+/**
+ * An explicit privacy-scan window (e.g. a run's whole fixture window), from two
+ * zoned ISO timestamps. It is widened, never narrowed, to include this run's
+ * runner window (runWindow), so it always covers the run itself; the result
+ * must be at most 24 h. Returns { fromMs, toMs, earliestFetchMs }.
+ */
+export function wideWindow(dir, fromIso, toIso) {
+  const from = parseZoned(fromIso)
+  const to = parseZoned(toIso)
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) throw new ClientError('refusing: --wide needs two zoned ISO timestamps, from < to')
+  const run = runWindow(dir)
+  const fromMs = Math.min(Math.floor(from / 1000) * 1000, run.fromMs)
+  const toMs = Math.max(Math.ceil(to / 1000) * 1000, run.toMs)
+  if (toMs - fromMs > MAX_WINDOW_MS) throw new ClientError('refusing: the explicit window is longer than 24 h')
+  return { fromMs, toMs, earliestFetchMs: toMs + INGEST_LAG_MS }
+}
+
 /** A row timestamp as ISO UTC, or null when the format is not one we read unambiguously. */
 export function normalizeTimestamp(v) {
   if (typeof v === 'string') {
@@ -200,11 +220,12 @@ export function publishAtomically(dir, name, content, { write = writeSync } = {}
  * Assemble <dir>/logs.fetched.json from <dir>/capture/*.json. Returns
  * { ok, labels, counts }; writes the bundle only when ok.
  */
-export function assembleBundle({ dir: given, nowMs = Date.now(), write, limits = { file: MAX_CAPTURE_BYTES, total: MAX_TOTAL_BYTES } }) {
+export function assembleBundle({ dir: given, nowMs = Date.now(), write, limits = { file: MAX_CAPTURE_BYTES, total: MAX_TOTAL_BYTES },
+  window = null, captureName = 'capture', bundleName = BUNDLE_FILE }) {
   if (!given) throw new ClientError('TF_CHANNEL_DIR is not set')
   const dir = assertPrivateDir(given)
-  const win = runWindow(dir)
-  const captureDir = assertPrivateDir(path.join(dir, 'capture'))
+  const win = window ?? runWindow(dir)
+  const captureDir = assertPrivateDir(path.join(dir, captureName))
   const labels = []
   const counts = {}
   const sources = {}
@@ -232,9 +253,9 @@ export function assembleBundle({ dir: given, nowMs = Date.now(), write, limits =
   if (labels.length) return { ok: false, labels, counts }
 
   let exists = true
-  try { lstatSync(path.join(dir, BUNDLE_FILE)) } catch { exists = false }
+  try { lstatSync(path.join(dir, bundleName)) } catch { exists = false }
   if (exists) return { ok: false, labels: ['bundle_exists'], counts }
-  const outcome = publishAtomically(dir, BUNDLE_FILE, JSON.stringify({ sources }), { write })
+  const outcome = publishAtomically(dir, bundleName, JSON.stringify({ sources }), { write })
   return outcome === 'published' ? { ok: true, labels: [], counts } : { ok: false, labels: [outcome], counts }
 }
 
@@ -242,10 +263,16 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   try {
     assertGrantOnly()
     const mode = process.argv.slice(2)
-    if (!(mode.length === 0 || (mode.length === 1 && mode[0] === '--window'))) {
-      throw new ClientError('usage: accept-log-intake.mjs [--window]')
+    if (!(mode.length === 0 || (mode.length === 1 && mode[0] === '--window') || (mode.length === 3 && mode[0] === '--wide'))) {
+      throw new ClientError('usage: accept-log-intake.mjs [--window | --wide <from ISO> <to ISO>]')
     }
-    if (mode[0] === '--window') {
+    if (mode[0] === '--wide') {
+      const dir = assertPrivateDir(process.env.TF_CHANNEL_DIR)
+      const r = assembleBundle({ dir, window: wideWindow(dir, mode[1], mode[2]), captureName: WIDE_CAPTURE_DIR, bundleName: WIDE_BUNDLE_FILE })
+      const counts = REQUIRED_LOG_SOURCES.filter(n => n in r.counts).map(n => `${n}:${r.counts[n]}`).join(',') || 'none'
+      console.log(`intake (wide): ${r.ok ? 'READY' : 'FAIL'} (rows=${counts}, labels=${r.labels.length ? r.labels.join(',') : 'none'})`)
+      if (!r.ok) process.exit(1)
+    } else if (mode[0] === '--window') {
       const dir = assertPrivateDir(process.env.TF_CHANNEL_DIR)
       const w = runWindow(dir)
       console.log(`project_ref=${E2E_PROJECT_REF} sources=${REQUIRED_LOG_SOURCES.join(',')} route=${ROUTE_PATH}`)

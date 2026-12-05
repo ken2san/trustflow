@@ -256,28 +256,9 @@ export function auditAcceptLogs({ dir: given, logs, nowMs = Date.now() }) {
   const findings = []
   const add = l => { if (!findings.includes(l)) findings.push(l) }
   const result = extra => ({ ok: findings.length === 0, scope: 'supplied_window_only', sourcesChecked, anchor: 'none', join: 'not_run', findings, ...extra })
-  const sourcesChecked = []
-  const rows = {}
 
-  if (!logs || typeof logs !== 'object' || Array.isArray(logs) || !logs.sources || typeof logs.sources !== 'object' || Array.isArray(logs.sources)) {
-    add('invalid_log_bundle')
-    return result()
-  }
-
-  // ── Provenance & freshness, per source ──
-  for (const name of REQUIRED_LOG_SOURCES) {
-    const src = logs.sources[name]
-    if (!src || typeof src !== 'object' || Array.isArray(src)) { add(`missing_source:${name}`); continue }
-    const fetched = parseIsoMs(src.fetched_at)
-    const from = parseIsoMs(src.window_from)
-    const to = parseIsoMs(src.window_to)
-    if (src.status !== 'ok' || src.project_ref !== E2E_PROJECT_REF || !Array.isArray(src.rows)) { add(`unverified_source:${name}`); continue }
-    if (src.truncated !== false) { add(`truncated_or_unstated:${name}`); continue }
-    if (from === null || to === null || from > winFrom || to < winTo) { add(`window_not_covered:${name}`); continue }
-    if (fetched === null || fetched < winTo + INGEST_LAG_MS || fetched > nowMs + 60_000) { add(`stale_or_early_fetch:${name}`); continue }
-    sourcesChecked.push(name)
-    rows[name] = src.rows
-  }
+  const { valid, sourcesChecked, rows } = checkProvenance({ logs, winFrom, winTo, nowMs, add })
+  if (!valid) return result()
 
   // ── Positive anchor: the one ordinary 201 on the route ──
   let anchor = null
@@ -333,12 +314,49 @@ export function auditAcceptLogs({ dir: given, logs, nowMs = Date.now() }) {
   }
 
   // ── Privacy: every captured row in every verified source ──
+  scanPrivacy({ rows, sourcesChecked, grant, grantId, invite: cfg.invite_token, address, guestTokens, add })
+
+  return result({ anchor: anchor !== null ? 'unverified_window_match' : 'none', join })
+}
+
+/**
+ * Provenance and freshness per source against [winFrom, winTo]: all four
+ * present, status ok, E2E ref, truncated === false, the recorded query window
+ * covers [winFrom, winTo], and fetched_at is at least INGEST_LAG_MS after
+ * winTo (and not in the future). Returns the sources that passed.
+ */
+function checkProvenance({ logs, winFrom, winTo, nowMs, add }) {
+  const sourcesChecked = []
+  const rows = {}
+  if (!logs || typeof logs !== 'object' || Array.isArray(logs) || !logs.sources || typeof logs.sources !== 'object' || Array.isArray(logs.sources)) {
+    add('invalid_log_bundle')
+    return { valid: false, sourcesChecked, rows }
+  }
+  for (const name of REQUIRED_LOG_SOURCES) {
+    const src = logs.sources[name]
+    if (!src || typeof src !== 'object' || Array.isArray(src)) { add(`missing_source:${name}`); continue }
+    const fetched = parseIsoMs(src.fetched_at)
+    const from = parseIsoMs(src.window_from)
+    const to = parseIsoMs(src.window_to)
+    if (src.status !== 'ok' || src.project_ref !== E2E_PROJECT_REF || !Array.isArray(src.rows)) { add(`unverified_source:${name}`); continue }
+    if (src.truncated !== false) { add(`truncated_or_unstated:${name}`); continue }
+    if (from === null || to === null || from > winFrom || to < winTo) { add(`window_not_covered:${name}`); continue }
+    if (fetched === null || fetched < winTo + INGEST_LAG_MS || fetched > nowMs + 60_000) { add(`stale_or_early_fetch:${name}`); continue }
+    sourcesChecked.push(name)
+    rows[name] = src.rows
+  }
+  return { valid: true, sourcesChecked, rows }
+}
+
+/** The exact-value privacy scan over every row of every verified source (raw and decoded forms). */
+function scanPrivacy({ rows, sourcesChecked, grant, grantId, invite, address, guestTokens, add, extraNeedles = [] }) {
   const secret = grant.slice(grantId.length + 1)
   const needles = [
     ['grant_token', grant.toLowerCase()],
     ['grant_secret_sha256', sha256Hex(secret)],
-    ['invite_token', cfg.invite_token.toLowerCase()],
+    ['invite_token', invite.toLowerCase()],
     ['counterpart_address', address],
+    ...extraNeedles,
   ]
   const scanText = raw => {
     const lower = raw.toLowerCase()
@@ -354,8 +372,36 @@ export function auditAcceptLogs({ dir: given, logs, nowMs = Date.now() }) {
       for (const text of readableStrings(e, add)) scanText(text)
     }
   }
+}
 
-  return result({ anchor: anchor !== null ? 'unverified_window_match' : 'none', join })
+export const WINDOW_SCOPE = 'explicit_window_privacy_only'
+
+/**
+ * Privacy-only audit over an EXPLICIT window (e.g. the whole fixture window of
+ * a run, wider than the runner window). Same provenance and exact-value rules
+ * as auditAcceptLogs, plus sha256(invite) as a needle; no anchor and no join
+ * are attempted, so a pass says nothing about which request did what. The
+ * caller supplies a validated `window` ({ fromMs, toMs }); see
+ * accept-log-intake.mjs wideWindow(). Returns category labels only.
+ */
+export function auditWindowPrivacy({ dir: given, logs, window, nowMs = Date.now() }) {
+  if (!given) throw new ClientError('TF_CHANNEL_DIR is not set')
+  const dir = assertPrivateDir(given)
+  if (!window || !Number.isFinite(window.fromMs) || !Number.isFinite(window.toMs) || window.fromMs >= window.toMs) {
+    throw new ClientError('no valid explicit window')
+  }
+  const cfg = readAcceptConfig(dir)
+  const { grant, grantId } = readGrantFile(path.join(dir, 'grant'), { envName: 'the grant file' })
+  if (grantId !== cfg.grant_id) throw new ClientError('the grant file and accept.json name different grants')
+  const { address, guestTokens } = readPrivacyInputs(dir)
+  const findings = []
+  const add = l => { if (!findings.includes(l)) findings.push(l) }
+  const { valid, sourcesChecked, rows } = checkProvenance({ logs, winFrom: window.fromMs, winTo: window.toMs, nowMs, add })
+  if (valid) {
+    scanPrivacy({ rows, sourcesChecked, grant, grantId, invite: cfg.invite_token, address, guestTokens, add,
+      extraNeedles: [['invite_sha256', sha256Hex(cfg.invite_token)]] })
+  }
+  return { ok: findings.length === 0, scope: WINDOW_SCOPE, sourcesChecked, findings }
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {

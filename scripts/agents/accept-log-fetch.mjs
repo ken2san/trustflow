@@ -5,6 +5,9 @@
 //   set +x
 //   TF_CHANNEL_DIR=/tmp/tf-r116-normal.yVuSY8 node scripts/agents/accept-log-fetch.mjs --keychain
 //   TF_CHANNEL_DIR=... node scripts/agents/accept-log-fetch.mjs --op-ref '<op:// reference>'
+//   ... --keychain --wide <from ISO> <to ISO>   # explicit privacy-scan window,
+//       widened to include the runner window, ≤24 h; captures go to
+//       <dir>/capture-wide/ so the runner-window captures are never touched.
 //
 // --keychain reads the Supabase CLI's own login token from the macOS login
 // keychain (`/usr/bin/security find-generic-password -s "Supabase CLI" -a
@@ -56,7 +59,7 @@ import { lstatSync, mkdirSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { ClientError, assertPrivateDir } from '../lib/delegatedClient.mjs'
 import { REQUIRED_LOG_SOURCES } from './accept-log-audit.mjs'
-import { MAX_CAPTURE_BYTES, publishAtomically, runWindow } from './accept-log-intake.mjs'
+import { MAX_CAPTURE_BYTES, WIDE_CAPTURE_DIR, publishAtomically, runWindow, wideWindow } from './accept-log-intake.mjs'
 
 export const E2E_PROJECT_REF = 'yqjtawffpesplqyurlpj'
 export const API_ORIGIN = 'https://api.supabase.com'
@@ -260,16 +263,18 @@ export function countFrom(rows) {
  * Fetch the missing sources into <dir>/capture/. Returns per-source results
  * with labels and numbers only; `ok` and `exists` are the only success labels.
  */
-export async function fetchSources({ dir: given, token, projectRef = E2E_PROJECT_REF, fetchImpl = globalThis.fetch, now = () => Date.now(), captureCap = MAX_CAPTURE_BYTES }) {
+export async function fetchSources({ dir: given, token, projectRef = E2E_PROJECT_REF, fetchImpl = globalThis.fetch, now = () => Date.now(), captureCap = MAX_CAPTURE_BYTES,
+  window = null, captureName = 'capture' }) {
   if (projectRef !== E2E_PROJECT_REF) throw new ClientError('refusing: project ref is not the E2E project')
   if (typeof token !== 'string' || !TOKEN_RE.test(token)) throw new ClientError('refusing: no token')
   if (!given) throw new ClientError('TF_CHANNEL_DIR is not set')
   const dir = assertPrivateDir(given)
-  const win = runWindow(dir)
+  const win = window ?? runWindow(dir)
   if (now() < win.earliestFetchMs) throw new ClientError(`refusing: before fetch_not_before ${new Date(win.earliestFetchMs).toISOString()}`)
   const fromIso = new Date(win.fromMs).toISOString()
   const toIso = new Date(win.toMs).toISOString()
-  const captureDir = path.join(dir, 'capture')
+  if (captureName !== 'capture' && captureName !== WIDE_CAPTURE_DIR) throw new ClientError('refusing: unknown capture dir')
+  const captureDir = path.join(dir, captureName)
   try { mkdirSync(captureDir, { mode: 0o700 }) } catch (e) { if (e?.code !== 'EEXIST') throw new ClientError('cannot create the capture dir') }
   assertPrivateDir(captureDir)
 
@@ -309,14 +314,20 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     process.umask(0o077)
     const args = process.argv.slice(2)
     let projectRef = E2E_PROJECT_REF
-    const usage = 'usage: accept-log-fetch.mjs (--keychain | --op-ref <op://...>) [--project-ref yqjtawffpesplqyurlpj]'
-    const rest = args[0] === '--keychain' ? args.slice(1) : args[0] === '--op-ref' && args.length >= 2 ? args.slice(2) : null
-    if (rest === null || !(rest.length === 0 || (rest.length === 2 && rest[0] === '--project-ref'))) throw new ClientError(usage)
-    if (rest.length === 2) projectRef = rest[1]
+    const usage = 'usage: accept-log-fetch.mjs (--keychain | --op-ref <op://...>) [--project-ref yqjtawffpesplqyurlpj] [--wide <from ISO> <to ISO>]'
+    let rest = args[0] === '--keychain' ? args.slice(1) : args[0] === '--op-ref' && args.length >= 2 ? args.slice(2) : null
+    if (rest === null) throw new ClientError(usage)
+    if (rest[0] === '--project-ref' && rest.length >= 2) { projectRef = rest[1]; rest = rest.slice(2) }
+    let wide = null
+    if (rest[0] === '--wide' && rest.length === 3) { wide = [rest[1], rest[2]]; rest = [] }
+    if (rest.length !== 0) throw new ClientError(usage)
     if (projectRef !== E2E_PROJECT_REF) throw new ClientError('refusing: project ref is not the E2E project')
     assertQuietRuntime()
+    // The window is validated before the credential is read.
+    const window = wide ? wideWindow(assertPrivateDir(process.env.TF_CHANNEL_DIR ?? ''), wide[0], wide[1]) : null
     const token = args[0] === '--keychain' ? readKeychainCredential() : readCredential({ ref: args[1] })
-    const results = await fetchSources({ dir: process.env.TF_CHANNEL_DIR, token, projectRef })
+    const results = await fetchSources({ dir: process.env.TF_CHANNEL_DIR, token, projectRef,
+      ...(window ? { window, captureName: WIDE_CAPTURE_DIR } : {}) })
     for (const r of results) {
       console.log(`fetch: ${r.source} ${r.label}${r.rows === undefined ? '' : ` rows=${r.rows} count=${r.count ?? 'unknown'}`}`)
     }
