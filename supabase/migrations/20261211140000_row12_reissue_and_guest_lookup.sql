@@ -157,6 +157,63 @@ revoke all on function public.lookup_guest_contract_by_token(uuid)
 grant execute on function public.lookup_guest_contract_by_token(uuid)
   to service_role;
 
+-- R12-5 pre-proposal authorization RPC for `log-event` counterpart append:
+-- runs the full locked counterpart grant + party/role authorization check
+-- BEFORE Edge performs any privileged service-role read of `contracts` or
+-- `events` to build the v5 proposal. The locked writer (`append_delegated_counterpart_event`)
+-- still re-checks every invariant authoritatively at commit time.
+create or replace function public.authorize_delegated_counterpart_append(
+  p_contract_id   uuid,
+  p_credential_id uuid,
+  p_secret_hash   text,
+  p_type          text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_status text;
+  c        public.contracts%rowtype;
+  g        record;
+begin
+  perform public.require_read_committed('authorize_delegated_counterpart_append');
+
+  -- Unlocked possession precheck only; never an authority decision.
+  v_status := private.v5_grant_precheck(p_contract_id, p_credential_id, p_secret_hash);
+  if v_status <> 'ok' then
+    return jsonb_build_object('status', v_status);
+  end if;
+
+  -- Authoritative locked resolution: contracts FOR UPDATE -> entry_agent_credentials
+  -- FOR SHARE -> auth.users FOR SHARE -> private.v5_write_gate FOR SHARE.
+  select * into c from public.contracts k where k.id = p_contract_id for update;
+  if not found then
+    return jsonb_build_object('status', 'grant_unknown');
+  end if;
+
+  select * into g
+    from private.resolve_counterpart_append_grant(
+      p_contract_id, p_credential_id, p_secret_hash, p_type, true
+    );
+  if g.status <> 'ok' then
+    return jsonb_build_object('status', g.status);
+  end if;
+
+  if not private.v5_counterpart_role_permits(p_type, c.performed_by) then
+    return jsonb_build_object('status', 'wrong_party_for_event_type');
+  end if;
+
+  return jsonb_build_object('status', 'authorized');
+end;
+$$;
+
+revoke all on function public.authorize_delegated_counterpart_append(uuid, uuid, text, text)
+  from public, anon, authenticated;
+grant execute on function public.authorize_delegated_counterpart_append(uuid, uuid, text, text)
+  to service_role;
+
 -- ── Apply-time self-test (TF971..TF972) ─────────────────────────────────────
 do $$
 declare
@@ -164,7 +221,8 @@ declare
   f text;
   v_rpcs constant text[] := array[
     'public.reissue_guest_access(uuid,uuid,text,timestamptz,text,jsonb)',
-    'public.lookup_guest_contract_by_token(uuid)'
+    'public.lookup_guest_contract_by_token(uuid)',
+    'public.authorize_delegated_counterpart_append(uuid,uuid,text,text)'
   ];
 begin
   foreach f in array v_rpcs loop

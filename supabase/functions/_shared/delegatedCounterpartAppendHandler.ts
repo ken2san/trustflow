@@ -1,18 +1,18 @@
 // supabase/functions/_shared/delegatedCounterpartAppendHandler.ts
 //
-// Row 12, slice R12-5: pure handler for counterpart_account delegated append
-// inside `log-event`.
+// Row 12, slice R12-5: authoritative delegated-append dispatch and pure
+// counterpart_account append handler used directly by `log-event/index.ts`.
 //
-// Invariants (docs/plans/row12-counterpart-delegated.md §4, §6 R12-5, OD-1..OD-6):
-//   - Default-off behind `ENTRY_DELEGATED_COUNTERPART_APPEND === 'on'` -> 503.
-//   - Calls `public.append_delegated_counterpart_event` via POST RPC only;
-//     never puts `secret_hash`, `invite_token`, or `guest_access_token` in any
-//     PostgREST GET query string.
-//   - Uniform `403 delegation_refused` on every authorization refusal; never
-//     falls back to owner or guest credentials.
-//   - Strictly post-accept (`invite_token_used_at` set, state not in
-//     PRE_ACCEPTANCE_STATES, `counterpart_account_id` set and != `earner_user_id`),
-//     verified both before proposal build and authoritatively under SQL lock.
+// Invariants (docs/plans/row12-counterpart-delegated.md §4.2, §6 R12-5, OD-1..OD-6):
+//   - Independent default-off flags: `ENTRY_DELEGATED_APPEND` (owner) and
+//     `ENTRY_DELEGATED_COUNTERPART_APPEND` (counterpart) -> 503 when off.
+//   - Authorizes under SQL lock (`authorize_delegated_counterpart_append` POST
+//     RPC) BEFORE any privileged service-role read of `contracts` or `events`,
+//     and re-checks authoritatively inside `append_delegated_counterpart_event`.
+//   - Uniform `403 delegation_refused` on every counterpart authorization
+//     refusal (including `wrong_party_for_event_type`, logged internally only);
+//     zero fallback to owner or guest credentials.
+//   - Zero `secret_hash`, `invite_token`, or `guest_access_token` in GET URLs.
 
 import {
   DELEGATED_UNAVAILABLE, DELEGATION_REFUSED, delegatedAdmission, publishableKeys, refusalAnswer,
@@ -32,6 +32,12 @@ export type CounterpartAppendRpcResult = {
 }
 
 export type CounterpartAppendDb = {
+  authorizeCounterpart: (args: {
+    p_contract_id: string
+    p_credential_id: string
+    p_secret_hash: string
+    p_type: string
+  }) => Promise<CounterpartAppendRpcResult>
   readContract: (contractId: string) => Promise<{
     data: Record<string, unknown> | null
     error: { code?: string, message?: string } | null
@@ -60,16 +66,38 @@ export type CounterpartAppendOp = {
 export type CounterpartAppendDeps = {
   db: CounterpartAppendDb
   json: (body: unknown, status: number) => Response
+  ownerEnabled?: boolean
   warn?: (line: string) => void
   error?: (line: string) => void
   now?: () => Date
   maxRetries?: number
 }
 
+export type DelegatedDispatchDeps = CounterpartAppendDeps & {
+  ownerFlagValue: string | undefined
+  counterpartFlagValue: string | undefined
+  publishableKeysEnv: string | undefined
+  replayOwner: (args: {
+    p_contract_id: string
+    p_credential_id: string
+    p_secret_hash: string
+    p_type: string
+    p_idempotency_key: string | null
+  }) => Promise<CounterpartAppendRpcResult>
+  continueOwner: (
+    grant: { credentialId: string, secretHash: string },
+    replay: CounterpartAppendRpcResult,
+  ) => Promise<Response>
+}
+
 /**
- * Execute the counterpart_account delegated append loop once admission & body
- * shape have already been validated (used both by `log-event` after owner/
- * counterpart dispatch and by standalone unit tests).
+ * Execute the counterpart_account delegated append path:
+ *   1. Pre-authorize under SQL lock (`authorize_delegated_counterpart_append`)
+ *      BEFORE any privileged service-role read of `contracts` or `events`.
+ *   2. Read contract + tip, build canonical v5 proposal, and call
+ *      `append_delegated_counterpart_event` (which re-checks everything under lock).
+ *   3. Normalize all counterpart authorization refusals (including
+ *      `wrong_party_for_event_type`) to uniform `403 delegation_refused`.
  */
 export async function executeCounterpartDelegatedAppend(
   grant: { credentialId: string, secretHash: string },
@@ -77,6 +105,7 @@ export async function executeCounterpartDelegatedAppend(
   deps: CounterpartAppendDeps,
 ): Promise<Response> {
   const { db, json } = deps
+  const ownerEnabled = deps.ownerEnabled ?? false
   const logWarn = deps.warn ?? ((line: string) => console.warn(line))
   const logError = deps.error ?? ((line: string) => console.error(line))
   const maxRetries = deps.maxRetries ?? MAX_CHAIN_RETRIES
@@ -100,8 +129,10 @@ export async function executeCounterpartDelegatedAppend(
     if (status === 'appended') return json({ event, deduplicated: false }, 201)
     if (status === 'replayed') return json({ event, deduplicated: true }, 200)
     if (status === 'idempotency_key_in_use') return json({ error: 'idempotency_key_in_use' }, 409)
-    if (status === 'wrong_party_for_event_type') return json({ error: 'wrong_party_for_event_type' }, 403)
     if (status === 'agreement_unavailable') return json({ error: 'accepted_version_unsupported' }, 409)
+    // Section 4.2: performed_by party restriction is part of counterpart append
+    // authorization and returns uniform 403 delegation_refused (reason logged).
+    if (status === 'wrong_party_for_event_type') return refuse('wrong_party_for_event_type')
     if (status === 'gate_missing') gateMissing()
     const refused = refusalAnswer(status ?? '')
     if (refused === DELEGATION_REFUSED) return refuse(status as string)
@@ -120,7 +151,7 @@ export async function executeCounterpartDelegatedAppend(
 
   const rpcFault = (err: { code?: string, message?: string }): Response => {
     if (err.code === 'PGRST202') {
-      logError('[log-event] delegated counterpart append functions are missing: apply 20261211130000 before enabling')
+      logError('[log-event] delegated counterpart append functions are missing: apply 20261211130000 and 20261211140000 before enabling')
       return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
     }
     if ((err.code === '23514' && err.message?.includes('events_v5_writes_disabled'))
@@ -146,6 +177,23 @@ export async function executeCounterpartDelegatedAppend(
 
   if (!DELEGATED_TYPES.has(op.type)) return refuse('allowlist')
   if (loggedContractId === null) return refuse('grant_unknown')
+
+  // AUTHORIZE BEFORE READING ANYTHING ABOUT THE DEAL.
+  {
+    const auth = await db.authorizeCounterpart({
+      p_contract_id: op.contractId,
+      p_credential_id: grant.credentialId,
+      p_secret_hash: grant.secretHash,
+      p_type: op.type,
+    })
+    if (auth.error) return rpcFault(auth.error)
+    if (auth.data?.status !== 'authorized') {
+      if (auth.data?.status === 'issuer_kind' && !ownerEnabled) {
+        return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+      }
+      return answer(auth.data?.status, undefined) ?? json({ error: 'lookup_failed' }, 500)
+    }
+  }
 
   let last = 'chain_conflict'
   for (let attempt = 0; attempt < maxRetries; attempt++) {
@@ -212,22 +260,23 @@ export async function executeCounterpartDelegatedAppend(
 }
 
 /**
- * Full counterpart-only delegated append entry point (flag + body + admission +
- * execution) for clean offline testing of the OD-6 A flag, admission refusals,
- * and end-to-end RPC dispatch.
+ * Authoritative delegated append dispatch called directly by `log-event/index.ts`.
+ * Enforces independent flag isolation for `ENTRY_DELEGATED_APPEND` (owner) and
+ * `ENTRY_DELEGATED_COUNTERPART_APPEND` (counterpart) with zero pre-authorization
+ * deal reads on either path.
  */
-export async function handleCounterpartDelegatedAppend(
+export async function dispatchDelegatedAppend(
   req: Request,
   body: Record<string, unknown>,
   op: CounterpartAppendOp,
-  deps: CounterpartAppendDeps & {
-    flagValue: string | undefined
-    publishableKeysEnv: string | undefined
-  },
+  deps: DelegatedDispatchDeps,
 ): Promise<Response> {
   const { json } = deps
   const logWarn = deps.warn ?? ((line: string) => console.warn(line))
-  if (deps.flagValue !== 'on') {
+  const ownerEnabled = deps.ownerFlagValue === 'on'
+  const counterpartEnabled = deps.counterpartFlagValue === 'on'
+
+  if (!ownerEnabled && !counterpartEnabled) {
     return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
   }
   if ('credential_id' in body || 'issuer_kind' in body) {
@@ -241,20 +290,43 @@ export async function handleCounterpartDelegatedAppend(
   if (op.idempotencyKey === '') return json({ error: 'invalid_idempotency_key' }, 400)
 
   const delegation = await delegatedAdmission(req.headers, publishableKeys(deps.publishableKeysEnv))
+  const credentialId = delegation.delegated && delegation.ok ? delegation.credentialId : null
   const loggedContractId = UUID_RE.test(op.contractId) ? op.contractId : null
-  if (!delegation.delegated || !delegation.ok) {
+  const refuse = (reason: string) => {
     logWarn(JSON.stringify({
       fn: 'log-event',
-      delegated_refusal: delegation.delegated ? delegation.reason : 'not_delegated',
+      delegated_refusal: reason,
       contract_id: loggedContractId,
-      credential_id: null,
+      credential_id: credentialId,
     }))
     return json({ error: DELEGATION_REFUSED.error }, DELEGATION_REFUSED.status)
   }
 
-  return executeCounterpartDelegatedAppend(
-    { credentialId: delegation.credentialId, secretHash: delegation.secretHash },
-    op,
-    deps,
-  )
+  if (!delegation.delegated || !delegation.ok) {
+    return refuse(delegation.delegated ? delegation.reason : 'not_delegated')
+  }
+  if (!DELEGATED_TYPES.has(op.type)) return refuse('allowlist')
+  if (loggedContractId === null) return refuse('grant_unknown')
+
+  const grant = { credentialId: delegation.credentialId, secretHash: delegation.secretHash }
+
+  if (!ownerEnabled) {
+    return executeCounterpartDelegatedAppend(grant, op, { ...deps, ownerEnabled: false })
+  }
+
+  const replay = await deps.replayOwner({
+    p_contract_id: op.contractId,
+    p_credential_id: grant.credentialId,
+    p_secret_hash: grant.secretHash,
+    p_type: op.type,
+    p_idempotency_key: op.idempotencyKey,
+  })
+  if (!replay.error && replay.data?.status === 'issuer_kind') {
+    if (!counterpartEnabled) {
+      return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+    }
+    return executeCounterpartDelegatedAppend(grant, op, { ...deps, ownerEnabled: true })
+  }
+
+  return deps.continueOwner(grant, replay)
 }

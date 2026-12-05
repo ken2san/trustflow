@@ -75,12 +75,12 @@ import {
   type AuthAssurance, assuranceFromClaims, bearerAssurance, claimsFromVerifiedJwt,
 } from '../_shared/authAssurance.ts'
 import {
-  DELEGATED_UNAVAILABLE, DELEGATION_REFUSED, GRANT_HEADER, delegatedAdmission, publishableKeys, refusalAnswer,
+  DELEGATED_UNAVAILABLE, DELEGATION_REFUSED, GRANT_HEADER, refusalAnswer,
 } from '../_shared/delegatedAuth.ts'
 import {
-  DELEGATED_TYPES, buildDelegatedEventV5, finalRecordedTree, inDelegatedDomain,
+  buildDelegatedEventV5, finalRecordedTree,
 } from '../_shared/delegatedEvent.ts'
-import { executeCounterpartDelegatedAppend } from '../_shared/delegatedCounterpartAppendHandler.ts'
+import { dispatchDelegatedAppend } from '../_shared/delegatedCounterpartAppendHandler.ts'
 
 // CORS is per request now, from ../_shared/cors.ts: the allowed origin depends
 // on who asked, so there is no constant to share. A caller that sends no Origin
@@ -261,236 +261,174 @@ async function delegatedAppend(
   body: Record<string, unknown>,
   op: { type: string, contractId: string, payload: unknown, idempotencyKey: string | null },
 ): Promise<Response> {
-  // Owner append is behind ENTRY_DELEGATED_APPEND; counterpart append is
-  // independently default-off behind ENTRY_DELEGATED_COUNTERPART_APPEND (OD-6 A).
-  const ownerEnabled = Deno.env.get('ENTRY_DELEGATED_APPEND') === 'on'
-  const counterpartEnabled = Deno.env.get('ENTRY_DELEGATED_COUNTERPART_APPEND') === 'on'
-  if (!ownerEnabled && !counterpartEnabled) {
-    return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
-  }
-  // Authority comes from the resolved grant, never the body.
-  if ('credential_id' in body || 'issuer_kind' in body) return json({ error: 'authority_is_server_derived' }, 400)
-  // Body shape is settled before admission and answered the same for every
-  // deal, so it reveals nothing (Antigravity M1). A payload is a plain object
-  // or absent; an array is `typeof 'object'` and was not refused before.
-  if (op.payload !== undefined && op.payload !== null
-      && (typeof op.payload !== 'object' || Array.isArray(op.payload))) {
-    return json({ error: 'invalid_payload' }, 400)
-  }
-  if (!inDelegatedDomain(op.payload ?? {})) return json({ error: 'invalid_payload' }, 400)
-  // An empty key would skip the replay lookup yet occupy the key in the index.
-  if (op.idempotencyKey === '') return json({ error: 'invalid_idempotency_key' }, 400)
-
-  const delegation = await delegatedAdmission(req.headers, publishableKeys(Deno.env.get('SUPABASE_PUBLISHABLE_KEYS')))
-  const credentialId = delegation.delegated && delegation.ok ? delegation.credentialId : null
-  // The only contract id any delegated log line may carry: the request value
-  // once it is a canonical lowercase UUID, otherwise null. Computed before the
-  // logger exists, so a malformed body value (misplaced credentials included)
-  // never reaches a log (Codex T193 must-fix 2).
+  const admin = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '')
   const loggedContractId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(op.contractId)
     ? op.contractId : null
-  const refuse = (reason: string) => {
-    console.warn(JSON.stringify({ fn: 'log-event', delegated_refusal: reason, contract_id: loggedContractId, credential_id: credentialId }))
-    return json({ error: DELEGATION_REFUSED.error }, DELEGATION_REFUSED.status)
-  }
-  if (!delegation.delegated || !delegation.ok) return refuse(delegation.delegated ? delegation.reason : 'not_delegated')
-  if (!DELEGATED_TYPES.has(op.type)) return refuse('allowlist')
-  if (loggedContractId === null) return refuse('grant_unknown')
 
-  const admin = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '')
-  const grant = { p_contract_id: op.contractId, p_credential_id: delegation.credentialId, p_secret_hash: delegation.secretHash }
-
-  // What the database said, as a response. null means "go on / retry".
-  const answer = (status: string | undefined, event: unknown): Response | null => {
-    if (status === 'appended') return json({ event, deduplicated: false }, 201)
-    if (status === 'replayed') return json({ event, deduplicated: true }, 200)
-    if (status === 'idempotency_key_in_use') return json({ error: 'idempotency_key_in_use' }, 409)
-    if (status === 'wrong_party_for_event_type') return json({ error: 'wrong_party_for_event_type' }, 403)
-    if (status === 'agreement_unavailable') return json({ error: 'accepted_version_unsupported' }, 409)
-    // The plan's loud line for a missing gate row (§4c), on the resolver path.
-    if (status === 'gate_missing') gateMissing()
-    const refused = refusalAnswer(status ?? '')
-    if (refused === DELEGATION_REFUSED) return refuse(status as string)
-    if (refused) return json({ error: refused.error }, refused.status)
-    // Only a caller other than this function, or TS/SQL drift, can produce these.
-    if (status === 'reserved_fields_mismatch' || status === 'binding_mismatch') {
-      console.error(JSON.stringify({ fn: 'log-event', delegated_fault: status, contract_id: loggedContractId, credential_id: credentialId }))
-      return json({ error: 'insert_failed' }, 500)
-    }
-    return null
-  }
-  function gateMissing() {
-    console.error(JSON.stringify({ fn: 'log-event', v5_gate_missing: true, contract_id: loggedContractId }))
-  }
-  const rpcFault = (error: { code?: string, message?: string }): Response => {
-    if (error.code === 'PGRST202') {
-      console.error('[log-event] delegated append functions are missing: apply 20261124130000 before enabling')
-      return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
-    }
-    // Closed, operationally: the v5 CHECK, or the gate as the ticket trigger
-    // saw it (TF012 missing, TF013 closed). A 503, and a missing row is loud.
-    if ((error.code === '23514' && error.message?.includes('events_v5_writes_disabled'))
-        || error.code === 'TF012' || error.code === 'TF013') {
-      if (error.code === 'TF012') gateMissing()
-      console.error(JSON.stringify({ fn: 'log-event', delegated_closed: error.code, contract_id: loggedContractId }))
-      return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
-    }
-    // The writer issues its own ticket just before its insert, so a missing
-    // (TF011) or unconfirmed (TF014) ticket from it, or a stored row unlike its
-    // proposal (TF010), is an integrity fault, not a closed gate (Antigravity M4).
-    if (error.code === 'TF010' || error.code === 'TF011' || error.code === 'TF014') {
-      console.error(JSON.stringify({ fn: 'log-event', delegated_fault: error.code, contract_id: loggedContractId, credential_id: credentialId }))
-      return json({ error: 'insert_failed' }, 500)
-    }
-    if (error.code === 'TF001') return json({ error: 'wrong_state_for_event_type' }, 409)
-    const isolationFault = isolationFaultLine('log-event', error)
-    if (isolationFault) console.error(isolationFault)
-    return json({ error: 'insert_failed' }, 500)
-  }
-
-  const runCounterpart = () => executeCounterpartDelegatedAppend(
-    { credentialId: delegation.credentialId, secretHash: delegation.secretHash },
-    op,
-    {
-      json,
-      db: {
-        readContract: async (contractId) => {
-          const { data, error } = await admin
-            .from('contracts')
-            .select('id, state, project_name, dod, amount_jpy, amount_minor, currency, deadline, performed_by, '
-              + 'earner_display_name, earner_user_id, counterpart_account_id, invite_token_used_at')
-            .eq('id', contractId)
-            .maybeSingle()
-          return { data: data as unknown as Record<string, unknown> | null, error }
-        },
-        readTipHash: async (contractId) => {
-          const { data, error } = await admin
-            .from('events')
-            .select('event_hash')
-            .eq('contract_id', contractId)
-            .not('event_hash', 'is', null)
-            .order('created_at', { ascending: false })
-            .order('id', { ascending: false })
-            .limit(1)
-            .maybeSingle()
-          return { data: data as { event_hash?: string | null } | null, error }
-        },
-        appendCounterpart: async (args) => {
-          const { data, error } = await admin.rpc('append_delegated_counterpart_event', args)
-          return { data: data as { status?: string, event?: unknown } | null, error }
-        },
+  return dispatchDelegatedAppend(req, body, op, {
+    ownerFlagValue: Deno.env.get('ENTRY_DELEGATED_APPEND'),
+    counterpartFlagValue: Deno.env.get('ENTRY_DELEGATED_COUNTERPART_APPEND'),
+    publishableKeysEnv: Deno.env.get('SUPABASE_PUBLISHABLE_KEYS'),
+    json,
+    db: {
+      authorizeCounterpart: async (args) => {
+        const { data, error } = await admin.rpc('authorize_delegated_counterpart_append', args)
+        return { data: data as { status?: string, event?: unknown } | null, error }
+      },
+      readContract: async (contractId) => {
+        const { data, error } = await admin
+          .from('contracts')
+          .select('id, state, project_name, dod, amount_jpy, amount_minor, currency, deadline, performed_by, '
+            + 'earner_display_name, earner_user_id, counterpart_account_id, invite_token_used_at')
+          .eq('id', contractId)
+          .maybeSingle()
+        return { data: data as unknown as Record<string, unknown> | null, error }
+      },
+      readTipHash: async (contractId) => {
+        const { data, error } = await admin
+          .from('events')
+          .select('event_hash')
+          .eq('contract_id', contractId)
+          .not('event_hash', 'is', null)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+        return { data: data as { event_hash?: string | null } | null, error }
+      },
+      appendCounterpart: async (args) => {
+        const { data, error } = await admin.rpc('append_delegated_counterpart_event', args)
+        return { data: data as { status?: string, event?: unknown } | null, error }
       },
     },
-  )
-
-  if (!ownerEnabled) {
-    return await runCounterpart()
-  }
-
-  // AUTHORIZE BEFORE READING ANYTHING ABOUT THE DEAL (Antigravity M1).
-  // replay_delegated_event runs the resolver and the locked-role check under
-  // the contract lock on EVERY request, keyed or not; a null key answers
-  // 'none' once authorized. Only then are the contract, tip and acceptance
-  // pre-read, so an unauthorized grant cannot learn whether a deal exists,
-  // what state it is in, or make the build fail. A keyed retry is answered
-  // here too, before anything that only matters for building a new event.
-  {
-    const { data, error } = await admin.rpc('replay_delegated_event', {
-      ...grant, p_type: op.type, p_idempotency_key: op.idempotencyKey,
-    })
-    if (error) return rpcFault(error)
-    if (data?.status === 'issuer_kind') {
-      if (!counterpartEnabled) {
-        return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+    replayOwner: async (args) => {
+      const { data, error } = await admin.rpc('replay_delegated_event', args)
+      return { data: data as { status?: string, event?: unknown } | null, error }
+    },
+    continueOwner: async (delegation, replay) => {
+      const credentialId = delegation.credentialId
+      const grant = { p_contract_id: op.contractId, p_credential_id: delegation.credentialId, p_secret_hash: delegation.secretHash }
+      const refuse = (reason: string) => {
+        console.warn(JSON.stringify({ fn: 'log-event', delegated_refusal: reason, contract_id: loggedContractId, credential_id: credentialId }))
+        return json({ error: DELEGATION_REFUSED.error }, DELEGATION_REFUSED.status)
       }
-      return await runCounterpart()
-    }
-    if (data?.status !== 'none') {
-      return answer(data?.status, data?.event) ?? json({ error: 'lookup_failed' }, 500)
-    }
-  }
+      function gateMissing() {
+        console.error(JSON.stringify({ fn: 'log-event', v5_gate_missing: true, contract_id: loggedContractId }))
+      }
+      const answer = (status: string | undefined, event: unknown): Response | null => {
+        if (status === 'appended') return json({ event, deduplicated: false }, 201)
+        if (status === 'replayed') return json({ event, deduplicated: true }, 200)
+        if (status === 'idempotency_key_in_use') return json({ error: 'idempotency_key_in_use' }, 409)
+        if (status === 'wrong_party_for_event_type') return json({ error: 'wrong_party_for_event_type' }, 403)
+        if (status === 'agreement_unavailable') return json({ error: 'accepted_version_unsupported' }, 409)
+        if (status === 'gate_missing') gateMissing()
+        const refused = refusalAnswer(status ?? '')
+        if (refused === DELEGATION_REFUSED) return refuse(status as string)
+        if (refused) return json({ error: refused.error }, refused.status)
+        if (status === 'reserved_fields_mismatch' || status === 'binding_mismatch') {
+          console.error(JSON.stringify({ fn: 'log-event', delegated_fault: status, contract_id: loggedContractId, credential_id: credentialId }))
+          return json({ error: 'insert_failed' }, 500)
+        }
+        return null
+      }
+      const rpcFault = (error: { code?: string, message?: string }): Response => {
+        if (error.code === 'PGRST202') {
+          console.error('[log-event] delegated append functions are missing: apply 20261124130000 before enabling')
+          return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+        }
+        if ((error.code === '23514' && error.message?.includes('events_v5_writes_disabled'))
+            || error.code === 'TF012' || error.code === 'TF013') {
+          if (error.code === 'TF012') gateMissing()
+          console.error(JSON.stringify({ fn: 'log-event', delegated_closed: error.code, contract_id: loggedContractId }))
+          return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+        }
+        if (error.code === 'TF010' || error.code === 'TF011' || error.code === 'TF014') {
+          console.error(JSON.stringify({ fn: 'log-event', delegated_fault: error.code, contract_id: loggedContractId, credential_id: credentialId }))
+          return json({ error: 'insert_failed' }, 500)
+        }
+        if (error.code === 'TF001') return json({ error: 'wrong_state_for_event_type' }, 409)
+        const isolationFault = isolationFaultLine('log-event', error)
+        if (isolationFault) console.error(isolationFault)
+        return json({ error: 'insert_failed' }, 500)
+      }
 
-  // The last retryable refusal decides the answer when retries run out, so an
-  // exhausted clock window is never reported as a changed context.
-  let last = 'chain_conflict'
-  for (let attempt = 0; attempt < MAX_CHAIN_RETRIES; attempt++) {
-    const { data: contractRow, error: contractError } = await admin
-      .from('contracts')
-      .select('id, state, project_name, dod, amount_jpy, amount_minor, currency, deadline, performed_by, '
-        + 'earner_display_name, earner_user_id')
-      .eq('id', op.contractId)
-      .maybeSingle()
-    if (contractError) return json({ error: 'lookup_failed' }, 500)
-    // An untyped client: the concatenated select is not parsed into a row type.
-    const contract = contractRow as unknown as Record<string, unknown> | null
-    if (!contract) return refuse('grant_unknown')
-    // Authorized above, so the owner is the grant's issuer; a missing one can
-    // only be a concurrent change, refused rather than built into a throw.
-    if (typeof contract.earner_user_id !== 'string') return refuse('issuer_not_owner')
+      if (replay.error) return rpcFault(replay.error)
+      if (replay.data?.status !== 'none') {
+        return answer(replay.data?.status, replay.data?.event) ?? json({ error: 'lookup_failed' }, 500)
+      }
 
-    const tipRead = await admin
-      .from('events')
-      .select('event_hash')
-      .eq('contract_id', op.contractId)
-      .not('event_hash', 'is', null)
-      .order('created_at', { ascending: false })
-      .order('id', { ascending: false })
-      .limit(1)
-      .maybeSingle()
-    if (tipRead.error) return json({ error: 'lookup_failed' }, 500)
+      let last = 'chain_conflict'
+      for (let attempt = 0; attempt < MAX_CHAIN_RETRIES; attempt++) {
+        const { data: contractRow, error: contractError } = await admin
+          .from('contracts')
+          .select('id, state, project_name, dod, amount_jpy, amount_minor, currency, deadline, performed_by, '
+            + 'earner_display_name, earner_user_id')
+          .eq('id', op.contractId)
+          .maybeSingle()
+        if (contractError) return json({ error: 'lookup_failed' }, 500)
+        const contract = contractRow as unknown as Record<string, unknown> | null
+        if (!contract) return refuse('grant_unknown')
+        if (typeof contract.earner_user_id !== 'string') return refuse('issuer_not_owner')
 
-    const preAcceptance = PRE_ACCEPTANCE_STATES.has(String(contract.state ?? ''))
-    let acceptedVersion: number | null = null
-    if (!preAcceptance) {
-      const accepted = await acceptedSnapshotVersion(admin, op.contractId, { mustBeAccepted: true })
-      if ('error' in accepted) return json({ error: accepted.error }, 409)
-      acceptedVersion = accepted.version
-    }
+        const tipRead = await admin
+          .from('events')
+          .select('event_hash')
+          .eq('contract_id', op.contractId)
+          .not('event_hash', 'is', null)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+        if (tipRead.error) return json({ error: 'lookup_failed' }, 500)
 
-    const tree = finalRecordedTree(op.payload, contract.performed_by === 'counterparty' ? 'counterparty' : 'creator')
-    if (!tree) return json({ error: 'invalid_payload' }, 400)
-    const proposal = await buildDelegatedEventV5({
-      type: op.type,
-      contract,
-      ownerId: contract.earner_user_id,
-      credentialId: delegation.credentialId,
-      issuerKind: 'owner_account',
-      tree,
-      prevEventHash: (tipRead.data?.event_hash as string | undefined) ?? null,
-      idempotencyKey: op.idempotencyKey,
-      acceptedVersion,
-    })
+        const preAcceptance = PRE_ACCEPTANCE_STATES.has(String(contract.state ?? ''))
+        let acceptedVersion: number | null = null
+        if (!preAcceptance) {
+          const accepted = await acceptedSnapshotVersion(admin, op.contractId, { mustBeAccepted: true })
+          if ('error' in accepted) return json({ error: accepted.error }, 409)
+          acceptedVersion = accepted.version
+        }
 
-    const { data, error } = await admin.rpc('append_delegated_event', {
-      ...grant,
-      p_performed_by: proposal.performedBy,
-      p_hashed_inputs: proposal.hashedInputs,
-      p_event: proposal.event,
-    })
-    if (error) {
-      // Another event took the tip between the RPC's checks and its insert.
-      if (error.code === '23505') { last = 'chain_conflict'; continue }
-      // The created_at trigger saw a later stamp than the writer's window did.
-      // The writer now checks the same max(created_at), so this is a backstop:
-      // a retryable clock refusal, not a 500.
-      if (error.code === 'TF003') { last = 'clock_window'; continue }
-      return rpcFault(error)
-    }
-    const status = data?.status as string | undefined
-    if (status === 'chain_conflict' || status === 'context_changed' || status === 'clock_window') {
-      last = status
-      continue
-    }
-    return answer(status, data?.event) ?? json({ error: 'insert_failed' }, 500)
-  }
-  if (last === 'clock_window') return json({ error: 'clock_skew' }, 409)
-  if (last === 'context_changed') {
-    // Five rebuilt proposals in a row unlike the locked deal is not a busy
-    // deal; said out loud so a drift is not mistaken for contention (M3).
-    console.error(JSON.stringify({ fn: 'log-event', delegated_context_exhausted: true, contract_id: loggedContractId, credential_id: credentialId }))
-    return json({ error: 'context_changed' }, 409)
-  }
-  return json({ error: 'chain_contention' }, 409)
+        const tree = finalRecordedTree(op.payload, contract.performed_by === 'counterparty' ? 'counterparty' : 'creator')
+        if (!tree) return json({ error: 'invalid_payload' }, 400)
+        const proposal = await buildDelegatedEventV5({
+          type: op.type,
+          contract,
+          ownerId: contract.earner_user_id,
+          credentialId: delegation.credentialId,
+          issuerKind: 'owner_account',
+          tree,
+          prevEventHash: (tipRead.data?.event_hash as string | undefined) ?? null,
+          idempotencyKey: op.idempotencyKey,
+          acceptedVersion,
+        })
+
+        const { data, error } = await admin.rpc('append_delegated_event', {
+          ...grant,
+          p_performed_by: proposal.performedBy,
+          p_hashed_inputs: proposal.hashedInputs,
+          p_event: proposal.event,
+        })
+        if (error) {
+          if (error.code === '23505') { last = 'chain_conflict'; continue }
+          if (error.code === 'TF003') { last = 'clock_window'; continue }
+          return rpcFault(error)
+        }
+        const status = data?.status as string | undefined
+        if (status === 'chain_conflict' || status === 'context_changed' || status === 'clock_window') {
+          last = status
+          continue
+        }
+        return answer(status, data?.event) ?? json({ error: 'insert_failed' }, 500)
+      }
+      if (last === 'clock_window') return json({ error: 'clock_skew' }, 409)
+      if (last === 'context_changed') {
+        console.error(JSON.stringify({ fn: 'log-event', delegated_context_exhausted: true, contract_id: loggedContractId, credential_id: credentialId }))
+        return json({ error: 'context_changed' }, 409)
+      }
+      return json({ error: 'chain_contention' }, 409)
+    },
+  })
 }
 
 Deno.serve(async (req: Request) => {

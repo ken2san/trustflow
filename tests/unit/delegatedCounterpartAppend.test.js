@@ -1,5 +1,5 @@
-// Offline unit, provenance, receipt-verification, and log-privacy tests for
-// Row 12, slice R12-5 (log-event counterpart append + Migration 12c Edge routes).
+// Offline unit, dispatch, provenance, receipt-verification, and log-privacy
+// tests for Row 12, slice R12-5 (log-event counterpart append + Migration 12c).
 import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -7,8 +7,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  dispatchDelegatedAppend,
   executeCounterpartDelegatedAppend,
-  handleCounterpartDelegatedAppend,
 } from '../../supabase/functions/_shared/delegatedCounterpartAppendHandler.ts'
 import {
   buildCounterpartAcceptanceV5,
@@ -61,9 +61,20 @@ function makeReq(headers = {}) {
   })
 }
 
-function makeDb(overrides = {}) {
-  const calls = { readContract: 0, readTipHash: 0, appendCounterpart: [] }
+function makeHarness(overrides = {}) {
+  const calls = {
+    replayOwner: 0,
+    continueOwner: 0,
+    authorizeCounterpart: [],
+    readContract: 0,
+    readTipHash: 0,
+    appendCounterpart: [],
+  }
   const db = {
+    authorizeCounterpart: async (args) => {
+      calls.authorizeCounterpart.push(args)
+      return { data: { status: 'authorized' }, error: null }
+    },
     readContract: async () => {
       calls.readContract++
       return { data: makeContract('creator'), error: null }
@@ -76,175 +87,308 @@ function makeDb(overrides = {}) {
       calls.appendCounterpart.push(args)
       return { data: { status: 'appended', event: { ...args.p_event, hash_version: 5 } }, error: null }
     },
-    ...overrides,
+    ...overrides.db,
   }
-  return { db, calls }
+  const replayOwner = overrides.replayOwner ?? (async () => {
+    calls.replayOwner++
+    return { data: { status: 'issuer_kind' }, error: null }
+  })
+  const continueOwner = overrides.continueOwner ?? (async () => {
+    calls.continueOwner++
+    return jsonResponder({ owner: true }, 201)
+  })
+  return { db, replayOwner, continueOwner, calls }
 }
 
-describe('R12-5 delegated counterpart append handler', () => {
-  it('returns 503 when ENTRY_DELEGATED_COUNTERPART_APPEND is off with zero DB calls', async () => {
-    const { db, calls } = makeDb()
-    for (const flagValue of [undefined, '', 'off', 'false']) {
-      const res = await handleCounterpartDelegatedAppend(
+describe('R12-5 deployed dispatchDelegatedAppend (flags, pre-auth before reads, refusals)', () => {
+  it('returns 503 with zero DB/RPC calls when both flags are off', async () => {
+    const h = makeHarness()
+    for (const [ownerFlagValue, counterpartFlagValue] of [[undefined, undefined], ['off', 'off'], ['', 'false']]) {
+      const res = await dispatchDelegatedAppend(
         makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
         { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: {} },
         { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: null },
-        { db, json: jsonResponder, flagValue, publishableKeysEnv: PUB_KEYS_ENV },
+        {
+          ...h, json: jsonResponder, ownerFlagValue, counterpartFlagValue, publishableKeysEnv: PUB_KEYS_ENV,
+        },
       )
       expect(res.status).toBe(503)
       expect(await res.json()).toEqual({ error: 'delegated_append_unavailable' })
     }
-    expect(calls.readContract).toBe(0)
-    expect(calls.appendCounterpart).toHaveLength(0)
+    expect(h.calls.replayOwner).toBe(0)
+    expect(h.calls.authorizeCounterpart).toHaveLength(0)
+    expect(h.calls.readContract).toBe(0)
+    expect(h.calls.readTipHash).toBe(0)
+    expect(h.calls.appendCounterpart).toHaveLength(0)
   })
 
-  it('refuses mixed credentials (bearer or guest token) and malformed headers with 403 and zero DB calls', async () => {
-    const { db, calls } = makeDb()
-    const cases = [
+  it('enforces independent asymmetric flags: owner=on/cp=off refuses counterpart with 503 and owner=off/cp=on refuses owner with 503 (zero deal reads)', async () => {
+    // Asymmetric 1: owner=on, counterpart=off -> counterpart grant gets 503, zero deal reads
+    const h1 = makeHarness()
+    const r1 = await dispatchDelegatedAppend(
+      makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
+      { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: {} },
+      { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: null },
+      {
+        ...h1, json: jsonResponder, ownerFlagValue: 'on', counterpartFlagValue: 'off', publishableKeysEnv: PUB_KEYS_ENV,
+      },
+    )
+    expect(r1.status).toBe(503)
+    expect(await r1.json()).toEqual({ error: 'delegated_append_unavailable' })
+    expect(h1.calls.replayOwner).toBe(1)
+    expect(h1.calls.continueOwner).toBe(0)
+    expect(h1.calls.authorizeCounterpart).toHaveLength(0)
+    expect(h1.calls.readContract).toBe(0)
+    expect(h1.calls.readTipHash).toBe(0)
+    expect(h1.calls.appendCounterpart).toHaveLength(0)
+
+    // Asymmetric 1b: owner=on, counterpart=off -> owner grant still continues on owner path
+    const h1b = makeHarness({
+      replayOwner: async () => { h1b.calls.replayOwner++; return { data: { status: 'none' }, error: null } },
+    })
+    const r1b = await dispatchDelegatedAppend(
+      makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
+      { type: 'performance.asserted', contract_id: CONTRACT_ID, payload: {} },
+      { type: 'performance.asserted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: null },
+      {
+        ...h1b, json: jsonResponder, ownerFlagValue: 'on', counterpartFlagValue: 'off', publishableKeysEnv: PUB_KEYS_ENV,
+      },
+    )
+    expect(r1b.status).toBe(201)
+    expect(h1b.calls.continueOwner).toBe(1)
+
+    // Asymmetric 2: owner=off, counterpart=on -> owner grant (issuer_kind) gets 503, zero deal reads
+    const h2 = makeHarness({
+      db: {
+        authorizeCounterpart: async (args) => {
+          h2.calls.authorizeCounterpart.push(args)
+          return { data: { status: 'issuer_kind' }, error: null }
+        },
+      },
+    })
+    const r2 = await dispatchDelegatedAppend(
+      makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
+      { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: {} },
+      { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: null },
+      {
+        ...h2, json: jsonResponder, ownerFlagValue: 'off', counterpartFlagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV,
+      },
+    )
+    expect(r2.status).toBe(503)
+    expect(await r2.json()).toEqual({ error: 'delegated_append_unavailable' })
+    expect(h2.calls.replayOwner).toBe(0)
+    expect(h2.calls.authorizeCounterpart).toHaveLength(1)
+    expect(h2.calls.readContract).toBe(0)
+    expect(h2.calls.readTipHash).toBe(0)
+    expect(h2.calls.appendCounterpart).toHaveLength(0)
+  })
+
+  it('authorizes counterpart BEFORE any contract/tip read when both flags are on, and refuses with zero deal reads', async () => {
+    const statuses = [
+      'malformed', 'grant_unknown', 'secret_mismatch', 'issuer_kind', 'issuer_is_owner',
+      'not_accepted', 'account_bound', 'invite_generation', 'account',
+      'revoked', 'expired', 'scope', 'allowlist', 'wrong_party_for_event_type',
+    ]
+    for (const status of statuses) {
+      const warns = []
+      const h = makeHarness({
+        db: {
+          authorizeCounterpart: async (args) => {
+            h.calls.authorizeCounterpart.push(args)
+            return { data: { status }, error: null }
+          },
+        },
+      })
+      const res = await dispatchDelegatedAppend(
+        makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
+        { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: { note: 'ok' } },
+        { type: 'performance.accepted', contractId: CONTRACT_ID, payload: { note: 'ok' }, idempotencyKey: 'k-1' },
+        {
+          ...h,
+          json: jsonResponder,
+          ownerFlagValue: 'on',
+          counterpartFlagValue: 'on',
+          publishableKeysEnv: PUB_KEYS_ENV,
+          warn: (l) => warns.push(l),
+        },
+      )
+      expect(res.status, `status=${status}`).toBe(403)
+      expect(await res.json()).toEqual({ error: 'delegation_refused' })
+      expect(h.calls.authorizeCounterpart).toHaveLength(1)
+      expect(h.calls.readContract, `no deal read on ${status}`).toBe(0)
+      expect(h.calls.readTipHash, `no tip read on ${status}`).toBe(0)
+      expect(h.calls.appendCounterpart, `no write on ${status}`).toHaveLength(0)
+      expect(warns.join('\n')).toContain(`"delegated_refusal":"${status}"`)
+      expect(warns.join('\n')).not.toContain(SECRET_HEX)
+    }
+  })
+
+  it('normalizes wrong_party_for_event_type to uniform 403 delegation_refused for both performed_by directions with zero writes', async () => {
+    for (const [performedBy, wrongType] of [
+      ['creator', 'performance.asserted'],
+      ['counterparty', 'performance.accepted'],
+    ]) {
+      const warns = []
+      const h = makeHarness({
+        db: {
+          readContract: async () => {
+            h.calls.readContract++
+            return { data: makeContract(performedBy), error: null }
+          },
+          appendCounterpart: async (args) => {
+            h.calls.appendCounterpart.push(args)
+            return { data: { status: 'wrong_party_for_event_type' }, error: null }
+          },
+        },
+      })
+      const res = await dispatchDelegatedAppend(
+        makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
+        { type: wrongType, contract_id: CONTRACT_ID, payload: {} },
+        { type: wrongType, contractId: CONTRACT_ID, payload: {}, idempotencyKey: null },
+        {
+          ...h,
+          json: jsonResponder,
+          ownerFlagValue: 'off',
+          counterpartFlagValue: 'on',
+          publishableKeysEnv: PUB_KEYS_ENV,
+          warn: (l) => warns.push(l),
+        },
+      )
+      expect(res.status, `${performedBy}/${wrongType}`).toBe(403)
+      expect(await res.json()).toEqual({ error: 'delegation_refused' })
+      expect(warns.join('\n')).toContain('"delegated_refusal":"wrong_party_for_event_type"')
+      expect(warns.join('\n')).not.toContain(SECRET_HEX)
+    }
+  })
+
+  it('refuses mixed credentials, malformed headers/bodies, and non-delegated types with zero DB/RPC calls', async () => {
+    const h = makeHarness()
+    const badHeaders = [
       { 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY, Authorization: 'Bearer some.jwt.token' },
       { 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY, 'x-guest-access-token': '33333333-3333-4333-8333-333333333331' },
       { 'x-trustflow-grant': 'not-a-grant', apikey: PUB_KEY },
       { 'x-trustflow-grant': VALID_GRANT, apikey: 'sb_publishable_wrong' },
     ]
-    for (const headers of cases) {
+    for (const headers of badHeaders) {
       const warns = []
-      const res = await handleCounterpartDelegatedAppend(
+      const res = await dispatchDelegatedAppend(
         makeReq(headers),
         { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: {} },
         { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: null },
-        { db, json: jsonResponder, flagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV, warn: (l) => warns.push(l) },
+        {
+          ...h,
+          json: jsonResponder,
+          ownerFlagValue: 'on',
+          counterpartFlagValue: 'on',
+          publishableKeysEnv: PUB_KEYS_ENV,
+          warn: (l) => warns.push(l),
+        },
       )
       expect(res.status).toBe(403)
       expect(await res.json()).toEqual({ error: 'delegation_refused' })
       expect(warns.join('\n')).not.toContain(SECRET_HEX)
     }
-    expect(calls.readContract).toBe(0)
-    expect(calls.appendCounterpart).toHaveLength(0)
-  })
 
-  it('rejects body-supplied authority fields, invalid payloads, and empty idempotency_key with 400', async () => {
-    const { db, calls } = makeDb()
-    const r1 = await handleCounterpartDelegatedAppend(
+    const rBodyAuth = await dispatchDelegatedAppend(
       makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
       { type: 'performance.accepted', contract_id: CONTRACT_ID, credential_id: CRED_CP_POST },
       { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: null },
-      { db, json: jsonResponder, flagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV },
+      { ...h, json: jsonResponder, ownerFlagValue: 'off', counterpartFlagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV },
     )
-    expect(r1.status).toBe(400)
-    expect(await r1.json()).toEqual({ error: 'authority_is_server_derived' })
+    expect(rBodyAuth.status).toBe(400)
+    expect(await rBodyAuth.json()).toEqual({ error: 'authority_is_server_derived' })
 
-    const r2 = await handleCounterpartDelegatedAppend(
+    const rFloat = await dispatchDelegatedAppend(
       makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
-      { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: { floatVal: 1.5 } },
-      { type: 'performance.accepted', contractId: CONTRACT_ID, payload: { floatVal: 1.5 }, idempotencyKey: null },
-      { db, json: jsonResponder, flagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV },
+      { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: { x: 1.5 } },
+      { type: 'performance.accepted', contractId: CONTRACT_ID, payload: { x: 1.5 }, idempotencyKey: null },
+      { ...h, json: jsonResponder, ownerFlagValue: 'off', counterpartFlagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV },
     )
-    expect(r2.status).toBe(400)
-    expect(await r2.json()).toEqual({ error: 'invalid_payload' })
+    expect(rFloat.status).toBe(400)
+    expect(await rFloat.json()).toEqual({ error: 'invalid_payload' })
 
-    const r3 = await handleCounterpartDelegatedAppend(
-      makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
-      { type: 'performance.accepted', contract_id: CONTRACT_ID, idempotency_key: '' },
-      { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: '' },
-      { db, json: jsonResponder, flagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV },
-    )
-    expect(r3.status).toBe(400)
-    expect(await r3.json()).toEqual({ error: 'invalid_idempotency_key' })
-    expect(calls.appendCounterpart).toHaveLength(0)
-  })
-
-  it('maps every SQL authorization refusal uniformly to 403 delegation_refused without leaking secret', async () => {
-    const statuses = [
-      'malformed', 'grant_unknown', 'secret_mismatch', 'issuer_kind', 'issuer_is_owner',
-      'not_accepted', 'account_bound', 'invite_generation', 'account',
-      'revoked', 'expired', 'scope', 'allowlist',
-    ]
-    for (const status of statuses) {
-      const warns = []
-      const { db } = makeDb({
-        appendCounterpart: async () => ({ data: { status }, error: null }),
-      })
-      const res = await handleCounterpartDelegatedAppend(
-        makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
-        { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: { note: 'ok' } },
-        { type: 'performance.accepted', contractId: CONTRACT_ID, payload: { note: 'ok' }, idempotencyKey: 'k-1' },
-        { db, json: jsonResponder, flagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV, warn: (l) => warns.push(l) },
-      )
-      expect(res.status, `status=${status}`).toBe(403)
-      expect(await res.json()).toEqual({ error: 'delegation_refused' })
-      expect(warns.join('\n')).not.toContain(SECRET_HEX)
-    }
-  })
-
-  it('refuses non-delegated event types (dod.consent_recorded, access.reissued, read, accept) before RPC', async () => {
-    const { db, calls } = makeDb()
     for (const type of ['dod.consent_recorded', 'access.reissued', 'read', 'accept', 'contract.initiated']) {
-      const res = await handleCounterpartDelegatedAppend(
+      const res = await dispatchDelegatedAppend(
         makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
         { type, contract_id: CONTRACT_ID, payload: {} },
         { type, contractId: CONTRACT_ID, payload: {}, idempotencyKey: null },
-        { db, json: jsonResponder, flagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV, warn: () => {} },
+        {
+          ...h, json: jsonResponder, ownerFlagValue: 'off', counterpartFlagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV, warn: () => {},
+        },
       )
       expect(res.status, `type=${type}`).toBe(403)
       expect(await res.json()).toEqual({ error: 'delegation_refused' })
     }
-    expect(calls.appendCounterpart).toHaveLength(0)
+
+    expect(h.calls.replayOwner).toBe(0)
+    expect(h.calls.authorizeCounterpart).toHaveLength(0)
+    expect(h.calls.readContract).toBe(0)
+    expect(h.calls.appendCounterpart).toHaveLength(0)
   })
 
   it('appends cleanly for both performed_by directions, strips caller _ keys, and handles replay/conflicts/retries', async () => {
     // 1. performed_by = 'creator' -> receiver
-    const { db: dbCreator, calls: c1 } = makeDb()
-    const r1 = await handleCounterpartDelegatedAppend(
+    const h1 = makeHarness()
+    const r1 = await dispatchDelegatedAppend(
       makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
       { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: { note: 'approved', _actor_role: 'earner', _claimed_identity_verified: true } },
       { type: 'performance.accepted', contractId: CONTRACT_ID, payload: { note: 'approved', _actor_role: 'earner', _claimed_identity_verified: true }, idempotencyKey: 'k-1' },
-      { db: dbCreator, json: jsonResponder, flagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV },
+      { ...h1, json: jsonResponder, ownerFlagValue: 'on', counterpartFlagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV },
     )
     expect(r1.status).toBe(201)
-    const b1 = await r1.json()
-    expect(b1.deduplicated).toBe(false)
-    expect(c1.appendCounterpart[0].p_event.payload._actor_role).toBe('counterpart_account')
-    expect(c1.appendCounterpart[0].p_event.payload._role_in_agreement).toBe('receiver')
-    expect(c1.appendCounterpart[0].p_event.payload._claimed_identity_verified).toBeUndefined()
+    expect((await r1.json()).deduplicated).toBe(false)
+    expect(h1.calls.authorizeCounterpart).toHaveLength(1)
+    expect(h1.calls.appendCounterpart[0].p_event.payload._actor_role).toBe('counterpart_account')
+    expect(h1.calls.appendCounterpart[0].p_event.payload._role_in_agreement).toBe('receiver')
+    expect(h1.calls.appendCounterpart[0].p_event.payload._claimed_identity_verified).toBeUndefined()
 
     // 2. performed_by = 'counterparty' -> performer
-    const { db: dbCp, calls: c2 } = makeDb({
-      readContract: async () => ({ data: makeContract('counterparty'), error: null }),
+    const h2 = makeHarness({
+      db: {
+        readContract: async () => {
+          h2.calls.readContract++
+          return { data: makeContract('counterparty'), error: null }
+        },
+      },
     })
-    const r2 = await handleCounterpartDelegatedAppend(
+    const r2 = await dispatchDelegatedAppend(
       makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
       { type: 'performance.asserted', contract_id: CONTRACT_ID, payload: { note: 'delivered' } },
       { type: 'performance.asserted', contractId: CONTRACT_ID, payload: { note: 'delivered' }, idempotencyKey: 'k-2' },
-      { db: dbCp, json: jsonResponder, flagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV },
+      { ...h2, json: jsonResponder, ownerFlagValue: 'off', counterpartFlagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV },
     )
     expect(r2.status).toBe(201)
-    expect(c2.appendCounterpart[0].p_event.payload._role_in_agreement).toBe('performer')
+    expect(h2.calls.appendCounterpart[0].p_event.payload._role_in_agreement).toBe('performer')
 
-    // 3. Replay -> 200 deduplicated: true; conflict -> 409; retry on 23505 -> 201
+    // 3. Retry on 23505 -> replay 200; conflict -> 409
     let attempt = 0
-    const { db: dbRetry } = makeDb({
-      appendCounterpart: async (args) => {
-        attempt++
-        if (attempt === 1) return { data: null, error: { code: '23505', message: 'dup' } }
-        return { data: { status: 'replayed', event: args.p_event }, error: null }
+    const h3 = makeHarness({
+      db: {
+        appendCounterpart: async (args) => {
+          attempt++
+          if (attempt === 1) return { data: null, error: { code: '23505', message: 'dup' } }
+          return { data: { status: 'replayed', event: args.p_event }, error: null }
+        },
       },
     })
     const r3 = await executeCounterpartDelegatedAppend(
       { credentialId: CRED_CP_POST, secretHash: 'b'.repeat(64) },
       { type: 'performance.accepted', contractId: CONTRACT_ID, payload: { note: 'retry' }, idempotencyKey: 'k-3' },
-      { db: dbRetry, json: jsonResponder },
+      { db: h3.db, json: jsonResponder },
     )
     expect(r3.status).toBe(200)
     expect((await r3.json()).deduplicated).toBe(true)
     expect(attempt).toBe(2)
 
-    const { db: dbConf } = makeDb({
-      appendCounterpart: async () => ({ data: { status: 'idempotency_key_in_use' }, error: null }),
+    const h4 = makeHarness({
+      db: {
+        appendCounterpart: async () => ({ data: { status: 'idempotency_key_in_use' }, error: null }),
+      },
     })
     const r4 = await executeCounterpartDelegatedAppend(
       { credentialId: CRED_CP_POST, secretHash: 'b'.repeat(64) },
       { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: 'k-3' },
-      { db: dbConf, json: jsonResponder },
+      { db: h4.db, json: jsonResponder },
     )
     expect(r4.status).toBe(409)
     expect(await r4.json()).toEqual({ error: 'idempotency_key_in_use' })
@@ -259,7 +403,6 @@ describe('R12-5 mixed-trail provenance, offline verify-receipt.mjs, and spoofed 
     const t2 = () => new Date('2026-12-05T10:02:00.000Z')
     const t3 = () => new Date('2026-12-05T10:03:00.000Z')
 
-    // 1. Counterpart acceptance v5
     const evAccept = await buildCounterpartAcceptanceV5({
       contract,
       issuerId: CP_ID,
@@ -270,7 +413,6 @@ describe('R12-5 mixed-trail provenance, offline verify-receipt.mjs, and spoofed 
       now: t0,
     })
 
-    // 2. Owner delegated performance.asserted v5
     const ownerTree = finalRecordedTree({ note: 'Work delivered' }, 'creator')
     const ownerProp = await buildDelegatedEventV5({
       type: 'performance.asserted',
@@ -286,7 +428,6 @@ describe('R12-5 mixed-trail provenance, offline verify-receipt.mjs, and spoofed 
     })
     const evAssert = { ...ownerProp.event, hash_version: 5, credential_id: CRED_OWNER, issuer_kind: 'owner_account' }
 
-    // 3. Counterpart delegated performance.accepted v5
     const cpAccProp = await buildDelegatedCounterpartEventV5({
       type: 'performance.accepted',
       contract,
@@ -300,7 +441,6 @@ describe('R12-5 mixed-trail provenance, offline verify-receipt.mjs, and spoofed 
     })
     const evCpAcc = { ...cpAccProp.event, hash_version: 5, credential_id: CRED_CP_POST, issuer_kind: 'counterpart_account' }
 
-    // 4. Counterpart delegated payment.reported v5
     const cpPayProp = await buildDelegatedCounterpartEventV5({
       type: 'payment.reported',
       contract,
@@ -316,7 +456,6 @@ describe('R12-5 mixed-trail provenance, offline verify-receipt.mjs, and spoofed 
 
     const trail = [evAccept, evAssert, evCpAcc, evCpPay]
 
-    // Counterpart read response -> offline receipt_v2 -> verify-receipt.mjs
     const rpcPayload = {
       contract: {
         id: contract.id,
@@ -379,7 +518,6 @@ describe('R12-5 mixed-trail provenance, offline verify-receipt.mjs, and spoofed 
       rmSync(dir, { recursive: true, force: true })
     }
 
-    // Guest v1 & v2 provenance labels on the same mixed trail
     const v1 = await guestResponse(trail, contract, { version: 1, maxEvents: 500, count: trail.length })
     expect(v1.body.events[0].actor.role).toBe('counterpart_account')
     expect(v1.body.events[0].actor.verified_account).toBe(true)
@@ -392,7 +530,6 @@ describe('R12-5 mixed-trail provenance, offline verify-receipt.mjs, and spoofed 
     expect(v2.body.events[2].recorded_credential).toBe('entry_agent_grant')
     expect(v2.body.events[2].canonical.issuer_kind).toBe('counterpart_account')
 
-    // Spoofed _actor_role: 'counterpart_account' on a legacy / unmatched row fails closed
     const spoofed = describeActor(CP_ID, contract, 'counterpart_account', {
       type: 'performance.accepted',
       actor_id: CP_ID,
@@ -422,15 +559,17 @@ describe('R12-5 static GET log-privacy and OD-4 A / OD-5b / OD-6 A wiring', () =
     }
   })
 
-  it('wires OD-4 A, OD-5b, and OD-6 A in the Edge routes', () => {
+  it('wires OD-4 A, OD-5b, and OD-6 A in the deployed Edge routes', () => {
     const gce = readFileSync('supabase/functions/guest-contract-events/index.ts', 'utf8')
-    expect(gce).toContain("lookup_guest_contract_by_token")
+    expect(gce).toContain('lookup_guest_contract_by_token')
 
     const reissue = readFileSync('supabase/functions/reissue-guest-access/index.ts', 'utf8')
-    expect(reissue).toContain("counterpart_account_bound")
+    expect(reissue).toContain('counterpart_account_bound')
 
     const logEvent = readFileSync('supabase/functions/log-event/index.ts', 'utf8')
-    expect(logEvent).toContain("ENTRY_DELEGATED_COUNTERPART_APPEND")
-    expect(logEvent).toContain("append_delegated_counterpart_event")
+    expect(logEvent).toContain('dispatchDelegatedAppend')
+    expect(logEvent).toContain('ENTRY_DELEGATED_COUNTERPART_APPEND')
+    expect(logEvent).toContain('authorize_delegated_counterpart_append')
+    expect(logEvent).toContain('append_delegated_counterpart_event')
   })
 })

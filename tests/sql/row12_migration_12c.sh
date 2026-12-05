@@ -139,12 +139,44 @@ assert_eq "lookup_null_token_null" "$(q "select public.lookup_guest_contract_by_
 assert_eq "lookup_new_token_id" "$(q "select public.lookup_guest_contract_by_token('$tok_new'::uuid)->>'id'")" "$c_gst"
 assert_eq "lookup_exact_14_keys_no_secrets" "$(q "select (select array_agg(k order by k) from jsonb_object_keys(public.lookup_guest_contract_by_token('$tok_new'::uuid)) k) = array['amount_jpy','amount_minor','counterpart_account_id','currency','deadline','dod','earner_display_name','earner_user_id','guest_access_token_expires_at','hirer_email','id','performed_by','project_name','state']")" "t"
 
-# 6. Privilege checks
+# 6. Pre-proposal authorization RPC (`authorize_delegated_counterpart_append`)
+g_cp=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01
+h_cp=$(printf '1%.0s' {1..64})
+g_own=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02
+h_own=$(printf '2%.0s' {1..64})
+g_rev=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb03
+h_rev=$(printf '3%.0s' {1..64})
+psql_pg > /dev/null <<SQL
+insert into public.entry_agent_credentials (id, contract_id, issuer_id, issuer_kind, secret_hash, invite_hash, scopes, expires_at, revoked_at) values
+  ('$g_cp',  '$c_cp', '$cp1',   'counterpart_account', '$h_cp',  null, array['performance.accepted','performance.asserted'], clock_timestamp() + interval '1 hour', null),
+  ('$g_own', '$c_cp', '$owner', 'owner_account',       '$h_own', null, array['performance.accepted'], clock_timestamp() + interval '1 hour', null),
+  ('$g_rev', '$c_cp', '$cp1',   'counterpart_account', '$h_rev', null, array['performance.accepted'], clock_timestamp() + interval '1 hour', clock_timestamp());
+SQL
+
+assert_eq "auth_cp_gate_closed" "$(q "select public.authorize_delegated_counterpart_append('$c_cp', '$g_cp', '$h_cp', 'performance.accepted')->>'status'")" "gate_closed"
+q "update private.v5_write_gate set open = true;" >/dev/null
+assert_eq "auth_cp_ok_creator_deal" "$(q "select public.authorize_delegated_counterpart_append('$c_cp', '$g_cp', '$h_cp', 'performance.accepted')->>'status'")" "authorized"
+assert_eq "auth_cp_wrong_party_creator_deal" "$(q "select public.authorize_delegated_counterpart_append('$c_cp', '$g_cp', '$h_cp', 'performance.asserted')->>'status'")" "wrong_party_for_event_type"
+assert_eq "auth_cp_refuses_owner_grant" "$(q "select public.authorize_delegated_counterpart_append('$c_cp', '$g_own', '$h_own', 'performance.accepted')->>'status'")" "issuer_kind"
+assert_eq "auth_cp_refuses_revoked_grant" "$(q "select public.authorize_delegated_counterpart_append('$c_cp', '$g_rev', '$h_rev', 'performance.accepted')->>'status'")" "revoked"
+auth_rr_err=$(psql_pg <<SQL 2>&1 || true
+begin isolation level repeatable read;
+select public.authorize_delegated_counterpart_append('$c_cp', '$g_cp', '$h_cp', 'performance.accepted');
+rollback;
+SQL
+)
+echo "$auth_rr_err" | grep -q "READ COMMITTED" || fail "auth_cp_repeatable_read: $auth_rr_err"
+echo "PASS [auth_cp_repeatable_read]: rejected non-READ COMMITTED"
+
+# 7. Privilege checks
 assert_eq "reissue_anon_denied" "$(q "select has_function_privilege('anon', 'public.reissue_guest_access(uuid,uuid,text,timestamptz,text,jsonb)', 'EXECUTE')")" "f"
 assert_eq "reissue_authenticated_denied" "$(q "select has_function_privilege('authenticated', 'public.reissue_guest_access(uuid,uuid,text,timestamptz,text,jsonb)', 'EXECUTE')")" "f"
 assert_eq "reissue_service_role_allowed" "$(q "select has_function_privilege('service_role', 'public.reissue_guest_access(uuid,uuid,text,timestamptz,text,jsonb)', 'EXECUTE')")" "t"
 assert_eq "lookup_anon_denied" "$(q "select has_function_privilege('anon', 'public.lookup_guest_contract_by_token(uuid)', 'EXECUTE')")" "f"
 assert_eq "lookup_authenticated_denied" "$(q "select has_function_privilege('authenticated', 'public.lookup_guest_contract_by_token(uuid)', 'EXECUTE')")" "f"
 assert_eq "lookup_service_role_allowed" "$(q "select has_function_privilege('service_role', 'public.lookup_guest_contract_by_token(uuid)', 'EXECUTE')")" "t"
+assert_eq "auth_cp_anon_denied" "$(q "select has_function_privilege('anon', 'public.authorize_delegated_counterpart_append(uuid,uuid,text,text)', 'EXECUTE')")" "f"
+assert_eq "auth_cp_authenticated_denied" "$(q "select has_function_privilege('authenticated', 'public.authorize_delegated_counterpart_append(uuid,uuid,text,text)', 'EXECUTE')")" "f"
+assert_eq "auth_cp_service_role_allowed" "$(q "select has_function_privilege('service_role', 'public.authorize_delegated_counterpart_append(uuid,uuid,text,text)', 'EXECUTE')")" "t"
 
 echo "=== ALL R12-5 MIGRATION 12c SQL TESTS PASSED ==="
