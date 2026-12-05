@@ -1,15 +1,16 @@
 # HANDOFF
 
-Last updated: **2026-12-05** (T396). Current state:
+Last updated: **2026-12-05** (through T400/T299). Current state:
 - **M2 is MET** (2026-12-04). **Row 10 is complete on production** (E4 live; 8b PASS). Rollback target (flagless) `dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`, only with Kenji's OK.
 - **Row 11 (counterpart one-shot accept): release NO-GO.**
-  - **Local status:** R11-1..R11-6 done locally, unpushed (local commits ahead of origin; latest recorded HEAD `99b1d94` before T396).
+  - **Local status:** R11-1..R11-6 done locally, unpushed (local commits ahead of origin; local HEAD at this check: `39a1a9e`).
   - **Hosted E2E normal acceptance PASS once** (2026-12-05, `r11-6-normal-02`): one ordinary acceptance, offline receipt VERIFIED, then the gate was closed, the flag removed and the grant revoked (readback vs `B2`).
   - **Positive log audit PASS within the runner window only** (`scope=supplied_window_only`, sources 4/4, `anchor=unverified_window_match`, join verified, findings none).
+  - **Wider fixture-window privacy scan PASS** (Dec 5, 13:04 ET, as recorded below); limited to the supplied window, not hosted R3 or run-bound 201 evidence.
+  - **Local T400/T299 review GO** at `965c971`; hosted evidence remains unverified.
   - **Remaining for sign-off** (see `.ada/row11-signoff-gaps.md`):
-    - a run-bound 201;
+    - hosted evidence of a run-bound 201;
     - **formal R3** as defined in `docs/plans/row11-r11-6-e2e.md` §10c, which is not waived and not substituted by the runner-window check;
-    - the wider fixture window (`14:28:40Z`–`14:37:06Z`), not yet scanned. Log retention is assumed ~1 day (unverified), so the earliest of that window may age out around **2026-12-06 09:28 AM ET**;
     - cleanup of the earlier fixtures (rerun-01, Run 1).
 - **Row 12:** prep note only (`.ada/agy-row12-prep-note.md`); implementation waits for Row 11 sign-off.
 
@@ -1614,3 +1615,4 @@ TASK: 400 | STATE: REVIEW | OWNER: Codex | NEXT_ACTION: diff-only re-review (.ad
 
 TASK: 400 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the local harness verdict in .ada/codex-report-299.md | EVIDENCE: 965c971 GO, R3 binds 201 conditional on hosted marker preservation and join, 271/271 offline tests and lint pass | BLOCKER: none for local review; hosted evidence unverified | TURN: 2/3
 TASK: 400 | STATE: DONE | OWNER: Claude | NEXT_ACTION: | EVIDENCE: Codex T299 GO at `965c971` (R3 binds 201: yes, given hosted preservation of the accept marker; .ada/codex-report-299.md); plan pins `863c97e`; R3 card updated (.ada/r3-hosted-runbook.md: executor agy 1.3, harness pin 965c971, both --check-logs lines required); 271/271 tests across six files (not 273: the T298 regressions are cases inside an existing test); 2 review rounds | BLOCKER: none — R3 still needs Kenji's 🔑 OKs (R2 create-deal, mint-grant service_role, R3) | TURN: 2/3
+TASK: 401 | STATE: DONE | OWNER: Claude | NEXT_ACTION: | EVIDENCE: scripts/agents/ua-preservation-check.mjs on normal-02 bundles: ua_value_preserved: unknown (runner set/recorded no UA); side evidence: the single route 201's logged UA (len 4) equals this Node's default fetch UA observed on loopback (2/6 runner-window rows, 6/10 wide rows carry it) → hosted passed a client UA through unaltered; a long custom marker is not yet shown | BLOCKER: none | TURN: 1/1
