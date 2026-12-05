@@ -377,14 +377,43 @@ function scanPrivacy({ rows, sourcesChecked, grant, grantId, invite, address, gu
 export const WINDOW_SCOPE = 'explicit_window_privacy_only'
 
 /**
+ * Coverage floors: the bundle must hold at least `floors[source]` rows whose
+ * timestamp lies in [fromMs, toMs) — the exact window the floors were recorded
+ * over. This is what catches rows lost to retention, which a present-day
+ * count(*) cannot: it agrees with whatever remains. Meeting a floor is a lower
+ * bound only; it does not prove the rows are the same rows. Returns labels:
+ * [] when every floor is met, else coverage_deficit:<source> /
+ * baseline_inapplicable.
+ */
+export function coverageLabels({ rows, sourcesChecked, coverage, window }) {
+  const ok = coverage && Number.isFinite(coverage.fromMs) && Number.isFinite(coverage.toMs) && coverage.fromMs < coverage.toMs
+    && coverage.fromMs >= window.fromMs && coverage.toMs <= window.toMs
+    && coverage.floors && typeof coverage.floors === 'object'
+    && REQUIRED_LOG_SOURCES.every(s => Number.isSafeInteger(coverage.floors[s]) && coverage.floors[s] >= 0)
+    && Object.keys(coverage.floors).length === REQUIRED_LOG_SOURCES.length
+  if (!ok) return ['baseline_inapplicable']
+  const labels = []
+  for (const name of REQUIRED_LOG_SOURCES) {
+    if (!sourcesChecked.includes(name)) { labels.push(`coverage_unverified:${name}`); continue }
+    const inside = rows[name].filter(e => { const t = tsMs(e); return t !== null && t >= coverage.fromMs && t < coverage.toMs }).length
+    if (inside < coverage.floors[name]) labels.push(`coverage_deficit:${name}`)
+  }
+  return labels
+}
+
+/**
  * Privacy-only audit over an EXPLICIT window (e.g. the whole fixture window of
  * a run, wider than the runner window). Same provenance and exact-value rules
  * as auditAcceptLogs, plus sha256(invite) as a needle; no anchor and no join
  * are attempted, so a pass says nothing about which request did what. The
- * caller supplies a validated `window` ({ fromMs, toMs }); see
- * accept-log-intake.mjs wideWindow(). Returns category labels only.
+ * caller supplies a validated `window` ({ fromMs, toMs }; see
+ * accept-log-intake.mjs wideWindow()) and a `coverage` baseline
+ * ({ fromMs, toMs, floors }) recorded independently for that run.
+ * verdict: FAIL on any finding (a leak or bad provenance); else UNVERIFIABLE
+ * when coverage is not shown (deficit, or no applicable baseline); else PASS.
+ * Returns category labels only.
  */
-export function auditWindowPrivacy({ dir: given, logs, window, nowMs = Date.now() }) {
+export function auditWindowPrivacy({ dir: given, logs, window, coverage = null, nowMs = Date.now() }) {
   if (!given) throw new ClientError('TF_CHANNEL_DIR is not set')
   const dir = assertPrivateDir(given)
   if (!window || !Number.isFinite(window.fromMs) || !Number.isFinite(window.toMs) || window.fromMs >= window.toMs) {
@@ -401,7 +430,9 @@ export function auditWindowPrivacy({ dir: given, logs, window, nowMs = Date.now(
     scanPrivacy({ rows, sourcesChecked, grant, grantId, invite: cfg.invite_token, address, guestTokens, add,
       extraNeedles: [['invite_sha256', sha256Hex(cfg.invite_token)]] })
   }
-  return { ok: findings.length === 0, scope: WINDOW_SCOPE, sourcesChecked, findings }
+  const coverageFindings = valid ? coverageLabels({ rows, sourcesChecked, coverage, window }) : ['coverage_unverified:bundle']
+  const verdict = findings.length ? 'FAIL' : coverageFindings.length ? 'UNVERIFIABLE' : 'PASS'
+  return { ok: verdict === 'PASS', verdict, scope: WINDOW_SCOPE, sourcesChecked, findings, coverage: coverageFindings }
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {

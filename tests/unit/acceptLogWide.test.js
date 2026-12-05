@@ -7,7 +7,7 @@ import path from 'node:path'
 import { fetchSources } from '../../scripts/agents/accept-log-fetch.mjs'
 import { assembleBundle, wideWindow, WIDE_CAPTURE_DIR, WIDE_BUNDLE_FILE, BUNDLE_FILE } from '../../scripts/agents/accept-log-intake.mjs'
 import { auditWindowPrivacy, ROUTE_PATH, REQUIRED_LOG_SOURCES, WINDOW_SCOPE } from '../../scripts/agents/accept-log-audit.mjs'
-import { runWideAudit, NOT_GATE_EVIDENCE } from '../../scripts/agents/accept-log-wide-audit.mjs'
+import { runWideAudit, parseFloors, NOT_GATE_EVIDENCE } from '../../scripts/agents/accept-log-wide-audit.mjs'
 import { ClientError } from '../../scripts/lib/delegatedClient.mjs'
 
 // The explicit-window privacy-only scan, offline: fetch is mocked with real
@@ -76,7 +76,9 @@ const fetchWide = (rows = clean, over = {}) => {
   return fetchSources({ dir, token: TOKEN, fetchImpl: api.fetchImpl, now: () => NOW, window: win(), captureName: WIDE_CAPTURE_DIR }).then(r => ({ ...api, results: r }))
 }
 const intakeWide = () => assembleBundle({ dir, nowMs: NOW, window: win(), captureName: WIDE_CAPTURE_DIR, bundleName: WIDE_BUNDLE_FILE })
-const auditWide = () => runWideAudit({ dir, fromIso: WIDE_FROM, toIso: WIDE_TO, nowMs: NOW })
+// Floors recorded for exactly [WIDE_FROM, WIDE_TO) in this invented run (edge 2, function_edge 1, function 1, postgres 1).
+const FLOORS = 'edge_logs=2,function_edge_logs=1,function_logs=1,postgres_logs=1'
+const auditWide = (floorsText = FLOORS) => runWideAudit({ dir, fromIso: WIDE_FROM, toIso: WIDE_TO, floorsText, nowMs: NOW })
 const withRow = (source, row) => ({ ...clean, [source]: [...clean[source], row] })
 
 describe('explicit-window privacy-only scan (invented data, offline)', () => {
@@ -124,7 +126,7 @@ describe('explicit-window privacy-only scan (invented data, offline)', () => {
     await fetchWide()
     intakeWide()
     const r = auditWide()
-    expect(r).toEqual({ ok: true, scope: WINDOW_SCOPE, sourcesChecked: [...REQUIRED_LOG_SOURCES], findings: [] })
+    expect(r).toEqual({ ok: true, verdict: 'PASS', scope: WINDOW_SCOPE, sourcesChecked: [...REQUIRED_LOG_SOURCES], findings: [], coverage: [] })
   })
 
   // Leaks at fixture time, OUTSIDE the runner window: exactly what this scan adds.
@@ -144,6 +146,83 @@ describe('explicit-window privacy-only scan (invented data, offline)', () => {
     expect(r.findings).toContain(label)
     const shown = JSON.stringify(r)
     for (const v of [SECRET, INVITE, ADDRESS, sha(SECRET), sha(INVITE)]) expect(shown).not.toContain(v)
+  })
+
+  // ── T398: historical coverage (retention loss cannot hide behind a matching present-day count) ──
+  const emptyAll = Object.fromEntries(REQUIRED_LOG_SOURCES.map(s => [s, []]))
+  it('an aged-out window (every source empty, counts matching) is UNVERIFIABLE, never PASS', async () => {
+    const { results } = await fetchWide(emptyAll)
+    expect(results.map(r => r.label)).toEqual(['ok', 'ok', 'ok', 'ok']) // count(*) agrees with what remains
+    expect(intakeWide()).toMatchObject({ ok: true })
+    const r = auditWide()
+    expect(r).toMatchObject({ ok: false, verdict: 'UNVERIFIABLE', findings: [] })
+    expect(r.coverage).toEqual(REQUIRED_LOG_SOURCES.map(s => `coverage_deficit:${s}`))
+  })
+
+  it('a short source (one fixture-time row aged out, count matching) is UNVERIFIABLE for that source only', async () => {
+    await fetchWide({ ...clean, edge_logs: clean.edge_logs.slice(1) })
+    intakeWide()
+    expect(auditWide()).toMatchObject({ ok: false, verdict: 'UNVERIFIABLE', coverage: ['coverage_deficit:edge_logs'] })
+  })
+
+  it('a complete supplied bundle meets the floors and PASSes', async () => {
+    await fetchWide()
+    intakeWide()
+    expect(auditWide()).toMatchObject({ ok: true, verdict: 'PASS', coverage: [] })
+  })
+
+  it('counts only rows inside the exact baseline window, not the widened margin', async () => {
+    // Baseline window [12:57:00, WIDE_TO): the captures cover it, but the edge row at 12:56:10 lies outside it.
+    const narrow = { fromIso: '2026-12-05T12:57:00Z', toIso: WIDE_TO }
+    await fetchWide()
+    intakeWide()
+    const r = runWideAudit({ dir, fromIso: narrow.fromIso, toIso: narrow.toIso, floorsText: FLOORS, nowMs: NOW })
+    // Only 1 of the 2 required edge rows lies inside the baseline window.
+    expect(r).toMatchObject({ ok: false, verdict: 'UNVERIFIABLE', coverage: ['coverage_deficit:edge_logs'] })
+  })
+
+  it('checks the actual bundle even when captures already existed (reused short capture)', async () => {
+    await fetchWide({ ...clean, function_logs: [] })
+    // A rerun skips existing captures; the floor check reads the bundle, so the gap stays visible.
+    const { results } = await fetchWide()
+    expect(results.map(r => r.label)).toEqual(['exists', 'exists', 'exists', 'exists'])
+    intakeWide()
+    expect(auditWide()).toMatchObject({ ok: false, verdict: 'UNVERIFIABLE', coverage: ['coverage_deficit:function_logs'] })
+  })
+
+  it.each([
+    ['no floors', null],
+    ['a malformed floor list', 'edge_logs=two'],
+    ['a missing source', 'edge_logs=2,function_edge_logs=1,function_logs=1'],
+    ['an unknown source', 'edge_logs=2,function_edge_logs=1,function_logs=1,auth_logs=1'],
+    ['a duplicated source', 'edge_logs=2,edge_logs=2,function_logs=1,postgres_logs=1'],
+  ])('an inapplicable baseline (%s) is UNVERIFIABLE, never PASS', async (_l, floorsText) => {
+    await fetchWide()
+    intakeWide()
+    expect(auditWide(floorsText)).toMatchObject({ ok: false, verdict: 'UNVERIFIABLE', coverage: ['baseline_inapplicable'] })
+  })
+
+  it('a privacy finding is FAIL even when coverage is also short', async () => {
+    await fetchWide({ ...clean, function_logs: [], postgres_logs: [{ id: 'leak', source: 'postgres_logs', timestamp: naive('2026-12-05T12:58:00Z'), event_message: `invite ${INVITE}` }] })
+    intakeWide()
+    expect(auditWide()).toMatchObject({ ok: false, verdict: 'FAIL', findings: ['invite_token'], coverage: ['coverage_deficit:function_logs'] })
+  })
+
+  it('parseFloors accepts exactly the four sources with integer counts', () => {
+    expect(parseFloors('edge_logs=8,function_edge_logs=2,function_logs=4,postgres_logs=4')).toEqual({ edge_logs: 8, function_edge_logs: 2, function_logs: 4, postgres_logs: 4 })
+    for (const bad of ['', 'edge_logs=8', 'edge_logs=-1,function_edge_logs=2,function_logs=4,postgres_logs=4', 'edge_logs=8 ,function_edge_logs=2,function_logs=4,postgres_logs=4']) {
+      expect(parseFloors(bad)).toBeNull()
+    }
+  })
+
+  it('the wide-audit CLI prints UNVERIFIABLE with coverage labels and exits 1 on an aged-out window', async () => {
+    await fetchWide(emptyAll)
+    intakeWide()
+    const script = path.resolve('scripts/agents/accept-log-wide-audit.mjs')
+    let e
+    try { execFileSync(process.execPath, [script, '--wide', WIDE_FROM, WIDE_TO, '--floor', FLOORS], { env: { PATH: process.env.PATH, TF_CHANNEL_DIR: dir }, stdio: 'pipe' }) } catch (err) { e = err }
+    expect(e?.status).toBe(1)
+    expect(String(e.stdout)).toContain('logs (wide): UNVERIFIABLE (scope=explicit_window_privacy_only, sources=4/4, findings=none, coverage=coverage_deficit:edge_logs,coverage_deficit:function_edge_logs,coverage_deficit:function_logs,coverage_deficit:postgres_logs)')
   })
 
   // Intake v3 completeness and fail-closed rules still hold in the wide path.
@@ -190,17 +269,19 @@ describe('explicit-window privacy-only scan (invented data, offline)', () => {
     const script = path.resolve('scripts/agents/accept-log-wide-audit.mjs')
     const env = { PATH: process.env.PATH, TF_CHANNEL_DIR: dir }
     let e
-    try { execFileSync(process.execPath, [script, '--wide', WIDE_FROM, WIDE_TO], { env, stdio: 'pipe' }) } catch (err) { e = err }
+    try { execFileSync(process.execPath, [script, '--wide', WIDE_FROM, WIDE_TO, '--floor', FLOORS], { env, stdio: 'pipe' }) } catch (err) { e = err }
     // The CLI uses the real clock, which is after the invented fetch time, so provenance holds.
     expect(e?.status).toBe(1)
     const out = String(e.stdout) + String(e.stderr)
     expect(out).toContain(NOT_GATE_EVIDENCE)
-    expect(out).toContain('logs (wide): FAIL (scope=explicit_window_privacy_only, sources=4/4, findings=invite_token)')
+    expect(out).toContain('logs (wide): FAIL (scope=explicit_window_privacy_only, sources=4/4, findings=invite_token, coverage=floors_met)')
     for (const v of [SECRET, INVITE, ADDRESS]) expect(out).not.toContain(v)
-    let bad
-    try { execFileSync(process.execPath, [script], { env, stdio: 'pipe' }) } catch (err) { bad = err }
-    expect(bad?.status).toBe(1)
-    expect(String(bad.stderr)).toContain('usage')
+    for (const args of [[], ['--wide', WIDE_FROM, WIDE_TO]]) {
+      let bad
+      try { execFileSync(process.execPath, [script, ...args], { env, stdio: 'pipe' }) } catch (err) { bad = err }
+      expect(bad?.status).toBe(1)
+      expect(String(bad.stderr)).toContain('usage')
+    }
   })
 
   it('the fetch CLI validates --wide before reading any credential (no capture dir, no reader run)', () => {
