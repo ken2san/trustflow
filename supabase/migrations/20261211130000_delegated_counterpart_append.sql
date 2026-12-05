@@ -154,7 +154,8 @@ declare
   v_prev text;
   v_existing public.events%rowtype;
   v_last_at timestamptz;
-  v_accepted_version jsonb;
+  v_accepted_agreement jsonb;
+  v_accepted_agreement_hash text;
   v_row public.events%rowtype;
   v_key text := p_event->>'idempotency_key';
 begin
@@ -285,11 +286,14 @@ begin
     return jsonb_build_object('status', 'binding_mismatch');
   end if;
 
-  select e.payload->'_agreement'->'snapshot_version' into v_accepted_version
+  select e.payload->'_agreement', e.agreement_hash
+    into v_accepted_agreement, v_accepted_agreement_hash
     from public.events e
    where e.contract_id = c.id::text and e.type = 'dod.consent_recorded'
    order by e.created_at asc, e.id asc limit 1;
-  if v_accepted_version is distinct from '1'::jsonb then
+  if v_accepted_agreement is null
+     or jsonb_typeof(v_accepted_agreement) <> 'object'
+     or v_accepted_agreement->'snapshot_version' is distinct from '1'::jsonb then
     return jsonb_build_object('status', 'agreement_unavailable');
   end if;
   if p_hashed_inputs->'agreement' is distinct from jsonb_build_object(
@@ -306,6 +310,12 @@ begin
   if encode(pg_catalog.sha256(pg_catalog.convert_to(private.stable_stringify(p_hashed_inputs->'agreement'), 'UTF8')), 'hex')
      is distinct from p_event->>'agreement_hash' then
     return jsonb_build_object('status', 'binding_mismatch');
+  end if;
+  if encode(pg_catalog.sha256(pg_catalog.convert_to(private.stable_stringify(v_accepted_agreement), 'UTF8')), 'hex')
+     is distinct from p_event->>'agreement_hash'
+     or (v_accepted_agreement_hash is not null
+         and v_accepted_agreement_hash is distinct from p_event->>'agreement_hash') then
+    return jsonb_build_object('status', 'agreement_unavailable');
   end if;
 
   if encode(pg_catalog.sha256(pg_catalog.convert_to(private.v5_outer_canonical(

@@ -7,10 +7,12 @@ cd "$(dirname "$0")/../.."
 container="${TF_FIXTURE_CONTAINER:-trustflow-localdb}"
 run="$$_$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
 db="trustflow_cpappend_${run}"
-dump="/tmp/${db}.dump"
+dump_dir="/tmp/${db}"
+dump="${dump_dir}/schema.dump"
+dump_list="${dump_dir}/schema.dump.list"
 work="$(mktemp -d "${TMPDIR:-/tmp}/trustflowcpappend.XXXXXX")"
 created_db=0
-created_dump=0
+created_dump_dir=0
 bg_pids=()
 cleanup() {
   local p
@@ -21,8 +23,8 @@ cleanup() {
   if [[ $created_db == 1 ]]; then
     docker exec "$container" dropdb -U supabase_admin --if-exists --force "$db" >/dev/null 2>&1 || echo "Could not drop disposable database $db" >&2
   fi
-  if [[ $created_dump == 1 ]]; then
-    docker exec "$container" rm -f "$dump" "$dump.list" || echo "Could not remove $dump in the container" >&2
+  if [[ $created_dump_dir == 1 ]]; then
+    docker exec "$container" rm -rf "$dump_dir" || echo "Could not remove $dump_dir in the container" >&2
   fi
   [[ -n "$work" && -d "$work" && "$work" == */trustflowcpappend.* ]] && rm -rf "$work"
 }
@@ -64,9 +66,9 @@ assert_eq() {
   || fail "fixture: $db already exists (not ours; not touched)"
 docker exec "$container" createdb -U supabase_admin -O postgres "$db"
 created_db=1
-docker exec "$container" test ! -e "$dump" || fail "fixture: $dump already exists in the container (not ours)"
+docker exec "$container" mkdir "$dump_dir" || fail "fixture: $dump_dir already exists in the container (not ours)"
+created_dump_dir=1
 docker exec "$container" pg_dump -U supabase_admin -d postgres --schema-only -Fc -f "$dump"
-created_dump=1
 docker exec "$container" pg_restore -l "$dump" > "$work/toc.full"
 reviewed='ensure_rls
 issue_graphql_placeholder
@@ -80,8 +82,8 @@ if [[ "$(cat "$work/excluded")" != "$reviewed" ]]; then
   fail "fixture: event triggers differ from the reviewed set"
 fi
 awk '!($4 == "EVENT" && $5 == "TRIGGER")' "$work/toc.full" > "$work/toc.list"
-docker cp "$work/toc.list" "$container:$dump.list"
-docker exec "$container" pg_restore -U supabase_admin -d "$db" --exit-on-error -L "$dump.list" "$dump" >/dev/null
+docker cp "$work/toc.list" "$container:$dump_list"
+docker exec "$container" pg_restore -U supabase_admin -d "$db" --exit-on-error -L "$dump_list" "$dump" >/dev/null
 
 echo "fixture: applying migrations through 20261211130000_delegated_counterpart_append"
 for m in 20261118214020_entry_agent_credentials \
@@ -190,12 +192,42 @@ insert into public.entry_agent_credentials (id, contract_id, issuer_id, issuer_k
   ('$g_unacc',   '$c_pre',     '$cp1',   'counterpart_account', '$h_unacc',   null,            array['performance.accepted'], clock_timestamp() + interval '1 hour', null),
   ('$g_gst',     '$c_gst',     '$cp1',   'counterpart_account', '$h_gst',     null,            array['performance.accepted'], clock_timestamp() + interval '1 hour', null);
 
--- Seed one acceptance event per accepted deal so snapshot_version = 1 is established
+-- Seed coherent acceptance events with full immutable _agreement snapshots and real agreement_hash
 alter table public.events disable trigger user;
+with snaps as (
+  select
+    c.id::text as contract_id,
+    case when c.id = '$c_creator'::uuid then '$g_ok1'::uuid else '$g_cp_perf'::uuid end as cred_id,
+    jsonb_build_object(
+      'snapshot_version', 1,
+      'project_name', c.project_name,
+      'dod', coalesce(c.dod, '[]'::jsonb),
+      'amount', coalesce(c.amount_minor, c.amount_jpy),
+      'currency', c.currency,
+      'deadline', c.deadline,
+      'performed_by', coalesce(c.performed_by, 'creator'),
+      'offered_by', c.earner_display_name
+    ) as agr
+  from public.contracts c
+  where c.id in ('$c_creator'::uuid, '$c_cp'::uuid)
+)
 insert into public.events (id, type, contract_id, actor_id, payload, created_at, event_hash, prev_event_hash, hash_version, payload_hash, dod_hash, agreement_hash, credential_id, issuer_kind)
-values
-  (gen_random_uuid(), 'dod.consent_recorded', '$c_creator', '$cp1', '{"_agreement":{"snapshot_version":1}}'::jsonb, '2026-12-05T10:00:00Z', repeat('1', 64), 'GENESIS', 5, repeat('2', 64), repeat('3', 64), repeat('4', 64), '$g_ok1', 'counterpart_account'),
-  (gen_random_uuid(), 'dod.consent_recorded', '$c_cp',      '$cp1', '{"_agreement":{"snapshot_version":1}}'::jsonb, '2026-12-05T10:00:00Z', repeat('1', 64), 'GENESIS', 5, repeat('2', 64), repeat('3', 64), repeat('4', 64), '$g_cp_perf', 'counterpart_account');
+select
+  gen_random_uuid(),
+  'dod.consent_recorded',
+  s.contract_id,
+  '$cp1',
+  jsonb_build_object('_agreement', s.agr),
+  '2026-12-05T10:00:00Z',
+  repeat('1', 64),
+  'GENESIS',
+  5,
+  encode(pg_catalog.sha256(pg_catalog.convert_to(private.stable_stringify(jsonb_build_object('_agreement', s.agr)), 'UTF8')), 'hex'),
+  encode(pg_catalog.sha256(pg_catalog.convert_to(private.stable_stringify('["Deliver work"]'::jsonb), 'UTF8')), 'hex'),
+  encode(pg_catalog.sha256(pg_catalog.convert_to(private.stable_stringify(s.agr), 'UTF8')), 'hex'),
+  s.cred_id,
+  'counterpart_account'
+from snaps s;
 alter table public.events enable trigger user;
 SQL
 
@@ -242,6 +274,7 @@ q "update private.v5_write_gate set open = true;" >/dev/null
 # 3. Positive TS<->SQL parity append on performed_by='creator' (counterpart is receiver -> performance.accepted)
 p_ok=$(build_proposal "$c_creator" "creator" "performance.accepted" "$g_ok1" "$tip1" "k-idem-1" "approved-1")
 assert_eq "positive_append_creator_deal" "$(call_append "$c_creator" "$g_ok1" "$h_ok1" "$p_ok")" "appended+event"
+assert_eq "positive_creator_agreement_continuity" "$(q "select (select agreement_hash from public.events where contract_id = '$c_creator' and idempotency_key = 'k-idem-1') = (select agreement_hash from public.events where contract_id = '$c_creator' and type = 'dod.consent_recorded' order by created_at asc, id asc limit 1)")" "t"
 
 # 4. Same grant + same key + SAME payload -> replayed+event (no extra row)
 assert_eq "same_grant_same_payload_replay" "$(call_append "$c_creator" "$g_ok1" "$h_ok1" "$p_ok")" "replayed+event"
@@ -257,6 +290,26 @@ assert_eq "cross_grant_collision_no_disclosure" "$(call_append "$c_creator" "$g_
 # 7. Positive TS<->SQL parity append on performed_by='counterparty' (counterpart is performer -> performance.asserted)
 p_cp=$(build_proposal "$c_cp" "counterparty" "performance.asserted" "$g_cp_perf" "$tip1" "k-cp-1" "delivered-1")
 assert_eq "positive_append_counterparty_deal" "$(call_append "$c_cp" "$g_cp_perf" "$h_cp_perf" "$p_cp")" "appended+event"
+assert_eq "positive_cp_agreement_continuity" "$(q "select (select agreement_hash from public.events where contract_id = '$c_cp' and idempotency_key = 'k-cp-1') = (select agreement_hash from public.events where contract_id = '$c_cp' and type = 'dod.consent_recorded' order by created_at asc, id asc limit 1)")" "t"
+
+# 7b. Accepted-agreement continuity fail-closed: divergent accepted _agreement snapshot -> agreement_unavailable
+c_div=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5
+g_div=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb12
+h_div=$(printf '9%.0s' {1..64})
+psql_pg > /dev/null <<SQL
+insert into public.contracts (id, earner_user_id, earner_display_name, project_name, dod, amount_minor, currency, deadline, performed_by, state, invite_token_used_at, counterpart_account_id, invited_hirer_email, hirer_email)
+values ('$c_div', '$owner', 'Owner', 'R12-4 Deal', '["Deliver work"]', 1000, 'JPY', '2026-12-31', 'creator', 'AWAITING_CONFIRMATION', '2026-12-05T10:00:00Z', '$cp1', 'cp1@example.test', 'cp1@example.test');
+insert into public.entry_agent_credentials (id, contract_id, issuer_id, issuer_kind, secret_hash, invite_hash, scopes, expires_at)
+values ('$g_div', '$c_div', '$cp1', 'counterpart_account', '$h_div', null, array['performance.accepted'], clock_timestamp() + interval '1 hour');
+alter table public.events disable trigger user;
+insert into public.events (id, type, contract_id, actor_id, payload, created_at, event_hash, prev_event_hash, hash_version, payload_hash, dod_hash, agreement_hash, credential_id, issuer_kind)
+values (gen_random_uuid(), 'dod.consent_recorded', '$c_div', '$cp1',
+  '{"_agreement":{"snapshot_version":1,"project_name":"R12-4 Deal","dod":["Deliver work"],"amount":999,"currency":"JPY","deadline":"2026-12-31","performed_by":"creator","offered_by":"Owner"}}'::jsonb,
+  '2026-12-05T10:00:00Z', repeat('1', 64), 'GENESIS', 5, repeat('2', 64), repeat('3', 64), repeat('4', 64), '$g_div', 'counterpart_account');
+alter table public.events enable trigger user;
+SQL
+p_div=$(build_proposal "$c_div" "creator" "performance.accepted" "$g_div" "$tip1" "k-div-1" "should-fail-closed")
+assert_eq "divergent_accepted_snapshot_refused" "$(call_append "$c_div" "$g_div" "$h_div" "$p_div")" "agreement_unavailable"
 
 # 8. Wrong party for event type (performance.asserted on performed_by='creator', performance.accepted on performed_by='counterparty')
 tip_after=$(q "select event_hash from public.events where contract_id = '$c_creator' order by created_at desc, id desc limit 1")
@@ -333,21 +386,22 @@ wait_bg "$p_rev2" "race2_rev"
 wait_bg "$p_rep2" "race2_rep"
 assert_eq "race2_replay_vs_revoke" "$(cat "$work/race2_rep")" "revoked"
 
-# Race 3: expiry-while-waiting on contracts FOR UPDATE
+# Race 3: expiry-while-waiting on contracts FOR UPDATE (prove grant is LIVE while blocked, then expires before release)
 g_r3=cccccccc-cccc-4ccc-8ccc-ccccccccccc3
 h_r3=$(printf '8%.0s' {1..64})
 q "insert into public.entry_agent_credentials (id, contract_id, issuer_id, issuer_kind, secret_hash, invite_hash, scopes, expires_at)
-   values ('$g_r3', '$c_creator', '$cp1', 'counterpart_account', '$h_r3', null, array['payment.reported'], clock_timestamp() + interval '400 milliseconds');" >/dev/null
+   values ('$g_r3', '$c_creator', '$cp1', 'counterpart_account', '$h_r3', null, array['payment.reported'], clock_timestamp() + interval '1.2 seconds');" >/dev/null
 p_r3=$(build_proposal "$c_creator" "creator" "payment.reported" "$g_r3" "$tip_race" "k-race3" "race3")
 r3_in=$(printf '%s' "$p_r3" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(JSON.stringify(d.hashedInputs))")
 r3_ev=$(printf '%s' "$p_r3" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(JSON.stringify(d.event))")
 
-start_bg race3_hold "begin; select id from public.contracts where id = '$c_creator' for update; select pg_sleep(0.7); commit;"
+start_bg race3_hold "begin; select id from public.contracts where id = '$c_creator' for update; select pg_sleep(1.8); commit;"
 p_hold3=$LAST_BG_PID
 until_true "race3_hold_lock" "select exists(select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where a.datname = current_database() and a.application_name = 'race3_hold' and l.relation = 'public.contracts'::regclass and l.granted)"
 start_bg race3_app "select public.append_delegated_counterpart_event('$c_creator'::uuid, '$g_r3'::uuid, '$h_r3', 'creator', \$in\$${r3_in}\$in\$::jsonb, \$ev\$${r3_ev}\$ev\$::jsonb)->>'status';"
 p_app3=$LAST_BG_PID
 until_true "race3_app_blocked" "select exists(select 1 from pg_stat_activity r join pg_stat_activity h on h.datname = current_database() and h.application_name = 'race3_hold' where r.datname = current_database() and r.application_name = 'race3_app' and h.pid = any(pg_blocking_pids(r.pid)))"
+assert_eq "race3_live_while_blocked" "$(q "select clock_timestamp() < expires_at from public.entry_agent_credentials where id = '$g_r3'")" "t"
 wait_bg "$p_hold3" "race3_hold"
 wait_bg "$p_app3" "race3_app"
 assert_eq "race3_expiry_under_lock" "$(cat "$work/race3_app")" "expired"
