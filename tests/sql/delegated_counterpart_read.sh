@@ -37,6 +37,16 @@ start_bg() {
   LAST_BG_PID=$!
   bg_pids+=("$LAST_BG_PID")
 }
+wait_bg() {
+  local pid="$1" label="$2" rc=0 p
+  local next=()
+  wait "$pid" || rc=$?
+  for p in ${bg_pids[@]+"${bg_pids[@]}"}; do
+    [[ "$p" == "$pid" ]] || next+=("$p")
+  done
+  bg_pids=(${next[@]+"${next[@]}"})
+  [[ $rc == 0 ]] || fail "$label exited non-zero ($rc): $(cat "$work/$label")"
+}
 until_true() {
   local label="$1" sql="$2" i
   for i in {1..200}; do [[ "$(q "$sql")" == t ]] && return 0; sleep .05; done
@@ -227,8 +237,8 @@ until_true "race1_rev_holds_lock" "select exists(select 1 from pg_locks l join p
 start_bg race1_read "select tf_cp.read_status('$c_acc', '$g_r1', '$h_r1');"
 p_read=$LAST_BG_PID
 until_true "race1_read_blocked_by_rev" "select exists(select 1 from pg_stat_activity r join pg_stat_activity v on v.datname = current_database() and v.application_name = 'race1_rev' where r.datname = current_database() and r.application_name = 'race1_read' and v.pid = any(pg_blocking_pids(r.pid)))"
-wait "$p_rev" || fail "race1_rev exited non-zero: $(cat "$work/race1_rev")"
-wait "$p_read" || fail "race1_read exited non-zero: $(cat "$work/race1_read")"
+wait_bg "$p_rev" "race1_rev"
+wait_bg "$p_read" "race1_read"
 assert_eq "race1_revoke_blocks_read" "$(cat "$work/race1_read")" "revoked"
 
 # Race 2: grant expires while read waits on contract lock -> read samples clock AFTER lock -> both exit 0 and read returns expired (no data)
@@ -243,8 +253,8 @@ until_true "race2_hold_lock" "select exists(select 1 from pg_locks l join pg_sta
 start_bg race2_read "select tf_cp.read_status('$c_acc', '$g_r2', '$h_r2');"
 p_read2=$LAST_BG_PID
 until_true "race2_read_blocked" "select exists(select 1 from pg_stat_activity r join pg_stat_activity h on h.datname = current_database() and h.application_name = 'race2_hold' where r.datname = current_database() and r.application_name = 'race2_read' and h.pid = any(pg_blocking_pids(r.pid)))"
-wait "$p_hold" || fail "race2_hold exited non-zero: $(cat "$work/race2_hold")"
-wait "$p_read2" || fail "race2_read exited non-zero: $(cat "$work/race2_read")"
+wait_bg "$p_hold" "race2_hold"
+wait_bg "$p_read2" "race2_read"
 assert_eq "race2_expiry_under_lock" "$(cat "$work/race2_read")" "expired"
 
 echo "=== ALL R12-2 SQL UNIT & RACE TESTS PASSED ==="
