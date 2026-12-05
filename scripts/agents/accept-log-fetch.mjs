@@ -24,7 +24,7 @@
 // For each source it makes exactly two GET requests to
 // /v1/projects/yqjtawffpesplqyurlpj/analytics/endpoints/logs, over the run
 // window from accept-log-intake.mjs (runWindow), filtered ONLY by `source`:
-//   1. rows:  select * (plus top-level aliases the audit reads) ... limit ROW_LIMIT
+//   1. rows:  every content column (plus top-level aliases the audit reads) ... limit ROW_LIMIT
 //   2. count: select count(*) ... (separate completeness evidence, v3 recipe)
 // It refuses before the window's fetch-not-before time and any ref but E2E.
 //
@@ -66,10 +66,18 @@ export const MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 const TIMEOUT_MS = 60_000
 const TOKEN_RE = /^[\x21-\x7e]{20,512}$/
 
+// The logs API refuses `select *` ("restricted wildcard"), so every column is
+// named. Measured on E2E 2026-12-05 (metadata-only probes): the `logs` table
+// has id, timestamp, source, severity_text, event_message and the
+// log_attributes map (an unknown column suggests only log_attributes), so the
+// capture holds every content column. Timestamps come back as naive UTC
+// `YYYY-MM-DDTHH:MM:SS.ffffff` (the intake reads that as UTC).
+const COLUMNS = ['id', 'timestamp', 'source', 'severity_text', 'event_message', 'log_attributes']
 // Top-level aliases the audit recognizes. Values in log_attributes are strings;
 // a missing key reads as '', so nullIf keeps it out (the audit ignores null).
+// function_edge_logs names the path `request.pathname`, edge_logs `request.path`.
 const ALIASES = [
-  "nullIf(log_attributes['request.path'], '') as pathname",
+  "coalesce(nullIf(log_attributes['request.pathname'], ''), nullIf(log_attributes['request.path'], '')) as pathname",
   "toInt32OrNull(nullIf(log_attributes['response.status_code'], '')) as status_code",
   "nullIf(log_attributes['execution_id'], '') as execution_id",
   "nullIf(log_attributes['function_id'], '') as function_id",
@@ -79,7 +87,7 @@ const ALIASES = [
 export function queriesFor(source) {
   if (!REQUIRED_LOG_SOURCES.includes(source)) throw new ClientError('unknown source')
   return {
-    rows: `select *, ${ALIASES.join(', ')} from logs where source = '${source}' order by timestamp asc limit ${ROW_LIMIT}`,
+    rows: `select ${[...COLUMNS, ...ALIASES].join(', ')} from logs where source = '${source}' order by timestamp asc limit ${ROW_LIMIT}`,
     count: `select count(*) as total_count from logs where source = '${source}'`,
   }
 }

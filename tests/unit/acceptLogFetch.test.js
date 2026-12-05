@@ -100,6 +100,15 @@ describe('hosted log fetch (mocked HTTP, offline)', () => {
     expect(calls.filter(c => c.kind === 'rows').every(c => c.sql.endsWith(`limit ${ROW_LIMIT}`))).toBe(true)
   })
 
+  it('names every column (the logs API refuses select *) and reads the path from request.pathname, then request.path', () => {
+    for (const source of REQUIRED_LOG_SOURCES) {
+      const { rows } = queriesFor(source)
+      expect(rows).not.toMatch(/select \*|, \*|\*,/)
+      expect(rows).toMatch(/^select id, timestamp, source, severity_text, event_message, log_attributes, /)
+      expect(rows).toContain("coalesce(nullIf(log_attributes['request.pathname'], ''), nullIf(log_attributes['request.path'], '')) as pathname")
+    }
+  })
+
   it('publishes only proven-complete 0600 captures (truncated:false, count_query) in a 0700 dir, without the token', async () => {
     await run(mockApi().fetchImpl)
     expect(statSync(path.join(dir, 'capture')).mode & 0o7777).toBe(0o700)
