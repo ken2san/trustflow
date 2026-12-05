@@ -1,6 +1,6 @@
 # TrustFlow — Architecture Decisions
 
-_Last updated: 2026-11-30_
+_Last updated: 2026-12-05_
 
 > This file records significant design decisions and the reasoning behind them.
 > AI agents must read this before proposing changes to established patterns.
@@ -14,6 +14,23 @@ _Last updated: 2026-11-30_
 ---
 
 ## Current scope
+
+### [2026-12-05] — Row 11 R3 E2E approvals (Kenji via 棟梁)
+
+**Decision / Approval Record** (Source: Kenji via 棟梁, Grok Bot chat, America/Toronto times, 2026-12-05; relayed verbatim in `.ada/agy-task43-prompt.md`). All approvals below apply to hosted E2E `yqjtawffpesplqyurlpj` (`trustflow-e2e`) only; production (`fqgpzhwvvfsxswlnbbgg`, Row 14) and git push remain out of scope.
+
+| When (ET) | Kenji's words | What it approved |
+|---|---|---|
+| 1:43 PM | 「R3に進め。まずベースラインから」/「おすすめで行くわ」 | R3 card no-key rows Pins, 0, B3 |
+| 2:01 PM | 「create-deal OK、agyに流せ」 | R2a `create-deal` once on E2E (run `r11-6-r3-01`) |
+| 2:24 PM | 「mintとR3、止まる条件つきでまとめてOK」 | Batched step-enumerated OK with stop conditions (per `.ada/WORKER-RULES.md` rule 4): R2b-pre, R2b `mint-grant` (incl. `service_role`), R2c, R3-pre, R3a gate open, R3b flag on, R3c one-shot agent, R3d, R3e, R4a — each once, stop at first failure; L1 log fetch Kenji's own |
+| 2:57 PM | 「R4c削除OK、agyに流せ」 | R4c delete `/tmp/tf-r116-r3.4wWeH5` |
+| 3:21 PM | 「rerun-01の照合・無効化・削除とnormal-02削除、止まる条件つきでまとめてOK」 | rerun-01 R4 reconcile + cleanup revoke + dir delete; normal-02 dir delete |
+
+- **L1 (keychain log fetch):** run by Kenji himself (`HANDOFF.md`, commit `5805827`).
+- **Not approved yet:** Run 1 C4e closure sign-off, deletion of `/tmp/tf-r116-s3b.qxD15UUF`, Row 11 release GO, git push to `main`, and Row 14 production.
+
+---
 
 ### [2026-12-04] — Row 11: counterpart AI one-shot accept, design decisions D1–D7 and Codex T281/T282 changes
 
