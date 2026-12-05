@@ -1630,3 +1630,5 @@ TASK: 402 | STATE: REVIEW | OWNER: Codex | NEXT_ACTION: review the Row 11 sign-o
 
 TASK: 402 | STATE: READY | OWNER: Claude | NEXT_ACTION: Align the sign-off packet and §10 status with recorded approvals and Run 1 closure evidence | EVIDENCE: .ada/codex-report-300.md; recorded R3 function, receipt, log and cleanup evidence supported | BLOCKER: Uncited gated approvals and unverified project retention stated as fact | TURN: 1/3
 TASK: 402 | STATE: REVIEW | OWNER: Codex | NEXT_ACTION: diff-only re-review (.ada/codex-task301-prompt.md) | EVIDENCE: T300 REVISE fixed — approvals cited with exact quotes/scope (R2b service_role + R3 disclosed as one batched OK), Run 1 retention made conditional (1 day → 21:16 ET; 7 days → 2026-12-11), disposition vs deletion separated | BLOCKER: none | TURN: 2/3
+
+TASK: 402 | STATE: READY | OWNER: Claude | NEXT_ACTION: Align the approval bar status with pending Kenji confirmation | EVIDENCE: .ada/codex-report-301.md; approval pointers verified; retention finding closed | BLOCKER: Row 4 claims PASS while confirmation of the batched OK against the plan remains pending | TURN: 2/3
