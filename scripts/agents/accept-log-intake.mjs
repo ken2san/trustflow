@@ -44,7 +44,7 @@ import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
-import { ClientError, UUID, assertPrivateDir } from '../lib/delegatedClient.mjs'
+import { ClientError, RUN_ID, UUID, assertPrivateDir } from '../lib/delegatedClient.mjs'
 import { assertGrantOnly } from './owner-delegate-agent.mjs'
 import { INGEST_LAG_MS, REQUIRED_LOG_SOURCES, ROUTE_PATH, WINDOW_AFTER_MS, WINDOW_BEFORE_MS } from './accept-log-audit.mjs'
 
@@ -100,6 +100,37 @@ export function runWindow(dir) {
   if (s?.mode !== 'normal-only' || s?.outcome !== 'accepted' || !UUID.test(String(s?.contract_id))
     || ![run, sent, end].every(Number.isFinite) || run > sent || sent > end) {
     throw new ClientError('malformed:normal-accept.json')
+  }
+  const from = Math.floor((run - WINDOW_BEFORE_MS) / 1000) * 1000
+  const to = Math.ceil((end + WINDOW_AFTER_MS) / 1000) * 1000
+  return { fromMs: from, toMs: to, earliestFetchMs: to + INGEST_LAG_MS }
+}
+
+const CANARY_UA_RE = /^trustflow-r116-canary\/[0-9a-f]{32}$/
+
+/**
+ * The window of a formal R3 run (Row 11, R11-6 §10c R3), from the reviewed
+ * harness's own non-secret <dir>/correlation.json (counterpart-accept-agent.mjs):
+ * [started_at - 5 s, finished_at + 60 s], the same margins the harness's
+ * --check-logs applies. Validates the fields that check requires (run,
+ * grant_id, route path, canary User-Agent marker) and, more strictly, a zoned
+ * finished_at at or after started_at: an interrupted run (no finished_at) is a
+ * §7a case, not a log fetch. Refuses a dir that also holds a normal-only run
+ * (normal-accept.json), so the two kinds of evidence never mix.
+ */
+export function r3Window(dir) {
+  let exists = true
+  try { lstatSync(path.join(dir, 'normal-accept.json')) } catch { exists = false }
+  if (exists) throw new ClientError('refusing: this channel dir holds a normal-only run; R3 needs its own dir')
+  let c
+  try { c = JSON.parse(readPrivateFile(path.join(dir, 'correlation.json'), 'correlation.json', 65_536).text) } catch (e) {
+    throw e instanceof ClientError ? e : new ClientError('malformed:correlation.json')
+  }
+  const run = parseZoned(c?.started_at)
+  const end = parseZoned(c?.finished_at)
+  if (!RUN_ID.test(c?.run ?? '') || !UUID.test(c?.grant_id ?? '') || c?.path !== ROUTE_PATH
+    || !CANARY_UA_RE.test(c?.canary_user_agent ?? '') || !Number.isFinite(run) || !Number.isFinite(end) || end < run) {
+    throw new ClientError('malformed:correlation.json')
   }
   const from = Math.floor((run - WINDOW_BEFORE_MS) / 1000) * 1000
   const to = Math.ceil((end + WINDOW_AFTER_MS) / 1000) * 1000
@@ -263,10 +294,16 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   try {
     assertGrantOnly()
     const mode = process.argv.slice(2)
-    if (!(mode.length === 0 || (mode.length === 1 && mode[0] === '--window') || (mode.length === 3 && mode[0] === '--wide'))) {
-      throw new ClientError('usage: accept-log-intake.mjs [--window | --wide <from ISO> <to ISO>]')
+    if (!(mode.length === 0 || (mode.length === 1 && (mode[0] === '--window' || mode[0] === '--r3')) || (mode.length === 3 && mode[0] === '--wide'))) {
+      throw new ClientError('usage: accept-log-intake.mjs [--window | --r3 | --wide <from ISO> <to ISO>]')
     }
-    if (mode[0] === '--wide') {
+    if (mode[0] === '--r3') {
+      const dir = assertPrivateDir(process.env.TF_CHANNEL_DIR)
+      const r = assembleBundle({ dir, window: r3Window(dir) })
+      const counts = REQUIRED_LOG_SOURCES.filter(n => n in r.counts).map(n => `${n}:${r.counts[n]}`).join(',') || 'none'
+      console.log(`intake (r3): ${r.ok ? 'READY' : 'FAIL'} (rows=${counts}, labels=${r.labels.length ? r.labels.join(',') : 'none'})`)
+      if (!r.ok) process.exit(1)
+    } else if (mode[0] === '--wide') {
       const dir = assertPrivateDir(process.env.TF_CHANNEL_DIR)
       const r = assembleBundle({ dir, window: wideWindow(dir, mode[1], mode[2]), captureName: WIDE_CAPTURE_DIR, bundleName: WIDE_BUNDLE_FILE })
       const counts = REQUIRED_LOG_SOURCES.filter(n => n in r.counts).map(n => `${n}:${r.counts[n]}`).join(',') || 'none'

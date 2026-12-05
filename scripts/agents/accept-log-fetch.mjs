@@ -5,6 +5,8 @@
 //   set +x
 //   TF_CHANNEL_DIR=/tmp/tf-r116-normal.yVuSY8 node scripts/agents/accept-log-fetch.mjs --keychain
 //   TF_CHANNEL_DIR=... node scripts/agents/accept-log-fetch.mjs --op-ref '<op:// reference>'
+//   ... --keychain --r3   # a formal R3 run's window from the harness's
+//       correlation.json (own channel dir; captures to <dir>/capture/)
 //   ... --keychain --wide <from ISO> <to ISO>   # explicit privacy-scan window,
 //       widened to include the runner window, ≤24 h; captures go to
 //       <dir>/capture-wide/ so the runner-window captures are never touched.
@@ -59,7 +61,7 @@ import { lstatSync, mkdirSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { ClientError, assertPrivateDir } from '../lib/delegatedClient.mjs'
 import { REQUIRED_LOG_SOURCES } from './accept-log-audit.mjs'
-import { MAX_CAPTURE_BYTES, WIDE_CAPTURE_DIR, publishAtomically, runWindow, wideWindow } from './accept-log-intake.mjs'
+import { MAX_CAPTURE_BYTES, WIDE_CAPTURE_DIR, publishAtomically, r3Window, runWindow, wideWindow } from './accept-log-intake.mjs'
 
 export const E2E_PROJECT_REF = 'yqjtawffpesplqyurlpj'
 export const API_ORIGIN = 'https://api.supabase.com'
@@ -314,20 +316,23 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     process.umask(0o077)
     const args = process.argv.slice(2)
     let projectRef = E2E_PROJECT_REF
-    const usage = 'usage: accept-log-fetch.mjs (--keychain | --op-ref <op://...>) [--project-ref yqjtawffpesplqyurlpj] [--wide <from ISO> <to ISO>]'
+    const usage = 'usage: accept-log-fetch.mjs (--keychain | --op-ref <op://...>) [--project-ref yqjtawffpesplqyurlpj] [--wide <from ISO> <to ISO> | --r3]'
     let rest = args[0] === '--keychain' ? args.slice(1) : args[0] === '--op-ref' && args.length >= 2 ? args.slice(2) : null
     if (rest === null) throw new ClientError(usage)
     if (rest[0] === '--project-ref' && rest.length >= 2) { projectRef = rest[1]; rest = rest.slice(2) }
     let wide = null
+    let r3 = false
     if (rest[0] === '--wide' && rest.length === 3) { wide = [rest[1], rest[2]]; rest = [] }
+    else if (rest[0] === '--r3' && rest.length === 1) { r3 = true; rest = [] }
     if (rest.length !== 0) throw new ClientError(usage)
     if (projectRef !== E2E_PROJECT_REF) throw new ClientError('refusing: project ref is not the E2E project')
     assertQuietRuntime()
     // The window is validated before the credential is read.
-    const window = wide ? wideWindow(assertPrivateDir(process.env.TF_CHANNEL_DIR ?? ''), wide[0], wide[1]) : null
+    const window = wide ? wideWindow(assertPrivateDir(process.env.TF_CHANNEL_DIR ?? ''), wide[0], wide[1])
+      : r3 ? r3Window(assertPrivateDir(process.env.TF_CHANNEL_DIR ?? '')) : null
     const token = args[0] === '--keychain' ? readKeychainCredential() : readCredential({ ref: args[1] })
     const results = await fetchSources({ dir: process.env.TF_CHANNEL_DIR, token, projectRef,
-      ...(window ? { window, captureName: WIDE_CAPTURE_DIR } : {}) })
+      ...(wide ? { window, captureName: WIDE_CAPTURE_DIR } : r3 ? { window } : {}) })
     for (const r of results) {
       console.log(`fetch: ${r.source} ${r.label}${r.rows === undefined ? '' : ` rows=${r.rows} count=${r.count ?? 'unknown'}`}`)
     }
