@@ -22,6 +22,10 @@
 //      a random secret; no grant; a random-secret grant plus a bearer (mixed).
 //   The write (the first and only pre-consumption use of the real grant)
 //   3. accepts once: 201, a v5 counterpart_account acceptance of this grant.
+//      This one request carries its own fresh non-secret User-Agent marker
+//      (`trustflow-r116-accept/<32 hex>`, recorded write-ahead in
+//      correlation.json before it is sent), so --check-logs can bind exactly
+//      one logged route 201 to this run (checkAcceptBindingLocally).
 //   Post-write (the invite is consumed, so none of these can write again)
 //   4. the same request again: 200 replayed, the SAME event and contract;
 //   5. the REAL grant plus a bearer (mixed): 403, so a bearer never adds
@@ -77,11 +81,13 @@ const E2E_PROJECT_REF = 'yqjtawffpesplqyurlpj'
 const REQUIRED_LOG_SOURCES = Object.freeze(['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs'])
 const HEX64 = /^[0-9a-f]{64}$/
 const CANARY_UA_RE = /^trustflow-r116-canary\/[0-9a-f]{32}$/
+const ACCEPT_UA_RE = /^trustflow-r116-accept\/[0-9a-f]{32}$/
 const EXEC_ID_RE = /^[A-Za-z0-9._:-]{6,128}$/
 const WINDOW_BEFORE_MS = 5_000
 const WINDOW_AFTER_MS = 60_000
 const sha256Hex = s => createHash('sha256').update(s, 'utf8').digest('hex')
 const makeCanaryUserAgent = () => `trustflow-r116-canary/${randomBytes(16).toString('hex')}`
+const makeAcceptUserAgent = () => `trustflow-r116-accept/${randomBytes(16).toString('hex')}`
 
 function writePrivateFile(filePath, content) {
   writeFileSync(filePath, content, { mode: 0o600 })
@@ -444,6 +450,106 @@ export function checkLogsLocally({ dir: given, logs }) {
 }
 
 /**
+ * Run-bound 201 (Row 11 sign-off gap 2): bind exactly one logged route 201 to
+ * THIS run's single accept request, by the non-secret accept marker the agent
+ * recorded write-ahead in correlation.json (`accept_user_agent`,
+ * `accept_sent_at`), plus an `execution_id` join to function_logs. Uses only
+ * keys measured on hosted E2E (`request.headers.user_agent`,
+ * `request.pathname`, `response.status_code`, `execution_id`, `function_id`,
+ * `project_ref`). Fails closed: a marker that is missing (never sent, or not
+ * preserved by hosted logs: UNVERIFIED until a hosted run shows it), on more
+ * than one row, on a row that is not the route 201, with conflicting identity,
+ * or without the join is a finding, never a pass. Labels only.
+ */
+export function checkAcceptBindingLocally({ dir: given, logs }) {
+  if (!given) throw new ClientError('TF_CHANNEL_DIR is not set')
+  const dir = assertPrivateDir(given)
+  const cfg = readAcceptConfig(dir)
+  const { grantId } = readGrantFile(path.join(dir, 'grant'), { envName: 'the grant file' })
+  if (grantId !== cfg.grant_id) throw new ClientError('the grant file and accept.json name different grants')
+  const { corr, startMs, endMs } = readCorrelation(dir)
+  if (corr.grant_id !== grantId) throw new ClientError('correlation.json and grant file name different grants')
+  const findings = []
+  const addFinding = label => { if (!findings.includes(label)) findings.push(label) }
+  const result = (acceptAnchor, acceptJoin) => ({ ok: findings.length === 0 && acceptAnchor && acceptJoin, acceptAnchor, acceptJoin, findings })
+  if (!ACCEPT_UA_RE.test(corr.accept_user_agent ?? '')) {
+    addFinding('missing_accept_marker_record')
+    return result(false, false)
+  }
+  if (parseIsoMs(corr.accept_sent_at) === null) {
+    addFinding('accept_not_sent')
+    return result(false, false)
+  }
+
+  let parsed = logs
+  if (typeof logs === 'string') { try { parsed = JSON.parse(logs) } catch { parsed = null } }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.sources || typeof parsed.sources !== 'object' || Array.isArray(parsed.sources)) {
+    addFinding('invalid_log_bundle')
+    return result(false, false)
+  }
+  const sourceRows = {}
+  for (const name of ['function_edge_logs', 'function_logs']) {
+    const src = parsed.sources[name]
+    const fetchedMs = src && typeof src === 'object' && !Array.isArray(src) ? parseIsoMs(src.fetched_at) : null
+    if (!src || src.status !== 'ok' || src.project_ref !== E2E_PROJECT_REF || fetchedMs === null || fetchedMs < endMs || !Array.isArray(src.rows)) {
+      addFinding(`unverified_source:${name}`)
+      continue
+    }
+    sourceRows[name] = src.rows
+  }
+
+  // Every in-window function_edge_logs row carrying the accept marker.
+  const markerRows = []
+  let identityConflict = false
+  for (const entry of sourceRows.function_edge_logs ?? []) {
+    if (!entry || typeof entry !== 'object') continue
+    if (!inRunWindow(entryTimestampMs(entry), startMs, endMs)) continue
+    const f = extractRowFields(entry)
+    if (!f.userAgent.values.includes(corr.accept_user_agent)) continue
+    if (f.userAgent.conflict || f.pathname.conflict || f.statusCode.conflict || f.executionId.conflict
+      || f.functionId.conflict || f.functionSlug.conflict || f.projectRef.conflict || f.grantId.conflict) {
+      identityConflict = true
+      continue
+    }
+    markerRows.push(f)
+  }
+  let anchor = null
+  if (identityConflict) addFinding('inconsistent_accept_identity')
+  if (markerRows.length === 0) addFinding('missing_accept_anchor')
+  else if (markerRows.length > 1) addFinding('ambiguous_accept_anchor')
+  else {
+    const f = markerRows[0]
+    if (f.pathname.value !== ROUTE_PATH || f.statusCode.value !== 201) addFinding('accept_anchor_not_route_201')
+    else if ((f.projectRef.present && f.projectRef.value !== E2E_PROJECT_REF)
+      || (f.functionSlug.present && f.functionSlug.value !== ROUTE_SLUG)
+      || (f.grantId.present && f.grantId.value !== grantId.toLowerCase())) addFinding('inconsistent_accept_identity')
+    else if (!f.executionId.present) addFinding('missing_accept_execution_id')
+    else if (!identityConflict) anchor = { executionId: f.executionId.value, functionId: f.functionId.value ?? null }
+  }
+
+  // Join the anchored 201 to function_logs by exact execution_id + compatible identity.
+  let joined = false
+  if (anchor) {
+    let conflict = false
+    for (const entry of sourceRows.function_logs ?? []) {
+      if (!entry || typeof entry !== 'object') continue
+      if (!inRunWindow(entryTimestampMs(entry), startMs, endMs)) continue
+      const f = extractRowFields(entry)
+      if (!f.executionId.values.includes(anchor.executionId)) continue
+      if (f.executionId.conflict || f.functionId.conflict || f.functionSlug.conflict || f.projectRef.conflict || f.grantId.conflict
+        || (f.projectRef.present && f.projectRef.value !== E2E_PROJECT_REF)
+        || (f.functionSlug.present && f.functionSlug.value !== ROUTE_SLUG)
+        || (f.grantId.present && f.grantId.value !== grantId.toLowerCase())
+        || (anchor.functionId && f.functionId.present && f.functionId.value !== anchor.functionId)) { conflict = true; continue }
+      if ((anchor.functionId && f.functionId.value === anchor.functionId) || f.functionSlug.value === ROUTE_SLUG) joined = true
+    }
+    if (conflict) { addFinding('inconsistent_accept_identity'); joined = false }
+  }
+  if (!joined) addFinding('missing_accept_execution_join')
+  return result(anchor !== null && findings.length === 0, joined && findings.length === 0)
+}
+
+/**
  * Run the agent from a channel dir. `client` = { preview, accept } is
  * injectable so the flow can be tested offline. Returns the reporter's failures.
  */
@@ -470,6 +576,9 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
     canary_sent_at: null,
     canary_status: null,
     canary_user_agent: makeCanaryUserAgent(),
+    accept_user_agent: makeAcceptUserAgent(),
+    accept_sent_at: null,
+    accept_status: null,
     finished_at: null,
   }
   const saveCorrelation = () => {
@@ -516,7 +625,12 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
     }
 
     // ── The write: the first and only use of the real grant before consumption ──
-    const first = await client.accept({ ...base, grant })
+    // Write-ahead: the run-bound marker and send time are on disk before the one write.
+    correlation.accept_sent_at = new Date().toISOString()
+    saveCorrelation()
+    const first = await client.accept({ ...base, grant, extra: [['User-Agent', correlation.accept_user_agent]] })
+    correlation.accept_status = first.status
+    saveCorrelation()
     const accepted = first.status === 201 && first.json?.status === 'accepted' && isOwnAcceptance(first.json, grantId)
     r.ok('accepted once under the grant', accepted,
       `HTTP ${first.status} ${first.status === 201 ? 'accepted' : first.status === 503 ? 'unavailable (route or v5 gate off; not a pass)' : first.error}`)
@@ -555,7 +669,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
       const rawLogs = readPrivateFile(logFile, 'the fetched log file')
       const res = checkLogsLocally({ dir: process.env.TF_CHANNEL_DIR, logs: rawLogs })
       console.log(`logs: ${res.ok ? 'PASS' : 'FAIL'} (sources=${res.sourcesChecked.length}/${REQUIRED_LOG_SOURCES.length}, canary_anchor=${res.canaryAnchor}, exec_join=${res.executionJoin}, findings=${res.findings.length ? res.findings.join(',') : 'none'})`)
-      if (!res.ok) process.exit(1)
+      const bind = checkAcceptBindingLocally({ dir: process.env.TF_CHANNEL_DIR, logs: rawLogs })
+      console.log(`accept_binding: ${bind.ok ? 'PASS' : 'FAIL'} (accept_anchor=${bind.acceptAnchor}, accept_join=${bind.acceptJoin}, findings=${bind.findings.length ? bind.findings.join(',') : 'none'})`)
+      if (!res.ok || !bind.ok) process.exit(1)
       return
     }
     installPinnedFetch()

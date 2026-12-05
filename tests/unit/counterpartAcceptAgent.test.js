@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { readAcceptConfig, runAcceptAgent, isOwnAcceptance, checkLogsLocally } from '../../scripts/agents/counterpart-accept-agent.mjs'
+import { readAcceptConfig, runAcceptAgent, isOwnAcceptance, checkLogsLocally, checkAcceptBindingLocally } from '../../scripts/agents/counterpart-accept-agent.mjs'
 import { digestV2 } from '../../scripts/agents/published-digest.mjs'
 import { ClientError } from '../../scripts/lib/delegatedClient.mjs'
 
@@ -121,7 +121,7 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
   })
 
   it('a 503 is reported as the route or gate being off, never as a pass, and stops', async () => {
-    const { client } = fakeServer({ accept: (req) => (req.grant && req.grant.endsWith(SECRET) && !(req.extra ?? []).length
+    const { client } = fakeServer({ accept: (req) => (req.grant && req.grant.endsWith(SECRET) && !(req.extra ?? []).some(([k]) => String(k).toLowerCase() === 'authorization')
       ? { status: 503, error: 'delegated_accept_unavailable', json: {} } : { status: 403, error: 'delegation_refused', json: {} }) })
     const failures = await runAcceptAgent({ dir, env: {}, client })
     expect(failures).toEqual(['accepted once under the grant'])
@@ -131,7 +131,7 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
   it('a replay that returns another event, or another grant\'s acceptance, fails', async () => {
     const other = '55555555-5555-4555-8555-555555555555'
     const { client } = fakeServer({ accept: (req, s) => {
-      if (!req.grant || !req.grant.endsWith(SECRET) || (req.extra ?? []).length) return { status: 403, error: 'delegation_refused', json: {} }
+      if (!req.grant || !req.grant.endsWith(SECRET) || (req.extra ?? []).some(([k]) => String(k).toLowerCase() === 'authorization')) return { status: 403, error: 'delegation_refused', json: {} }
       if (!s.accepted) { s.set(); return { status: 201, json: { status: 'accepted', contract_id: CID, event: event() } } }
       return { status: 200, json: { status: 'replayed', contract_id: CID, event: event({ id: other }) } }
     } })
@@ -190,10 +190,19 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     expect(corr.canary_user_agent).not.toContain(SECRET)
     expect(corr.canary_user_agent).not.toContain(canarySecret)
     expect(corr.canary_user_agent).not.toContain(INVITE)
-    // Unique non-secret User-Agent marker is bound ONLY to the single synthetic canary probe.
+    // The canary marker rides ONLY on the single synthetic canary probe; the accept marker ONLY on the one real accept.
     const acceptCalls = calls.filter(c => c.kind === 'accept')
     expect(acceptCalls[0].extra).toEqual([['User-Agent', corr.canary_user_agent]])
-    expect(acceptCalls.slice(1).every(c => !(c.extra ?? []).some(([k]) => k.toLowerCase() === 'user-agent'))).toBe(true)
+    const uaOf = c => (c.extra ?? []).filter(([k]) => k.toLowerCase() === 'user-agent').map(([, v]) => v)
+    const realFirst = acceptCalls.findIndex(c => c.grant === `${GID}.${SECRET}`)
+    expect(realFirst).toBe(3)
+    expect(acceptCalls[realFirst].extra).toEqual([['User-Agent', corr.accept_user_agent]])
+    expect(acceptCalls.filter((c, i) => i !== 0 && i !== realFirst).every(c => uaOf(c).length === 0)).toBe(true)
+    expect(corr.accept_user_agent).toMatch(/^trustflow-r116-accept\/[0-9a-f]{32}$/)
+    expect(corr.accept_user_agent).not.toBe(corr.canary_user_agent)
+    for (const v of [GID, CID, EID, SECRET, canarySecret, INVITE]) expect(corr.accept_user_agent).not.toContain(v)
+    expect(typeof corr.accept_sent_at).toBe('string')
+    expect(corr.accept_status).toBe(201)
     expect(typeof corr.started_at).toBe('string')
     expect(typeof corr.canary_sent_at).toBe('string')
     expect(typeof corr.finished_at).toBe('string')
@@ -210,6 +219,10 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     expect(corrAfterLoss.grant_id).toBe(GID)
     expect(corrAfterLoss.contract_id).toBe(CID)
     expect(corrAfterLoss.event_id).toBeNull()
+    // Write-ahead: the run-bound accept marker and send time were on disk before the lost request.
+    expect(corrAfterLoss.accept_user_agent).toMatch(/^trustflow-r116-accept\/[0-9a-f]{32}$/)
+    expect(typeof corrAfterLoss.accept_sent_at).toBe('string')
+    expect(corrAfterLoss.accept_status).toBeNull()
     expect(typeof corrAfterLoss.finished_at).toBe('string')
     expect(readFileSync(canaryPath, 'utf8').trim()).toMatch(/^[0-9a-f]{64}$/)
   })
@@ -472,17 +485,88 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     }
 
     // CLI --check-logs works offline on a 0600 JSON bundle and never prints sensitive values.
+    // It now requires BOTH the canary check and the run-bound accept binding.
+    const ACCEPT_EXEC = 'exec-accept-def456'
+    const withAccept = makeCleanBundle()
+    withAccept.sources.function_edge_logs.rows.push({ timestamp: corr.accept_sent_at, execution_id: ACCEPT_EXEC, function_id: FN_ID,
+      project_ref: 'yqjtawffpesplqyurlpj', request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: { user_agent: corr.accept_user_agent } },
+      response: { status_code: 201 } })
+    withAccept.sources.function_logs.rows.push({ timestamp: corr.accept_sent_at, execution_id: ACCEPT_EXEC, function_id: FN_ID, project_ref: 'yqjtawffpesplqyurlpj' })
     const logFile = path.join(dir, 'logs.fetched.json')
-    writeFileSync(logFile, JSON.stringify(makeCleanBundle()))
+    writeFileSync(logFile, JSON.stringify(withAccept))
     chmodSync(logFile, 0o600)
     const cliOut = execFileSync(process.execPath, ['scripts/agents/counterpart-accept-agent.mjs', '--check-logs', logFile], {
       env: { PATH: process.env.PATH, HOME: process.env.HOME, TF_CHANNEL_DIR: dir },
       encoding: 'utf8',
     })
     expect(cliOut).toContain('logs: PASS (sources=4/4, canary_anchor=true, exec_join=true, findings=none)')
+    expect(cliOut).toContain('accept_binding: PASS (accept_anchor=true, accept_join=true, findings=none)')
+    // A canary-only bundle (no run-bound 201) now fails the CLI.
+    const canaryOnly = path.join(dir, 'logs.canary-only.json')
+    writeFileSync(canaryOnly, JSON.stringify(makeCleanBundle()))
+    chmodSync(canaryOnly, 0o600)
+    let cliErr
+    try {
+      execFileSync(process.execPath, ['scripts/agents/counterpart-accept-agent.mjs', '--check-logs', canaryOnly], {
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, TF_CHANNEL_DIR: dir }, encoding: 'utf8', stdio: 'pipe' })
+    } catch (e) { cliErr = e }
+    expect(cliErr?.status).toBe(1)
+    expect(String(cliErr.stdout)).toContain('accept_binding: FAIL (accept_anchor=false, accept_join=false, findings=missing_accept_anchor,missing_accept_execution_join)')
     expect(cliOut).not.toContain(SECRET)
     expect(cliOut).not.toContain(canarySecret)
     expect(cliOut).not.toContain('cp@example.test')
     expect(cliOut).not.toContain(GUEST_TOK)
+  })
+
+  it('checkAcceptBindingLocally binds exactly one route 201 by the run-bound accept marker + execution_id join, and fails closed', async () => {
+    const { client } = fakeServer()
+    expect(await runAcceptAgent({ dir, env: {}, client })).toEqual([])
+    const corr = JSON.parse(readFileSync(path.join(dir, 'correlation.json'), 'utf8'))
+    const FN_ID = '88888888-8888-4888-8888-888888888888'
+    const EXEC = 'exec-accept-0001'
+    const fetchedAt = new Date(Date.parse(corr.finished_at) + 2_000).toISOString()
+    const okSrc = rows => ({ status: 'ok', fetched_at: fetchedAt, project_ref: 'yqjtawffpesplqyurlpj', rows })
+    const ROUTE = '/functions/v1/delegated-counterpart-accept'
+    // Hosted shape measured on E2E: flat log_attributes keys, string status code.
+    const acceptRow = (over = {}, attrs = {}) => ({ timestamp: corr.accept_sent_at,
+      log_attributes: { 'request.pathname': ROUTE, 'response.status_code': '201', 'request.headers.user_agent': corr.accept_user_agent,
+        execution_id: EXEC, function_id: FN_ID, project_ref: 'yqjtawffpesplqyurlpj', ...attrs }, ...over })
+    const joinRow = (over = {}) => ({ timestamp: corr.accept_sent_at, log_attributes: { execution_id: EXEC, function_id: FN_ID, project_ref: 'yqjtawffpesplqyurlpj' }, ...over })
+    const bundle = ({ edge = [acceptRow()], fn = [joinRow()] } = {}) => ({ sources: { function_edge_logs: okSrc(edge), function_logs: okSrc(fn) } })
+    const check = b => checkAcceptBindingLocally({ dir, logs: b })
+
+    expect(check(bundle())).toEqual({ ok: true, acceptAnchor: true, acceptJoin: true, findings: [] })
+
+    const cases = [
+      ['marker not preserved by hosted logs (UNVERIFIED)', bundle({ edge: [acceptRow({}, { 'request.headers.user_agent': 'Deno/1.0' })] }), 'missing_accept_anchor'],
+      ['marker on two rows', bundle({ edge: [acceptRow(), acceptRow({}, { execution_id: 'exec-accept-0002' })] }), 'ambiguous_accept_anchor'],
+      ['marker on a replay 200, not a 201', bundle({ edge: [acceptRow({}, { 'response.status_code': '200' })] }), 'accept_anchor_not_route_201'],
+      ['marker on another path', bundle({ edge: [acceptRow({}, { 'request.pathname': '/functions/v1/log-event' })] }), 'accept_anchor_not_route_201'],
+      ['another project on the row', bundle({ edge: [acceptRow({}, { project_ref: 'fqgpzhwvvfsxswlnbbgg' })] }), 'inconsistent_accept_identity'],
+      ['same-row status aliases disagree', bundle({ edge: [acceptRow({ response: { status_code: 403 } })] }), 'inconsistent_accept_identity'],
+      ['no execution id', bundle({ edge: [acceptRow({}, { execution_id: undefined })] }), 'missing_accept_execution_id'],
+      ['no join row', bundle({ fn: [] }), 'missing_accept_execution_join'],
+      ['a conflicting join row', bundle({ fn: [joinRow(), joinRow({ log_attributes: { execution_id: EXEC, function_id: 'other-fn' } })] }), 'inconsistent_accept_identity'],
+      ['the row outside the run window', bundle({ edge: [acceptRow({ timestamp: '2001-01-01T00:00:00.000Z' })] }), 'missing_accept_anchor'],
+      ['a source that is not verified', { sources: { function_edge_logs: { rows: [acceptRow()] }, function_logs: okSrc([joinRow()]) } }, 'unverified_source:function_edge_logs'],
+      ['the canary marker instead of the accept marker', bundle({ edge: [acceptRow({}, { 'request.headers.user_agent': corr.canary_user_agent })] }), 'missing_accept_anchor'],
+    ]
+    for (const [label, b, finding] of cases) {
+      const r = check(b)
+      expect(r.ok, label).toBe(false)
+      expect(r.findings, label).toContain(finding)
+      expect(JSON.stringify(r), label).not.toContain(corr.accept_user_agent)
+    }
+
+    // No accept was sent (stopped before the write) or an old correlation.json: never a pass.
+    const corrPath = path.join(dir, 'correlation.json')
+    const saved = readFileSync(corrPath, 'utf8')
+    for (const [over, finding] of [[{ accept_sent_at: null }, 'accept_not_sent'], [{ accept_user_agent: undefined }, 'missing_accept_marker_record']]) {
+      writeFileSync(corrPath, JSON.stringify({ ...corr, ...over }))
+      chmodSync(corrPath, 0o600)
+      expect(check(bundle())).toMatchObject({ ok: false, findings: [finding] })
+    }
+    writeFileSync(corrPath, saved)
+    chmodSync(corrPath, 0o600)
   })
 })

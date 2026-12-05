@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fetchSources } from '../../scripts/agents/accept-log-fetch.mjs'
 import { assembleBundle, r3Window, BUNDLE_FILE } from '../../scripts/agents/accept-log-intake.mjs'
-import { checkLogsLocally } from '../../scripts/agents/counterpart-accept-agent.mjs'
+import { checkLogsLocally, checkAcceptBindingLocally } from '../../scripts/agents/counterpart-accept-agent.mjs'
 import { ROUTE_PATH, REQUIRED_LOG_SOURCES } from '../../scripts/agents/accept-log-audit.mjs'
 import { ClientError } from '../../scripts/lib/delegatedClient.mjs'
 
@@ -22,6 +22,7 @@ const INVITE = '44444444-4444-4444-8444-444444444444'
 const SECRET = 'd4'.repeat(32)
 const CANARY = 'e5'.repeat(32)
 const UA = `trustflow-r116-canary/${'ab'.repeat(16)}`
+const ACCEPT_UA = `trustflow-r116-accept/${'cd'.repeat(16)}`
 const TOKEN = 'sbp_invented0123456789abcdef0123456789abcdef'
 const STARTED = '2026-12-05T13:00:00.000Z'
 const FINISHED = '2026-12-05T13:00:20.000Z' // R3 window: 12:59:55Z .. 13:01:20Z
@@ -30,7 +31,8 @@ const REF = 'yqjtawffpesplqyurlpj'
 const naive = iso => iso.replace('Z', '').replace(/\.\d+$/, '') + '.250000'
 
 const correlation = (over = {}) => ({ run: 'r11-6-r3-test', grant_id: GID, contract_id: CID, event_id: null, path: ROUTE_PATH,
-  started_at: STARTED, canary_sent_at: '2026-12-05T13:00:03.000Z', canary_status: 403, canary_user_agent: UA, finished_at: FINISHED, ...over })
+  started_at: STARTED, canary_sent_at: '2026-12-05T13:00:03.000Z', canary_status: 403, canary_user_agent: UA,
+  accept_user_agent: ACCEPT_UA, accept_sent_at: '2026-12-05T13:00:06.000Z', accept_status: 201, finished_at: FINISHED, ...over })
 
 // The canary 403 on the route, as the fetch's SELECT would return it.
 const canaryRow = (over = {}) => ({
@@ -122,6 +124,29 @@ describe('formal R3 log-check prep (invented data, offline; harness unchanged)',
     }
     expect(intakeR3()).toMatchObject({ ok: true })
     expect(harnessCheck()).toEqual({ ok: true, sourcesChecked: [...REQUIRED_LOG_SOURCES], canaryAnchor: true, executionJoin: true, findings: [] })
+  })
+
+  it('the run-bound accept 201 binds through the same fetch → intake bundle (hosted shape)', async () => {
+    const accept201 = { id: 'f-accept', timestamp: naive('2026-12-05T13:00:06Z'), source: 'function_edge_logs', severity_text: null, event_message: 'POST | 201',
+      log_attributes: { 'request.pathname': ROUTE_PATH, 'request.method': 'POST', 'response.status_code': '201', 'request.headers.user_agent': ACCEPT_UA,
+        execution_id: 'exec-invented-accept', function_id: 'fn-invented-accept', project_ref: REF },
+      pathname: ROUTE_PATH, status_code: 201, execution_id: 'exec-invented-accept', function_id: 'fn-invented-accept' }
+    const join = { id: 'g2', timestamp: naive('2026-12-05T13:00:06Z'), source: 'function_logs', severity_text: null, event_message: 'booted',
+      log_attributes: { execution_id: 'exec-invented-accept', function_id: 'fn-invented-accept', project_ref: REF },
+      pathname: null, status_code: null, execution_id: 'exec-invented-accept', function_id: 'fn-invented-accept' }
+    await fetchR3(rowsFor({ function_edge_logs: [canaryRow(), accept201], function_logs: [...rowsFor().function_logs, join] }))
+    expect(intakeR3()).toMatchObject({ ok: true })
+    const logs = readFileSync(path.join(dir, BUNDLE_FILE), 'utf8')
+    expect(checkLogsLocally({ dir, logs })).toMatchObject({ ok: true, canaryAnchor: true, executionJoin: true })
+    expect(checkAcceptBindingLocally({ dir, logs })).toEqual({ ok: true, acceptAnchor: true, acceptJoin: true, findings: [] })
+  })
+
+  it('without the accept row (marker not preserved, or not fetched) the binding is unresolved', async () => {
+    await fetchR3(rowsFor())
+    intakeR3()
+    const r = checkAcceptBindingLocally({ dir, logs: readFileSync(path.join(dir, BUNDLE_FILE), 'utf8') })
+    expect(r).toMatchObject({ ok: false, acceptAnchor: false })
+    expect(r.findings).toContain('missing_accept_anchor')
   })
 
   it.each([
