@@ -15,6 +15,21 @@ _Last updated: 2026-12-05_
 
 ## Current scope
 
+### [2026-12-05] — Row 12: counterpart delegated read/append/revoke & guest evidence decisions (OD-1..OD-6)
+
+**Decision, by the owner** (Kenji, 2026-12-05 5:07 PM ET, quote: 「Row 12の6点、おすすめで行くわ」; relayed via 棟梁 in `.ada/agy-task45-prompt.md`). Freezes the Row 12 specification in `docs/plans/row12-counterpart-delegated.md` (plan reviewed GO by Codex T305 at `83731cd`). Local specification only; hosted E2E migrations/deploys remain gated on Row 11 sign-off and separate Kenji 🔑 OKs.
+
+- **OD-1 (A) — Post-accept counterpart delegated `read` only:** `delegated-counterpart-read` requires `c.invite_token_used_at IS NOT NULL` and `c.counterpart_account_id = d.issuer_id`. Pre-accept agents continue using `validate-invite-token` preview only.
+- **OD-2 (B) — Generation cutoff at acceptance:** pre-accept grants (`invite_hash IS NOT NULL`) are valid only for pre-accept/accept (and Row 11 D7 accept receipts) and **never** authorize post-accept `read` or `append`. Post-accept `read`/`append` require a post-accept grant (`invite_hash IS NULL`, issued after `counterpart_account_id` is bound).
+- **OD-3 (A) — Keep established post-accept account-ID binding (`docs/entry-contract.md` §2):** once `c.counterpart_account_id = d.issuer_id` is persisted at acceptance, post-accept `read`/`append` checks `c.counterpart_account_id = d.issuer_id` + live verified `auth.users` account (no continuous C3 email match required post-accept).
+- **OD-4 (A) — Refuse `reissue_guest_access` on `counterpart_account`-bound deals:** enforce inside the locked `reissue_guest_access` RPC (`contracts FOR UPDATE`) returning `counterpart_account_bound` (mapped to `409`), preserving separation between verified counterpart-account deals and unverified guest bearers (Row 11 D2).
+- **OD-5 — Guest API v1 freeze (5a-i) & C4e log-privacy remediation in Row 12 (5b):**
+  - **5a (i):** keep `guest-contract-events` v1 wire byte-identical for legacy compatibility; direct new/external agents to `?response_version=2` (and `delegated-counterpart-read` uses the strict v2/receipt boundary from day one).
+  - **5b:** migrate the pre-existing `guest-contract-events/index.ts:108` `.eq('guest_access_token', guestToken)` PostgREST `GET` filter to a `service_role` POST RPC **inside Row 12** (Migration 12c) so `guest_access_token` never appears in `GET` URLs.
+- **OD-6 (A) — Dedicated default-off feature flags:** `ENTRY_DELEGATED_COUNTERPART_READ` and `ENTRY_DELEGATED_COUNTERPART_APPEND`, defaulting off (`503`) for independent rollout and containment separate from live Phase 1 owner flags.
+
+---
+
 ### [2026-12-05] — Row 11 R3 E2E approvals (Kenji via 棟梁)
 
 **Decision / Approval Record** (Source: Kenji via 棟梁, Grok Bot chat, America/Toronto times, 2026-12-05; relayed verbatim in `.ada/agy-task43-prompt.md`). All approvals below apply to hosted E2E `yqjtawffpesplqyurlpj` (`trustflow-e2e`) only; production (`fqgpzhwvvfsxswlnbbgg`, Row 14) and git push remain out of scope.
