@@ -92,7 +92,10 @@ const STATUS_RESPONSES: Record<string, { error: string, status: number }> = {
   // Before acceptance there is no counterparty to issue to, and the invite
   // token is still live and still the right thing to re-share. Minting a guest
   // credential here would be a way into the agreement that skips accepting it.
-  not_accepted: { error: 'not_accepted',       status: 409 },
+  not_accepted:              { error: 'not_accepted',              status: 409 },
+  // OD-4 A: an agreement accepted by a verified counterpart account cannot be
+  // reissued a guest capability token; the bound account is authoritative.
+  counterpart_account_bound: { error: 'counterpart_account_bound', status: 409 },
 }
 
 Deno.serve(async (req: Request) => {
@@ -144,7 +147,7 @@ Deno.serve(async (req: Request) => {
     const { data: contract, error: contractError } = await admin
       .from('contracts')
       .select('id, project_name, dod, amount_jpy, amount_minor, currency, deadline, performed_by, '
-        + 'earner_display_name, earner_user_id, invited_hirer_email, hirer_email, '
+        + 'earner_display_name, earner_user_id, counterpart_account_id, invited_hirer_email, hirer_email, '
         + 'invite_token_used_at')
       .eq('id', contract_id)
       .maybeSingle()
@@ -154,6 +157,7 @@ Deno.serve(async (req: Request) => {
     // Checked here for a clear answer, and again inside the transaction
     // because that function is SECURITY DEFINER and must not trust its caller.
     if (contract.earner_user_id !== earnerUserId) return json({ error: 'not_the_owner' }, 403)
+    if (contract.counterpart_account_id) return json({ error: 'counterpart_account_bound' }, 409)
 
     const guestAccessToken = crypto.randomUUID()
     const guestAccessTokenExpiresAt = new Date(

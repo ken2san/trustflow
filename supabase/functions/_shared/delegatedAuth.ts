@@ -126,6 +126,7 @@ export const DELEGATED_UNAVAILABLE = { error: 'delegated_append_unavailable', st
 
 const AUTHORIZATION_REFUSALS = new Set([
   'malformed', 'grant_unknown', 'secret_mismatch', 'issuer_kind', 'issuer_not_owner',
+  'issuer_is_owner', 'not_accepted', 'account_bound', 'invite_generation', 'account',
   'revoked', 'expired', 'scope', 'allowlist',
 ])
 const GATE_STATES = new Set(['gate_closed', 'gate_missing'])

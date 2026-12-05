@@ -80,6 +80,7 @@ import {
 import {
   DELEGATED_TYPES, buildDelegatedEventV5, finalRecordedTree, inDelegatedDomain,
 } from '../_shared/delegatedEvent.ts'
+import { executeCounterpartDelegatedAppend } from '../_shared/delegatedCounterpartAppendHandler.ts'
 
 // CORS is per request now, from ../_shared/cors.ts: the allowed origin depends
 // on who asked, so there is no constant to share. A caller that sends no Origin
@@ -260,9 +261,13 @@ async function delegatedAppend(
   body: Record<string, unknown>,
   op: { type: string, contractId: string, payload: unknown, idempotencyKey: string | null },
 ): Promise<Response> {
-  // The whole route is off until the gate decision (§4c). Same pattern as
-  // ENTRY_CREDENTIAL_ISSUANCE.
-  if (Deno.env.get('ENTRY_DELEGATED_APPEND') !== 'on') return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+  // Owner append is behind ENTRY_DELEGATED_APPEND; counterpart append is
+  // independently default-off behind ENTRY_DELEGATED_COUNTERPART_APPEND (OD-6 A).
+  const ownerEnabled = Deno.env.get('ENTRY_DELEGATED_APPEND') === 'on'
+  const counterpartEnabled = Deno.env.get('ENTRY_DELEGATED_COUNTERPART_APPEND') === 'on'
+  if (!ownerEnabled && !counterpartEnabled) {
+    return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+  }
   // Authority comes from the resolved grant, never the body.
   if ('credential_id' in body || 'issuer_kind' in body) return json({ error: 'authority_is_server_derived' }, 400)
   // Body shape is settled before admission and answered the same for every
@@ -343,6 +348,45 @@ async function delegatedAppend(
     return json({ error: 'insert_failed' }, 500)
   }
 
+  const runCounterpart = () => executeCounterpartDelegatedAppend(
+    { credentialId: delegation.credentialId, secretHash: delegation.secretHash },
+    op,
+    {
+      json,
+      db: {
+        readContract: async (contractId) => {
+          const { data, error } = await admin
+            .from('contracts')
+            .select('id, state, project_name, dod, amount_jpy, amount_minor, currency, deadline, performed_by, '
+              + 'earner_display_name, earner_user_id, counterpart_account_id, invite_token_used_at')
+            .eq('id', contractId)
+            .maybeSingle()
+          return { data: data as unknown as Record<string, unknown> | null, error }
+        },
+        readTipHash: async (contractId) => {
+          const { data, error } = await admin
+            .from('events')
+            .select('event_hash')
+            .eq('contract_id', contractId)
+            .not('event_hash', 'is', null)
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
+            .limit(1)
+            .maybeSingle()
+          return { data: data as { event_hash?: string | null } | null, error }
+        },
+        appendCounterpart: async (args) => {
+          const { data, error } = await admin.rpc('append_delegated_counterpart_event', args)
+          return { data: data as { status?: string, event?: unknown } | null, error }
+        },
+      },
+    },
+  )
+
+  if (!ownerEnabled) {
+    return await runCounterpart()
+  }
+
   // AUTHORIZE BEFORE READING ANYTHING ABOUT THE DEAL (Antigravity M1).
   // replay_delegated_event runs the resolver and the locked-role check under
   // the contract lock on EVERY request, keyed or not; a null key answers
@@ -355,6 +399,12 @@ async function delegatedAppend(
       ...grant, p_type: op.type, p_idempotency_key: op.idempotencyKey,
     })
     if (error) return rpcFault(error)
+    if (data?.status === 'issuer_kind') {
+      if (!counterpartEnabled) {
+        return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+      }
+      return await runCounterpart()
+    }
     if (data?.status !== 'none') {
       return answer(data?.status, data?.event) ?? json({ error: 'lookup_failed' }, 500)
     }

@@ -102,11 +102,12 @@ Deno.serve(async (req: Request) => {
     )
 
     // The token IS the contract identity. Nothing in the request selects it.
-    const { data: contract, error: contractError } = await admin
-      .from('contracts')
-      .select('id, project_name, dod, amount_jpy, amount_minor, currency, deadline, state, performed_by, earner_user_id, counterpart_account_id, earner_display_name, hirer_email, guest_access_token_expires_at')
-      .eq('guest_access_token', guestToken)
-      .maybeSingle()
+    // OD-5b: looked up via service_role POST RPC so guest_access_token never
+    // appears in a PostgREST GET URL query string.
+    const { data: contract, error: contractError } = await admin.rpc(
+      'lookup_guest_contract_by_token',
+      { p_guest_token: guestToken },
+    )
 
     if (contractError) return json({ error: 'lookup_failed' }, 500)
     // Same response for "no such token" and "malformed token": a caller learns
