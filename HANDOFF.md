@@ -1577,3 +1577,6 @@ Kept as constraints, not stories.
 
 - Codex T292 — REVISE on `daf5c17`: six explicit content columns, source-only filter, row limit, both pins, 150/150 fabricated tests and lint verified. Path coalesce hides disagreement between two populated flat path aliases from audit consensus. See `.ada/codex-report-292.md`. No credential or hosted access.
 - 2026-12-05 T395h (Claude): fixed Codex T292 REVISE. When both `request.pathname` and `request.path` are set and differ (after trimming spaces), `pathname` is `''`, which the audit treats as an invalid alias, so a conflict fails closed. With a single key, that key is used. ClickHouse semantics were measured on E2E with constants only, and the final SQL was accepted with `limit 0`. Tests 155/155, including audit-level cases for one key, both keys agreeing and both conflicting; ESLint clean. Awaiting Codex T293.
+
+- Codex T293 — GO for Kenji to rerun the documented one-line fetch chain once at `68a4f94`. Path alias disagreement now rejects the anchor. Both pins, 155/155 fabricated tests and lint independently verified. No hosted or credential access. See `.ada/codex-report-293.md`. Row 11 release remains NO-GO.
+- 2026-12-05 11:14 ET Codex T293 **GO** on `68a4f94`: Kenji may rerun the same one-line command once (no captures were written by the first run). Supplied-window evidence only; Row 11 release NO-GO.
