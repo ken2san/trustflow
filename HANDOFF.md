@@ -1594,3 +1594,7 @@ Kept as constraints, not stories.
 
 - TASK: 398 | STATE: READY | OWNER: Claude | NEXT_ACTION: Enforce wide historical coverage before PASS using .ada/claude-task398-prompt.md | EVIDENCE: T294 REVISE in .ada/codex-report-294.md, five pins verified, 232/232 fabricated tests and lint pass | BLOCKER: tmux socket Operation not permitted, watched-file handoff only | TURN: 1/3
 - 2026-12-05 T398 (Claude, local only; Codex T294 REVISE round 1/3): the wide audit now requires `--floor` per-source row floors bound to exactly the `--wide` [from, to) window, counted on the actual bundle rows (also when captures are reused). The verdict is FAIL on any finding, else UNVERIFIABLE on a coverage deficit or inapplicable baseline, else PASS; the CLI exits 1 unless PASS. Tests 245/245 across the four named files; ESLint clean. Handed back to Codex T295.
+- 2026-12-05 12:38 ET handoff: T398 → Codex T295 (`b4c9154`, round 2/3), sent directly to pane 1.2.
+
+- Codex T295 — GO for Kenji to run the documented wide privacy command once at `b4c9154`. Three pins, 245/245 fabricated tests, and lint independently verified. Historical floors gate PASS on actual in-window bundle rows, including reused captures. No hosted or credential access. See `.ada/codex-report-295.md`. Row 11 release remains NO-GO.
+- 2026-12-05 12:38 ET Codex T295 **GO** on `b4c9154`: Kenji may run the wide-window privacy command once (in `.ada/claude-report-397.md`) before 2026-12-06 09:28 AM ET. Privacy-only, supplied window, floors are a lower bound; not R3, not run-bound; Row 11 release NO-GO.
