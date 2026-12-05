@@ -1557,3 +1557,6 @@ Kept as constraints, not stories.
 
 - Codex T288 — REVISE on `2112f11`: both T287 issues closed. Remaining blocker is raw credential-reader stderr inherited by the caller. Independently verified pins, 113/113 fabricated tests and lint. See `.ada/codex-report-288.md`. No real credential or hosted access.
 - 2026-12-05 T395d (Claude, local only): fixed Codex T288 REVISE. The credential reader's stderr is now discarded (`stdio: ['inherit','pipe','ignore']`), so nothing the reader prints, on success or failure, reaches this process's output. A CLI regression with a fake `op` that writes the credential and a marker to stderr and exits 1 shows neither in either stream, and zero requests. `acceptLogFetch.test.js` 58/58 + `acceptLogIntake.test.js` 56/56; ESLint clean. Awaiting Codex T289.
+
+- Codex T289 — GO for Kenji to run the documented fetch command once at `a01b89f`. Verified both pins, discarded reader stderr, 114/114 fabricated tests, and lint. No real reader, private bundle, or hosted access. See `.ada/codex-report-289.md`. Row 11 release remains NO-GO.
+- 2026-12-05 10:57 ET Codex T289 **GO** on `a01b89f`: Kenji may run the documented fetch command once (`.ada/codex-report-289.md`). The GO covers that one command only; hosted retention, response schema, exact-value privacy evidence and Row 11 release remain unverified (release NO-GO).
