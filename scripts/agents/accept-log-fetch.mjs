@@ -2,51 +2,64 @@
 // Hosted log fetch for the positive log audit (Row 11, R11-6). Kenji runs it;
 // workers never do, because it needs his Supabase Management API token.
 //
-//   SUPABASE_ACCESS_TOKEN="$(op read '<Kenji's op:// reference>')" \
-//     TF_CHANNEL_DIR=/tmp/tf-r116-normal.yVuSY8 node scripts/agents/accept-log-fetch.mjs
+//   set +x; set -o pipefail
+//   op read '<Kenji's op:// reference>' | \
+//     TF_CHANNEL_DIR=/tmp/tf-r116-normal.yVuSY8 node scripts/agents/accept-log-fetch.mjs --token-stdin
 //
-// The token is read from SUPABASE_ACCESS_TOKEN once, removed from this
-// process's environment, and only ever sent as the Authorization header to
-// https://api.supabase.com. It is never written, printed, or put in a URL.
+// The token arrives ONLY on stdin from a pipe: never in an environment
+// variable (any process environment is visible from process start), argv, a
+// URL, a file, or output. A TTY stdin, an empty one (the reader failed), or a
+// SUPABASE_ACCESS_TOKEN in the environment is refused before any request. The
+// token is sent only as the Authorization header to https://api.supabase.com.
+// Keep shell tracing and HTTP debug output off while running it.
 //
-// For each of the four sources it makes exactly two GET requests to
-// /v1/projects/yqjtawffpesplqyurlpj/analytics/endpoints/logs, both over the
-// run window from scripts/agents/accept-log-intake.mjs (runWindow), both
-// filtered ONLY by `source`:
+// For each source it makes exactly two GET requests to
+// /v1/projects/yqjtawffpesplqyurlpj/analytics/endpoints/logs, over the run
+// window from accept-log-intake.mjs (runWindow), filtered ONLY by `source`:
 //   1. rows:  select * (plus top-level aliases the audit reads) ... limit ROW_LIMIT
 //   2. count: select count(*) ... (separate completeness evidence, v3 recipe)
-// It refuses to start before the window's fetch-not-before time, and refuses
-// any project ref other than E2E.
+// It refuses before the window's fetch-not-before time and any ref but E2E.
 //
-// Each successful rows response becomes <dir>/capture/<source>.json (0700 dir,
-// 0600 file, staged then linked: never overwritten). An existing capture is
-// skipped untouched, so a rerun fetches only what is missing. Completeness is
-// recorded as {method: "count_query", total_count} only when the count query
-// returned one integer; otherwise {method: "unknown"} and `truncated: null`,
-// and the intake rejects it. `truncated: false` is written only when the
-// count equals the rows returned and that is below the limit.
+// A capture <dir>/capture/<source>.json (0700 dir, 0600 file, staged then
+// linked, never overwritten) is published ONLY when it is usable evidence:
+//   - each response is read as a stream, capped at MAX_RESPONSE_BYTES of raw
+//     bytes (cancelled on overflow), strict UTF-8, an object with a `result`
+//     array and no non-null `error`;
+//   - neither response nor the capture contains the request credential (exact,
+//     case-insensitive or percent-encoded): such a capture is withheld;
+//   - the count returned one integer equal to the rows returned, and the rows
+//     are fewer than ROW_LIMIT (so `truncated: false` is proven, not assumed);
+//   - the serialized capture fits the intake's per-file cap.
+// Anything else publishes nothing for that source and exits non-zero, so a
+// rerun fetches it again; existing captures are skipped untouched.
 //
-// Output: one line per source with a status label and row/count numbers, never
-// a row, value, URL with parameters, or the token.
+// Output: one line per source with a status label and numbers, never a row,
+// value, URL with parameters, or the token.
+//
+// Unverified against hosted output: the response envelope ({result, error})
+// and the log_attributes keys behind the aliases. An envelope mismatch is a
+// label with nothing published. The audit's 201 anchor needs path, status and
+// execution id; if those aliases are wrong it reports missing_positive_anchor
+// (FAIL). function_id is optional identity and may be absent.
 
 import path from 'node:path'
-import { lstatSync, mkdirSync } from 'node:fs'
+import { lstatSync, mkdirSync, readSync } from 'node:fs'
+import { isatty } from 'node:tty'
 import { pathToFileURL } from 'node:url'
 import { ClientError, assertPrivateDir } from '../lib/delegatedClient.mjs'
 import { REQUIRED_LOG_SOURCES } from './accept-log-audit.mjs'
-import { publishAtomically, runWindow } from './accept-log-intake.mjs'
+import { MAX_CAPTURE_BYTES, publishAtomically, runWindow } from './accept-log-intake.mjs'
 
 export const E2E_PROJECT_REF = 'yqjtawffpesplqyurlpj'
 export const API_ORIGIN = 'https://api.supabase.com'
 export const ROW_LIMIT = 1000
 export const TOKEN_ENV = 'SUPABASE_ACCESS_TOKEN'
+export const MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 const TIMEOUT_MS = 60_000
-const MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+const TOKEN_RE = /^[\x21-\x7e]{20,512}$/
 
 // Top-level aliases the audit recognizes. Values in log_attributes are strings;
 // a missing key reads as '', so nullIf keeps it out (the audit ignores null).
-// Key names are not verified against hosted output: a wrong one stays null and
-// the audit fails closed (missing anchor), never a false pass.
 const ALIASES = [
   "nullIf(log_attributes['request.path'], '') as pathname",
   "toInt32OrNull(nullIf(log_attributes['response.status_code'], '')) as status_code",
@@ -63,15 +76,75 @@ export function queriesFor(source) {
   }
 }
 
-/** Read the token once and remove it from the environment. */
-export function takeToken(env = process.env) {
-  const token = env[TOKEN_ENV]
-  delete env[TOKEN_ENV]
-  if (typeof token !== 'string' || !/^\S{20,512}$/.test(token)) throw new ClientError(`${TOKEN_ENV} is not set (or not a token)`)
+/**
+ * The token from a piped stdin (at most 1 KiB, one line). Refuses a TTY, an
+ * empty pipe (the credential reader failed), or the token in the environment.
+ * `fd`, `env` and `isTty` are injectable for tests.
+ */
+export function takeTokenFromStdin({ fd = 0, env = process.env, isTty = isatty } = {}) {
+  if (env[TOKEN_ENV] !== undefined) throw new ClientError(`refusing: ${TOKEN_ENV} is set in the environment; pipe the token on stdin instead`)
+  if (isTty(fd)) throw new ClientError('refusing: stdin is a terminal; pipe the token from the credential reader')
+  const buf = Buffer.alloc(1025)
+  let n = 0
+  try {
+    for (;;) {
+      const got = readSync(fd, buf, n, buf.length - n, null)
+      if (got === 0) break
+      n += got
+      if (n > 1024) throw new ClientError('refusing: stdin is longer than a token')
+    }
+  } catch (e) {
+    if (e instanceof ClientError) throw e
+    throw new ClientError('refusing: cannot read the token from stdin')
+  }
+  const token = buf.subarray(0, n).toString('utf8').replace(/\r?\n$/, '')
+  buf.fill(0)
+  if (!TOKEN_RE.test(token)) throw new ClientError('refusing: no token on stdin (did the credential reader fail?)')
   return token
 }
 
-/** One GET to the logs endpoint. Returns { ok, rows } or { ok: false, label }; never throws text from the wire. */
+/** Decode each run of %XX escapes (up to 3 rounds); an undecodable run is left as is. */
+function percentDecoded(text) {
+  let cur = text
+  for (let round = 0; round < 3; round += 1) {
+    const next = cur.replace(/(?:%[0-9a-f]{2})+/gi, run => { try { return decodeURIComponent(run) } catch { return run } })
+    if (next === cur) break
+    cur = next
+  }
+  return cur
+}
+
+/** True when `text` carries the credential: exact, case-insensitive, or after percent-decoding. */
+export function carriesCredential(text, token) {
+  const needle = token.toLowerCase()
+  return text.toLowerCase().includes(needle) || percentDecoded(text).toLowerCase().includes(needle)
+}
+
+/** A response body as text, read as a stream with a raw-byte cap, strict UTF-8. */
+async function readCapped(res) {
+  const body = res?.body
+  if (!body || typeof body.getReader !== 'function') return { label: 'unexpected_shape' }
+  const reader = body.getReader()
+  const chunks = []
+  let n = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      n += value.byteLength
+      if (n > MAX_RESPONSE_BYTES) {
+        try { await reader.cancel() } catch { /* already closed */ }
+        return { label: 'oversized_response' }
+      }
+      chunks.push(value)
+    }
+  } catch {
+    return { label: 'read_error' }
+  }
+  try { return { text: new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)) } } catch { return { label: 'not_utf8' } }
+}
+
+/** One GET to the logs endpoint. Returns { ok, rows } or { ok: false, label }; never text from the wire. */
 async function query({ fetchImpl, token, projectRef, sql, fromIso, toIso }) {
   const url = new URL(`/v1/projects/${projectRef}/analytics/endpoints/logs`, API_ORIGIN)
   url.searchParams.set('sql', sql)
@@ -84,12 +157,15 @@ async function query({ fetchImpl, token, projectRef, sql, fromIso, toIso }) {
   } catch {
     return { ok: false, label: 'network_error' }
   }
-  if (!res || res.status !== 200) return { ok: false, label: `http_${Number.isInteger(res?.status) ? res.status : 'unknown'}` }
-  let text
-  try { text = await res.text() } catch { return { ok: false, label: 'read_error' } }
-  if (typeof text !== 'string' || text.length > MAX_RESPONSE_BYTES) return { ok: false, label: 'oversized_response' }
+  if (!res || res.status !== 200) {
+    try { await res?.body?.cancel?.() } catch { /* nothing to cancel */ }
+    return { ok: false, label: `http_${Number.isInteger(res?.status) ? res.status : 'unknown'}` }
+  }
+  const read = await readCapped(res)
+  if (read.label) return { ok: false, label: read.label }
+  if (carriesCredential(read.text, token)) return { ok: false, label: 'credential_reflected' }
   let body
-  try { body = JSON.parse(text) } catch { return { ok: false, label: 'not_json' } }
+  try { body = JSON.parse(read.text) } catch { return { ok: false, label: 'not_json' } }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, label: 'unexpected_shape' }
   if (body.error !== undefined && body.error !== null) return { ok: false, label: 'api_error' }
   if (!Array.isArray(body.result)) return { ok: false, label: 'unexpected_shape' }
@@ -106,11 +182,12 @@ export function countFrom(rows) {
 }
 
 /**
- * Fetch all four sources into <dir>/capture/. Returns per-source results with
- * labels and numbers only.
+ * Fetch the missing sources into <dir>/capture/. Returns per-source results
+ * with labels and numbers only; `ok` and `exists` are the only success labels.
  */
-export async function fetchSources({ dir: given, token, projectRef = E2E_PROJECT_REF, fetchImpl = globalThis.fetch, now = () => Date.now() }) {
+export async function fetchSources({ dir: given, token, projectRef = E2E_PROJECT_REF, fetchImpl = globalThis.fetch, now = () => Date.now(), captureCap = MAX_CAPTURE_BYTES }) {
   if (projectRef !== E2E_PROJECT_REF) throw new ClientError('refusing: project ref is not the E2E project')
+  if (typeof token !== 'string' || !TOKEN_RE.test(token)) throw new ClientError('refusing: no token')
   if (!given) throw new ClientError('TF_CHANNEL_DIR is not set')
   const dir = assertPrivateDir(given)
   const win = runWindow(dir)
@@ -132,20 +209,22 @@ export async function fetchSources({ dir: given, token, projectRef = E2E_PROJECT
     const rowsRes = await query({ fetchImpl, token, projectRef, sql: q.rows, fromIso, toIso })
     const fetchedAt = new Date(now()).toISOString()
     if (!rowsRes.ok) { results.push({ source, label: rowsRes.label }); continue }
-    const countRes = await query({ fetchImpl, token, projectRef, sql: q.count, fromIso, toIso })
-    const total = countRes.ok ? countFrom(countRes.rows) : null
     const rows = rowsRes.rows
-    const proven = total !== null
-    const container = {
+    const countRes = await query({ fetchImpl, token, projectRef, sql: q.count, fromIso, toIso })
+    if (!countRes.ok) { results.push({ source, label: `incomplete_count_${countRes.label}`, rows: rows.length, count: null }); continue }
+    const total = countFrom(countRes.rows)
+    if (total === null) { results.push({ source, label: 'incomplete_count_unreadable', rows: rows.length, count: null }); continue }
+    if (rows.length >= ROW_LIMIT) { results.push({ source, label: 'incomplete_full_page', rows: rows.length, count: total }); continue }
+    if (total !== rows.length) { results.push({ source, label: 'incomplete_count_mismatch', rows: rows.length, count: total }); continue }
+
+    const serialized = JSON.stringify({
       source, status: 'ok', project_ref: projectRef, window_from: fromIso, window_to: toIso, fetched_at: fetchedAt,
-      row_limit: ROW_LIMIT,
-      truncated: proven && total === rows.length && rows.length < ROW_LIMIT ? false : null,
-      completeness: proven ? { method: 'count_query', total_count: total } : { method: 'unknown' },
-      rows,
-    }
-    const published = publishAtomically(captureDir, file, JSON.stringify(container))
-    results.push({ source, label: published === 'published' ? (proven ? 'ok' : `ok_count_${countRes.ok ? 'unreadable' : countRes.label}`) : published,
-      rows: rows.length, count: total })
+      row_limit: ROW_LIMIT, truncated: false, completeness: { method: 'count_query', total_count: total }, rows,
+    })
+    if (carriesCredential(serialized, token)) { results.push({ source, label: 'credential_reflected', rows: rows.length, count: total }); continue }
+    if (Buffer.byteLength(serialized, 'utf8') > captureCap) { results.push({ source, label: 'capture_too_large', rows: rows.length, count: total }); continue }
+    const published = publishAtomically(captureDir, file, serialized)
+    results.push({ source, label: published === 'published' ? 'ok' : published, rows: rows.length, count: total })
   }
   return results
 }
@@ -155,10 +234,12 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     process.umask(0o077)
     const args = process.argv.slice(2)
     let projectRef = E2E_PROJECT_REF
-    if (args.length === 2 && args[0] === '--project-ref') projectRef = args[1]
-    else if (args.length !== 0) throw new ClientError('usage: accept-log-fetch.mjs [--project-ref yqjtawffpesplqyurlpj]')
+    if (args.length === 3 && args[0] === '--token-stdin' && args[1] === '--project-ref') projectRef = args[2]
+    else if (!(args.length === 1 && args[0] === '--token-stdin')) {
+      throw new ClientError('usage: <credential reader> | accept-log-fetch.mjs --token-stdin [--project-ref yqjtawffpesplqyurlpj]')
+    }
     if (projectRef !== E2E_PROJECT_REF) throw new ClientError('refusing: project ref is not the E2E project')
-    const token = takeToken()
+    const token = takeTokenFromStdin()
     const results = await fetchSources({ dir: process.env.TF_CHANNEL_DIR, token, projectRef })
     for (const r of results) {
       console.log(`fetch: ${r.source} ${r.label}${r.rows === undefined ? '' : ` rows=${r.rows} count=${r.count ?? 'unknown'}`}`)

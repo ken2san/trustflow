@@ -4,7 +4,8 @@ Last updated: **2026-12-05** (T395). Current state:
 - **M2 is MET** (2026-12-04, Kenji OK 12:47 PM ET). **Row 10 is complete on production** (E4 live; prod gate `ENTRY_CREDENTIAL_ISSUANCE=on`; 8b PASS). Rollback target (flagless) `dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`, only with Kenji's OK.
 - **Row 11 (counterpart one-shot accept): release NO-GO.**
   - **R11-6 normal-only hosted E2E PASS** (2026-12-05 09:38 ET, `r11-6-normal-02`): one ordinary acceptance, offline receipt VERIFIED, then the gate was closed, `ENTRY_DELEGATED_ACCEPT` was removed, and the test grant was revoked (readback vs `B2` PASS). This is **not** formal R3 evidence.
-  - **Still pending:** the four-source log fetch and the exact-value scan with run-binding. The local chain is fetch `accept-log-fetch.mjs` (T395, Kenji runs it, token is his) → intake `accept-log-intake.mjs` (v3, Codex GO) → audit `accept-log-audit.mjs` (rev 2, Codex GO, `anchor=unverified_window_match`). Private run dir `/tmp/tf-r116-normal.yVuSY8` is retained 0700/0600.
+  - **Still pending:** the four-source log fetch and the exact-value scan of the supplied window. The scan is not run-bound: the 201 is reported as `anchor=unverified_window_match`, `scope=supplied_window_only`. The local chain is fetch `accept-log-fetch.mjs` (T395/T395b, Kenji runs it, token piped on stdin; Codex T286 NO-GO on `a258a6c`, fixes awaiting re-review) → intake `accept-log-intake.mjs` (v3, Codex GO) → audit `accept-log-audit.mjs` (rev 2, Codex GO). Private run dir `/tmp/tf-r116-normal.yVuSY8` is retained 0700/0600.
+  - **Unverified on hosted:** log retention, the response envelope (`{result, error}`; anything else is withheld), and the `log_attributes` keys behind the path/status/execution-id aliases. If those are wrong, the expected anchor is missing and the audit FAILs. `function_id` is optional identity, and its absence does not invalidate the window scan.
   - **Deadline (assumed ~1 day log retention, unverified):** fetch before **2026-12-06 09:28 AM ET**.
   - **Formal R3 is not waived.** A pass of the positive audit is neither R3 nor a release pass.
 - **Row 12:** prep note only (`.ada/agy-row12-prep-note.md`, Codex GO for prep); implementation waits for Row 11 sign-off.
@@ -1541,3 +1542,12 @@ Kept as constraints, not stories.
   - **Verification:** not run against hosted logs. Tests (mocked HTTP): `acceptLogFetch.test.js` 28/28 + `acceptLogIntake.test.js` 56/56; ESLint clean. The commit also adds the Codex-GO intake v3 and audit rev 2 with their tests, since the fetch imports them.
   - **Unverified on hosted:** the response body shape (`{result, error}`) and the `log_attributes` key names. A mismatch fails closed.
   - Report: `.ada/claude-report-395.md`.
+
+- Codex T286: NO-GO on fetch commit `a258a6c`. Independent local pins, 84/84 mocked tests, and lint verified. Remaining issues include post-buffer response size checks, possible credential reflection into captures, and unusable captures reported as successful. See `.ada/codex-report-286.md`. Hosted access and credentials were outside review scope.
+- 2026-12-05 T395b (Claude, local only): fixed Codex T286 NO-GO 1–4 in `accept-log-fetch.mjs`.
+  1. Responses are streamed with a raw-byte cap (8 MiB, cancelled on overflow) and decoded as strict UTF-8. The serialized capture, wrapper included, is checked against the intake per-file cap before publishing.
+  2. The token now arrives only on stdin from a pipe (`op read … | node … --token-stdin`). A TTY, an empty pipe, or `SUPABASE_ACCESS_TOKEN` set in the env is refused before any request. A response or capture carrying the credential (exact, case-insensitive or percent-decoded) is withheld as `credential_reflected`.
+  3. A capture is published only when completeness is proven (one integer count == rows < 1000). Otherwise it gets an `incomplete_*` label, a non-zero exit and no file, so a rerun refetches it.
+  4. HANDOFF/report wording now qualifies the scan as supplied-window only and lists the hosted unknowns.
+
+  Tests (mocked HTTP, invented): `acceptLogFetch.test.js` 48/48 + `acceptLogIntake.test.js` 56/56; ESLint clean. Not run against hosted logs. Awaiting Codex re-review (T287).
