@@ -3,30 +3,37 @@
 // Step 3 option (b) (OTP-free, issuance flag never enabled).
 //
 // Two explicit, single-shot stages (never auto-retried after an ambiguous write):
-//   1. `create-deal` — creates one test-only E2E deal via `rpc/create_entry_contract`
-//      as the QA earner, inviting the counterpart test mailbox read from private
-//      0600 `fixture-input.json` inside the 0700 `TF_CHANNEL_DIR`.
-//   2. `mint-grant`  — generates one `counterpart_account` grant locally
-//      (scopes: ['read', 'accept'], TTL: 1 hour), writes `<grant_id>.<secret>`
-//      to 0600 `grant` (never sending the raw secret over the wire), calls the
-//      reviewed `rpc/issue_entry_agent_credential` on E2E with `sha256(secret)`,
-//      and on confirmed issuance writes 0600 `accept.json` for
-//      `scripts/agents/counterpart-accept-agent.mjs`.
+//   1. `create-deal` — authenticates ephemerally in memory (no persistent session
+//      cache write, no repo-local private files), verifies the loaded QA earner
+//      identity matches the independently approved `approved_earner_user_id` and
+//      that the operator-verified `counterpart_lookup` is bound to the same
+//      fixture intent/run/normalized email, creates one test-only E2E deal via
+//      `rpc/create_entry_contract`, and writes 0600 `deal.private.json`.
+//   2. `mint-grant`  — re-verifies both bound actors, generates one
+//      `counterpart_account` grant locally (scopes: ['read', 'accept'], TTL: 1 h),
+//      writes `<grant_id>.<secret>` to 0600 `grant` (never sending raw secret
+//      over the wire), calls reviewed `rpc/issue_entry_agent_credential` via
+//      project-wide E2E `service_role` (requires separate approval — see runbook),
+//      performs an authoritative `entry_agent_credentials` readback checking
+//      deal, actor, scope, TTL, non-revoked state, and exact non-null
+//      `invite_hash` (rejecting any already-accepted/unbound variant), and ONLY
+//      then writes 0600 `accept.json` for `counterpart-accept-agent.mjs`.
 //
 // E2E ONLY (`yqjtawffpesplqyurlpj`). Zero secrets, invite tokens, grant tokens,
-// or email addresses in CLI args or stdout/stderr. Every private file is
-// owner-only (0600), non-symlink, inside a 0700 non-symlink channel directory.
+// or email addresses in CLI args or stdout/stderr. All private files live in a
+// 0700 non-symlink `TF_CHANNEL_DIR` strictly outside the repository root.
 
 import path from 'node:path'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
 import { link, open, rename, unlink } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { E2E_PROJECT_REF, assertE2EProject } from '../lib/e2eGuard.mjs'
 import { E2E_ORIGIN, installPinnedFetch, isPinned } from '../lib/pinnedFetch.mjs'
 import { ClientError, PUBLISHABLE_TOKEN, RUN_ID, UUID, assertPrivateDir, word } from '../lib/delegatedClient.mjs'
 import { writeCredentialFile } from '../lib/credentialFile.mjs'
+import { readPublishableKey } from '../../tests/e2e/publishableKey.js'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -47,12 +54,15 @@ export const GRANT_TTL_MS = 60 * 60 * 1000 // exact 1 hour
 export const DEAL_DEADLINE_DAYS = 14
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
+const VERIFIED_BY_RE = /^[A-Za-z0-9._:-]{2,64}$/
+const HEX64_RE = /^[0-9a-f]{64}$/
 const JWT_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
 const SECRET_KEY_RE = /^sb_secret_[A-Za-z0-9_-]+$/
 const SAFE_REASON_RE = /^[a-z0-9_:-]{1,64}$/
 const OWNER_ONLY = 0o600
 
 const sha256Hex = s => createHash('sha256').update(s, 'utf8').digest('hex')
+export const normalizeEmail = s => (typeof s === 'string' ? s.trim().toLowerCase() : '')
 
 /** Reduce any reason to a safe normalized label (never raw errors or bodies). */
 export function safeReason(v, fallback = 'unexpected_error') {
@@ -69,7 +79,7 @@ export function safeReason(v, fallback = 'unexpected_error') {
 export function parseCliArgs(argv) {
   if (!Array.isArray(argv) || argv.length !== 1 || !ALLOWED_STAGES.includes(argv[0])) {
     throw new ClientError(
-      'usage: TF_CHANNEL_DIR=<0700 dir> node scripts/agents/r11-6-fixture-helper.mjs <create-deal|mint-grant> (no extra args allowed)',
+      'usage: TF_CHANNEL_DIR=<0700 dir outside repo> node scripts/agents/r11-6-fixture-helper.mjs <create-deal|mint-grant> (no extra args allowed)',
     )
   }
   return argv[0]
@@ -98,6 +108,27 @@ export function verifyLinkedProjectRef(repoRoot = REPO_ROOT) {
     throw new ClientError('linked project-ref does not match E2E project')
   }
   return raw
+}
+
+/**
+ * Verify `dir` is a private 0700 non-symlink directory strictly OUTSIDE the
+ * repository root so private material never lands in the repo.
+ */
+export function assertChannelDirOutsideRepo(dir, repoRoot = REPO_ROOT) {
+  const resolved = assertPrivateDir(dir)
+  let realDir
+  let realRepo
+  try {
+    realDir = realpathSync(resolved)
+    realRepo = realpathSync(repoRoot)
+  } catch {
+    throw new ClientError('channel_dir_or_repo_unresolvable')
+  }
+  const rel = path.relative(realRepo, realDir)
+  if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+    throw new ClientError('channel_dir_must_be_outside_repo')
+  }
+  return resolved
 }
 
 /**
@@ -218,34 +249,111 @@ async function updatePrivateState(statePath, nextState) {
   }
 }
 
-/** Validate private `fixture-input.json` (never echoing any field value). */
-export function readFixtureInput(dir, { requireCounterpartIssuer = false } = {}) {
+/**
+ * Validate private `fixture-input.json` (never echoing any field value).
+ * Requires BOTH actors to be explicitly bound before any write:
+ *   - `approved_earner_user_id`: independently approved E2E QA earner UUID;
+ *   - `counterpart_lookup`: operator-verified E2E test-counterpart lookup
+ *     bound to the exact same `project_ref`, `run`, and normalized
+ *     `invited_hirer_email`, with `user_id !== approved_earner_user_id`.
+ */
+export function readFixtureInput(dir) {
   const raw = readPrivateJson(path.join(dir, 'fixture-input.json'), 'fixture-input.json')
   const bad = []
+  if (raw.project_ref !== E2E_PROJECT_REF) bad.push('project_ref')
   if (typeof raw.run !== 'string' || !RUN_ID.test(raw.run) || !raw.run.startsWith(TEST_RUN_PREFIX)) {
     bad.push('run')
   }
-  const email = typeof raw.invited_hirer_email === 'string' ? raw.invited_hirer_email.trim() : ''
-  if (!EMAIL_RE.test(email)) bad.push('invited_hirer_email')
-  if (requireCounterpartIssuer) {
-    if (typeof raw.counterpart_issuer_id !== 'string' || !UUID.test(raw.counterpart_issuer_id)) {
-      bad.push('counterpart_issuer_id')
-    }
-  } else if (raw.counterpart_issuer_id !== undefined && !UUID.test(String(raw.counterpart_issuer_id))) {
-    bad.push('counterpart_issuer_id')
+  if (typeof raw.approved_earner_user_id !== 'string' || !UUID.test(raw.approved_earner_user_id)) {
+    bad.push('approved_earner_user_id')
   }
+  const email = typeof raw.invited_hirer_email === 'string' ? raw.invited_hirer_email.trim() : ''
+  const normalizedInvitedEmail = normalizeEmail(email)
+  if (!EMAIL_RE.test(email)) bad.push('invited_hirer_email')
+
+  const lookup = raw.counterpart_lookup
+  if (!lookup || typeof lookup !== 'object' || Array.isArray(lookup)) {
+    bad.push('counterpart_lookup')
+  } else {
+    if (lookup.project_ref !== E2E_PROJECT_REF) bad.push('counterpart_lookup.project_ref')
+    if (lookup.run !== raw.run) bad.push('counterpart_lookup.run')
+    if (typeof lookup.user_id !== 'string' || !UUID.test(lookup.user_id)) {
+      bad.push('counterpart_lookup.user_id')
+    } else if (lookup.user_id === raw.approved_earner_user_id) {
+      bad.push('counterpart_lookup.user_id_matches_earner')
+    }
+    if (typeof lookup.normalized_email !== 'string'
+      || !EMAIL_RE.test(lookup.normalized_email)
+      || lookup.normalized_email !== normalizeEmail(lookup.normalized_email)
+      || lookup.normalized_email !== normalizedInvitedEmail) {
+      bad.push('counterpart_lookup.normalized_email')
+    }
+    if (typeof lookup.verified_by !== 'string' || !VERIFIED_BY_RE.test(lookup.verified_by)) {
+      bad.push('counterpart_lookup.verified_by')
+    }
+  }
+
   if (raw.counterparty_name !== undefined) {
-    if (typeof raw.counterparty_name !== 'string' || raw.counterparty_name.length === 0 || [...raw.counterparty_name].length > 200) {
+    if (typeof raw.counterparty_name !== 'string' || raw.counterparty_name.trim().length === 0 || [...raw.counterparty_name].length > 200) {
       bad.push('counterparty_name')
     }
   }
   if (bad.length) throw new ClientError(`fixture-input.json invalid in: ${bad.join(', ')}`)
   return {
+    project_ref: raw.project_ref,
     run: raw.run,
+    approved_earner_user_id: raw.approved_earner_user_id,
     invited_hirer_email: email,
-    counterpart_issuer_id: raw.counterpart_issuer_id ?? null,
+    normalized_invited_email: normalizedInvitedEmail,
+    counterpart_lookup: {
+      project_ref: lookup.project_ref,
+      run: lookup.run,
+      user_id: lookup.user_id,
+      normalized_email: lookup.normalized_email,
+      verified_by: lookup.verified_by,
+    },
     counterparty_name: raw.counterparty_name,
   }
+}
+
+/**
+ * Read ephemeral owner auth input from private 0600 `owner-auth.private.json`
+ * inside `TF_CHANNEL_DIR` (never `.env.e2e`, never `tests/e2e/.earner-session.json`).
+ * Supports `{ email, password }` for an in-memory password grant with ZERO
+ * persistent session cache write.
+ */
+export function readOwnerAuthInput(dir) {
+  const raw = readPrivateJson(path.join(dir, 'owner-auth.private.json'), 'owner-auth.private.json')
+  const email = typeof raw.email === 'string' ? raw.email.trim() : ''
+  const password = typeof raw.password === 'string' ? raw.password : ''
+  if (!EMAIL_RE.test(email) || password.length === 0) {
+    throw new ClientError('owner-auth.private.json invalid')
+  }
+  return { email, password }
+}
+
+/**
+ * Ephemeral in-memory QA earner sign-in on pinned E2E origin.
+ * Never writes a session cache file anywhere on disk.
+ */
+export async function ephemeralOwnerSession({ dir, getPublishableKey }) {
+  if (!isPinned()) throw new ClientError('pinned_fetch_not_installed')
+  const { email, password } = readOwnerAuthInput(dir)
+  const apiKey = await getPublishableKey()
+  if (typeof apiKey !== 'string' || !PUBLISHABLE_TOKEN.test(apiKey)) {
+    throw new ClientError('invalid_publishable_key')
+  }
+  const r = await fetch(`${E2E_ORIGIN}/auth/v1/token?grant_type=password`, {
+    method: 'POST',
+    headers: { apikey: apiKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  })
+  let body = null
+  try { body = JSON.parse(await r.text()) } catch { body = null }
+  if (r.status !== 200 || typeof body?.access_token !== 'string' || !UUID.test(body?.user?.id ?? '')) {
+    throw new ClientError('owner_session_failed')
+  }
+  return { token: body.access_token, userId: body.user.id, apiKey }
 }
 
 /**
@@ -306,12 +414,12 @@ export function buildTestDealPayload({ run, invitedHirerEmail, nowMs }) {
 }
 
 /** Default pinned PostgREST call for `create_entry_contract` (owner JWT). */
-async function postCreateDeal({ ownerToken, anonKey, payload }) {
+async function postCreateDeal({ ownerToken, apiKey, payload }) {
   if (!isPinned()) throw new ClientError('pinned_fetch_not_installed')
   const r = await fetch(`${E2E_ORIGIN}/rest/v1/rpc/create_entry_contract`, {
     method: 'POST',
     headers: {
-      apikey: anonKey,
+      apikey: apiKey,
       Authorization: `Bearer ${ownerToken}`,
       'Content-Type': 'application/json',
     },
@@ -322,20 +430,39 @@ async function postCreateDeal({ ownerToken, anonKey, payload }) {
   return { status: r.status, body }
 }
 
-/** Default pinned PostgREST call for `issue_entry_agent_credential` (service_role). */
-async function postIssueGrant({ serviceAuth, payload }) {
-  if (!isPinned()) throw new ClientError('pinned_fetch_not_installed')
-  const headers = {
-    apikey: serviceAuth.key,
-    'Content-Type': 'application/json',
-  }
+function serviceRoleHeaders(serviceAuth, extra = {}) {
+  const headers = { apikey: serviceAuth.key, ...extra }
   if (serviceAuth.kind === 'legacy_jwt') {
     headers.Authorization = `Bearer ${serviceAuth.key}`
   }
+  return headers
+}
+
+/** Default pinned PostgREST call for `issue_entry_agent_credential` (service_role). */
+async function postIssueGrant({ serviceAuth, payload }) {
+  if (!isPinned()) throw new ClientError('pinned_fetch_not_installed')
   const r = await fetch(`${E2E_ORIGIN}/rest/v1/rpc/issue_entry_agent_credential`, {
     method: 'POST',
-    headers,
+    headers: serviceRoleHeaders(serviceAuth, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
+  })
+  let body = null
+  try { body = JSON.parse(await r.text()) } catch { body = null }
+  return { status: r.status, body }
+}
+
+/**
+ * Default pinned PostgREST authoritative readback of one grant row from
+ * `public.entry_agent_credentials` (SELECT granted to `service_role`).
+ */
+async function fetchGrantReadback({ serviceAuth, grantId }) {
+  if (!isPinned()) throw new ClientError('pinned_fetch_not_installed')
+  if (!UUID.test(grantId ?? '')) throw new ClientError('invalid_grant_id_for_readback')
+  const select = 'id,contract_id,issuer_id,issuer_kind,secret_hash,invite_hash,scopes,created_at,expires_at,revoked_at'
+  const url = `${E2E_ORIGIN}/rest/v1/entry_agent_credentials?id=eq.${grantId}&select=${select}`
+  const r = await fetch(url, {
+    method: 'GET',
+    headers: serviceRoleHeaders(serviceAuth, { Accept: 'application/json' }),
   })
   let body = null
   try { body = JSON.parse(await r.text()) } catch { body = null }
@@ -350,9 +477,61 @@ function sameScopes(actual, expected) {
 }
 
 /**
+ * Authoritatively validate the single readback row from `entry_agent_credentials`.
+ * Rejects missing/multiple rows, wrong deal/actor/kind/scope/secret_hash/TTL,
+ * revoked grants, and any null/missing/mismatched `invite_hash` (never accepts
+ * the already-accepted/unbound variant).
+ */
+export function verifyAuthoritativeGrantReadback({
+  readbackRes,
+  grantId,
+  contractId,
+  issuerId,
+  secretHash,
+  expectedInviteHash,
+  expectedExpiresMs,
+}) {
+  if (readbackRes?.status !== 200) {
+    return { ok: false, reason: `readback_http_${Number.isInteger(readbackRes?.status) ? readbackRes.status : 'unknown'}` }
+  }
+  const rows = readbackRes.body
+  if (!Array.isArray(rows) || rows.length !== 1 || !rows[0] || typeof rows[0] !== 'object') {
+    return { ok: false, reason: 'readback_row_count_mismatch' }
+  }
+  const row = rows[0]
+  if (row.id !== grantId) return { ok: false, reason: 'readback_grant_id_mismatch' }
+  if (row.contract_id !== contractId) return { ok: false, reason: 'readback_contract_mismatch' }
+  if (row.issuer_id !== issuerId) return { ok: false, reason: 'readback_issuer_mismatch' }
+  if (row.issuer_kind !== GRANT_ISSUER_KIND) return { ok: false, reason: 'readback_issuer_kind_mismatch' }
+  if (row.secret_hash !== secretHash) return { ok: false, reason: 'readback_secret_hash_mismatch' }
+  // Critical: invite_hash must be non-null and equal sha256(invite_token).
+  // A null invite_hash is the already-accepted/unbound variant and must fail closed.
+  if (typeof row.invite_hash !== 'string' || !HEX64_RE.test(row.invite_hash) || row.invite_hash !== expectedInviteHash) {
+    return { ok: false, reason: 'readback_invite_hash_mismatch' }
+  }
+  if (!sameScopes(row.scopes, GRANT_SCOPES)) return { ok: false, reason: 'readback_scopes_mismatch' }
+  if (row.revoked_at !== null) return { ok: false, reason: 'readback_grant_revoked' }
+  const createdMs = typeof row.created_at === 'string' ? Date.parse(row.created_at) : NaN
+  const expiresMs = typeof row.expires_at === 'string' ? Date.parse(row.expires_at) : NaN
+  if (!Number.isFinite(createdMs) || !Number.isFinite(expiresMs)) {
+    return { ok: false, reason: 'readback_timestamp_invalid' }
+  }
+  if (Math.abs(expiresMs - expectedExpiresMs) > 1000) {
+    return { ok: false, reason: 'readback_expires_at_mismatch' }
+  }
+  const ttlMs = expiresMs - createdMs
+  if (ttlMs <= 0 || ttlMs > GRANT_TTL_MS + 60_000) {
+    return { ok: false, reason: 'readback_ttl_mismatch' }
+  }
+  return { ok: true, row }
+}
+
+/**
  * Stage 1 (`create-deal`): create one test-only E2E fixture deal.
- * Uses write-ahead `fixture-state.json` (noClobber) so an ambiguous or prior
- * run is never automatically repeated.
+ * Verifies BOTH actors before any write: loaded QA earner identity must match
+ * `approved_earner_user_id`, and `counterpart_lookup` must match this run,
+ * project, and normalized invited address. Uses write-ahead `fixture-state.json`
+ * (`noClobber`) so an ambiguous or prior run is never automatically repeated.
  */
 export async function runCreateDeal({
   dir,
@@ -364,8 +543,8 @@ export async function runCreateDeal({
   createDealRpc = postCreateDeal,
 } = {}) {
   const projectRef = assertStep3bEnvironment({ supabaseUrl, env, repoRoot })
-  const channelDir = assertPrivateDir(dir)
-  const input = readFixtureInput(channelDir, { requireCounterpartIssuer: false })
+  const channelDir = assertChannelDirOutsideRepo(dir, repoRoot)
+  const input = readFixtureInput(channelDir)
 
   const statePath = path.join(channelDir, 'fixture-state.json')
   const dealPath = path.join(channelDir, 'deal.private.json')
@@ -376,10 +555,26 @@ export async function runCreateDeal({
   const nowMs = now()
   const startedAt = new Date(nowMs).toISOString()
 
-  // Fail closed if state or deal file already exists (no automatic repeat).
+  // Verify owner session & approved QA earner identity BEFORE creating write-ahead state or writing.
+  let session
+  try {
+    session = await getOwnerSession()
+  } catch {
+    return { status: 'failed', stage: 'create_deal', project_ref: projectRef, run: input.run, reason: 'owner_session_failed' }
+  }
+  if (!session?.token || !UUID.test(session.userId ?? '') || !session.apiKey) {
+    return { status: 'failed', stage: 'create_deal', project_ref: projectRef, run: input.run, reason: 'invalid_owner_session' }
+  }
+  if (session.userId !== input.approved_earner_user_id) {
+    return { status: 'failed', stage: 'create_deal', project_ref: projectRef, run: input.run, reason: 'earner_identity_mismatch' }
+  }
+
+  // Fail closed if state file already exists (no automatic repeat).
   const initialState = {
     run: input.run,
     project_ref: projectRef,
+    approved_earner_user_id: input.approved_earner_user_id,
+    counterpart_issuer_id: input.counterpart_lookup.user_id,
     phase: 'deal_pending',
     deal_status: 'pending',
     grant_status: 'not_started',
@@ -397,30 +592,6 @@ export async function runCreateDeal({
     throw new ClientError('fixture_state_create_failed')
   }
 
-  let session
-  try {
-    session = await getOwnerSession()
-  } catch {
-    await updatePrivateState(statePath, {
-      ...initialState,
-      phase: 'deal_auth_failed',
-      deal_status: 'failed_before_write',
-      error: 'owner_session_failed',
-      updated_at: new Date(now()).toISOString(),
-    })
-    return { status: 'failed', stage: 'create_deal', project_ref: projectRef, run: input.run, reason: 'owner_session_failed' }
-  }
-  if (!session?.token || !UUID.test(session.userId ?? '') || !session.anonKey) {
-    await updatePrivateState(statePath, {
-      ...initialState,
-      phase: 'deal_auth_failed',
-      deal_status: 'failed_before_write',
-      error: 'invalid_owner_session',
-      updated_at: new Date(now()).toISOString(),
-    })
-    return { status: 'failed', stage: 'create_deal', project_ref: projectRef, run: input.run, reason: 'invalid_owner_session' }
-  }
-
   const payload = buildTestDealPayload({
     run: input.run,
     invitedHirerEmail: input.invited_hirer_email,
@@ -429,7 +600,7 @@ export async function runCreateDeal({
 
   let res
   try {
-    res = await createDealRpc({ ownerToken: session.token, anonKey: session.anonKey, payload })
+    res = await createDealRpc({ ownerToken: session.token, apiKey: session.apiKey, payload })
   } catch {
     await updatePrivateState(statePath, {
       ...initialState,
@@ -464,10 +635,10 @@ export async function runCreateDeal({
   const validContract = Boolean(c)
     && UUID.test(c.id ?? '')
     && UUID.test(c.invite_token ?? '')
-    && c.earner_user_id === session.userId
+    && c.earner_user_id === input.approved_earner_user_id
     && c.project_name === payload.p_project_name
     && typeof c.invited_hirer_email === 'string'
-    && c.invited_hirer_email.trim().toLowerCase() === input.invited_hirer_email.toLowerCase()
+    && normalizeEmail(c.invited_hirer_email) === input.normalized_invited_email
 
   if (!validContract) {
     const reason = res?.status === 200 ? 'unexpected_response' : `http_${Number.isInteger(res?.status) ? res.status : 'unknown'}`
@@ -491,7 +662,9 @@ export async function runCreateDeal({
     run: input.run,
     project_ref: projectRef,
     contract_id: c.id,
-    earner_user_id: session.userId,
+    earner_user_id: input.approved_earner_user_id,
+    counterpart_issuer_id: input.counterpart_lookup.user_id,
+    normalized_invited_email: input.normalized_invited_email,
     invite_token: c.invite_token,
     created_at: new Date(now()).toISOString(),
   }
@@ -517,8 +690,10 @@ export async function runCreateDeal({
  * Stage 2 (`mint-grant`): generate one scoped `counterpart_account` grant
  * locally (`read` + `accept`, 1 hour), write private 0600 `grant` before the
  * RPC, issue via reviewed `issue_entry_agent_credential` (only `sha256(secret)`
- * leaves the machine; no OTP; no issuance flag), and write 0600 `accept.json`
- * ONLY after confirmed issuance.
+ * leaves the machine; no OTP; no issuance flag), require an authoritative
+ * `entry_agent_credentials` readback matching deal, actor, scope, TTL, and
+ * exact non-null `invite_hash`, and write 0600 `accept.json` ONLY after
+ * readback succeeds.
  */
 export async function runMintGrant({
   dir,
@@ -531,10 +706,12 @@ export async function runMintGrant({
   getPublishableKey,
   getServiceRoleKey,
   issueGrantRpc = postIssueGrant,
+  readbackGrant = fetchGrantReadback,
 } = {}) {
   const projectRef = assertStep3bEnvironment({ supabaseUrl, env, repoRoot })
-  const channelDir = assertPrivateDir(dir)
-  const input = readFixtureInput(channelDir, { requireCounterpartIssuer: true })
+  const channelDir = assertChannelDirOutsideRepo(dir, repoRoot)
+  const input = readFixtureInput(channelDir)
+  const counterpartId = input.counterpart_lookup.user_id
 
   const statePath = path.join(channelDir, 'fixture-state.json')
   const dealPath = path.join(channelDir, 'deal.private.json')
@@ -548,13 +725,15 @@ export async function runMintGrant({
   }
 
   const state = readPrivateJson(statePath, 'fixture-state.json')
-  if (state.project_ref !== projectRef || state.run !== input.run) {
+  if (state.project_ref !== projectRef || state.run !== input.run
+    || state.approved_earner_user_id !== input.approved_earner_user_id
+    || state.counterpart_issuer_id !== counterpartId) {
     throw new ClientError('fixture-state.json identity mismatch')
   }
   if (state.deal_status !== 'created' || !UUID.test(state.contract_id ?? '')) {
     throw new ClientError('deal_not_confirmed_created')
   }
-  // Refuse automatic repeat if a mint was already attempted, refused, issued, or ambiguous.
+  // Refuse automatic repeat if a mint was already attempted, refused, issued, readback-failed, or ambiguous.
   if (state.grant_status !== 'not_started') {
     throw new ClientError(`grant_already_${safeReason(state.grant_status, 'attempted')}_refusing_repeat`)
   }
@@ -562,11 +741,13 @@ export async function runMintGrant({
   const deal = readPrivateJson(dealPath, 'deal.private.json')
   if (deal.project_ref !== projectRef || deal.run !== input.run
     || deal.contract_id !== state.contract_id
-    || !UUID.test(deal.invite_token ?? '')
-    || !UUID.test(deal.earner_user_id ?? '')) {
+    || deal.earner_user_id !== input.approved_earner_user_id
+    || deal.counterpart_issuer_id !== counterpartId
+    || deal.normalized_invited_email !== input.normalized_invited_email
+    || !UUID.test(deal.invite_token ?? '')) {
     throw new ClientError('deal.private.json identity mismatch')
   }
-  if (input.counterpart_issuer_id === deal.earner_user_id) {
+  if (counterpartId === deal.earner_user_id) {
     throw new ClientError('counterpart_issuer_matches_earner')
   }
 
@@ -581,22 +762,24 @@ export async function runMintGrant({
 
   const grantId = newGrantId()
   const secret = newSecretHex()
-  if (!UUID.test(grantId) || !/^[0-9a-f]{64}$/.test(secret)) {
+  if (!UUID.test(grantId) || !HEX64_RE.test(secret)) {
     throw new ClientError('generated_grant_malformed')
   }
   const secretHash = sha256Hex(secret)
+  const expectedInviteHash = sha256Hex(deal.invite_token)
   const nowMs = now()
-  const expiresAt = new Date(nowMs + GRANT_TTL_MS).toISOString()
+  const expectedExpiresMs = nowMs + GRANT_TTL_MS
+  const expiresAt = new Date(expectedExpiresMs).toISOString()
 
   // Persist local grant secret (0600, noClobber) and write-ahead state BEFORE the RPC
-  // so an ambiguous write never loses local recovery/correlation material.
+  // so an ambiguous write or readback failure never loses recovery/correlation material.
   await writePrivateTextNoClobber(grantPath, `${grantId}.${secret}\n`)
   const pendingState = {
     ...state,
     phase: 'grant_pending',
     grant_status: 'pending',
     grant_id: grantId,
-    issuer_id: input.counterpart_issuer_id,
+    issuer_id: counterpartId,
     issuer_kind: GRANT_ISSUER_KIND,
     scopes: [...GRANT_SCOPES],
     expires_at: expiresAt,
@@ -607,7 +790,7 @@ export async function runMintGrant({
   const rpcPayload = {
     p_id: grantId,
     p_contract_id: deal.contract_id,
-    p_issuer_id: input.counterpart_issuer_id,
+    p_issuer_id: counterpartId,
     p_issuer_kind: GRANT_ISSUER_KIND,
     p_secret_hash: secretHash,
     p_scopes: [...GRANT_SCOPES],
@@ -663,11 +846,11 @@ export async function runMintGrant({
     && body?.status === 'issued'
     && body?.id === grantId
     && body?.contract_id === deal.contract_id
-    && body?.issuer_id === input.counterpart_issuer_id
+    && body?.issuer_id === counterpartId
     && body?.issuer_kind === GRANT_ISSUER_KIND
     && sameScopes(body?.scopes, GRANT_SCOPES)
     && Number.isFinite(bodyExpiresMs)
-    && Math.abs(bodyExpiresMs - (nowMs + GRANT_TTL_MS)) <= 1000
+    && Math.abs(bodyExpiresMs - expectedExpiresMs) <= 1000
 
   if (!validIssued) {
     const reason = res?.status === 200 ? 'unexpected_response' : `http_${Number.isInteger(res?.status) ? res.status : 'unknown'}`
@@ -689,6 +872,59 @@ export async function runMintGrant({
     }
   }
 
+  // Authoritative readback from entry_agent_credentials BEFORE releasing accept.json.
+  // Rejects any already-accepted/unbound variant (invite_hash IS NULL) or field mismatch.
+  let readbackRes
+  try {
+    readbackRes = await readbackGrant({ serviceAuth, grantId })
+  } catch {
+    await updatePrivateState(statePath, {
+      ...pendingState,
+      phase: 'grant_readback_failed',
+      grant_status: 'readback_failed',
+      error: 'readback_network_or_timeout',
+      updated_at: new Date(now()).toISOString(),
+    })
+    return {
+      status: 'readback_failed',
+      stage: 'mint_grant',
+      project_ref: projectRef,
+      run: input.run,
+      contract_id: deal.contract_id,
+      grant_id: grantId,
+      reason: 'readback_network_or_timeout',
+    }
+  }
+
+  const check = verifyAuthoritativeGrantReadback({
+    readbackRes,
+    grantId,
+    contractId: deal.contract_id,
+    issuerId: counterpartId,
+    secretHash,
+    expectedInviteHash,
+    expectedExpiresMs,
+  })
+  if (!check.ok) {
+    const reason = safeReason(check.reason, 'readback_mismatch')
+    await updatePrivateState(statePath, {
+      ...pendingState,
+      phase: 'grant_readback_failed',
+      grant_status: 'readback_failed',
+      error: reason,
+      updated_at: new Date(now()).toISOString(),
+    })
+    return {
+      status: 'readback_failed',
+      stage: 'mint_grant',
+      project_ref: projectRef,
+      run: input.run,
+      contract_id: deal.contract_id,
+      grant_id: grantId,
+      reason,
+    }
+  }
+
   const acceptConfig = {
     run: input.run,
     grant_id: grantId,
@@ -701,6 +937,7 @@ export async function runMintGrant({
     ...pendingState,
     phase: 'grant_issued',
     grant_status: 'issued',
+    readback_verified: true,
     updated_at: new Date(now()).toISOString(),
   })
 
@@ -714,6 +951,7 @@ export async function runMintGrant({
     issuer_kind: GRANT_ISSUER_KIND,
     scopes: [...GRANT_SCOPES],
     expires_at: expiresAt,
+    readback_verified: true,
   }
 }
 
@@ -726,20 +964,15 @@ async function main() {
     const dir = process.env.TF_CHANNEL_DIR
     let result
     if (stage === 'create-deal') {
-      const [{ ownerSession }, { SUPABASE_URL, SUPABASE_KEY }] = await Promise.all([
-        import('../lib/tfClient.mjs'),
-        import('../../tests/e2e/liveEnv.js'),
-      ])
       result = await runCreateDeal({
         dir,
-        supabaseUrl: SUPABASE_URL,
-        getOwnerSession: async () => {
-          const s = await ownerSession()
-          return { token: s.token, userId: s.userId, anonKey: SUPABASE_KEY }
-        },
+        supabaseUrl: E2E_ORIGIN,
+        getOwnerSession: () => ephemeralOwnerSession({
+          dir: assertChannelDirOutsideRepo(dir, REPO_ROOT),
+          getPublishableKey: () => readPublishableKey(E2E_ORIGIN),
+        }),
       })
     } else {
-      const { readPublishableKey } = await import('../../tests/e2e/publishableKey.js')
       result = await runMintGrant({
         dir,
         supabaseUrl: E2E_ORIGIN,
