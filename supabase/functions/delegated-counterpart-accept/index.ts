@@ -46,6 +46,12 @@ import { buildCounterpartAcceptanceV5, normalizedAccountEmail, validCounterparty
 export const DELEGATED_ACCEPT_UNAVAILABLE = { error: 'delegated_accept_unavailable', status: 503 } as const
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const HEX64 = /^[0-9a-f]{64}$/
+function constantTimeHexEq(a: string, b: string): boolean {
+  if (!HEX64.test(a) || !HEX64.test(b)) return false
+  let diff = 0
+  for (let i = 0; i < 64; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return diff === 0
+}
 const NO_STORE = 'private, no-store'
 const MAX_ATTEMPTS = 3
 const ALLOWED_KEYS = new Set(['invite_token', 'shown_terms_digest', 'shown_terms_version', 'counterparty_name'])
@@ -152,12 +158,15 @@ Deno.serve(async (req: Request) => {
       contractId = typeof contract?.id === 'string' && UUID.test(contract.id) ? contract.id : null
       if (contractId === null) return fault('context_shape')
 
-      // The issuer, only for a caller holding this deal's grant secret.
+      // Look up by non-secret ids only so secret_hash never enters a PostgREST
+      // GET URL query string (edge_logs records request.search in plaintext);
+      // verify secret_hash in constant time inside Deno before using issuer_id.
       const { data: grant, error: grantError } = await admin.from('entry_agent_credentials')
-        .select('issuer_id').eq('id', delegation.credentialId).eq('contract_id', contractId)
-        .eq('secret_hash', delegation.secretHash).maybeSingle()
+        .select('issuer_id,secret_hash').eq('id', delegation.credentialId).eq('contract_id', contractId)
+        .maybeSingle()
       if (grantError) return fault('grant_lookup')
-      if (!grant || typeof grant.issuer_id !== 'string' || !UUID.test(grant.issuer_id)) return refuse('grant_unknown')
+      if (!grant || typeof grant.secret_hash !== 'string' || !constantTimeHexEq(grant.secret_hash, delegation.secretHash)
+          || typeof grant.issuer_id !== 'string' || !UUID.test(grant.issuer_id)) return refuse('grant_unknown')
       const issuerEmail = normalizedAccountEmail(contract.invited_hirer_email)
       if (issuerEmail === null) return refuse('account_email')
 

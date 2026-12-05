@@ -132,19 +132,16 @@ Deno.serve(async (req: Request) => {
       // acted on. Checking here as well would be two code paths answering the
       // same question, and a check made before a lock is a check that can be
       // stale by the time it matters.
-      const { data: contract, error } = await supabase
-        .from('contracts')
-        .select('id, project_name, dod, amount_jpy, amount_minor, currency, deadline, performed_by, '
-          + 'earner_display_name, invited_hirer_email, invite_token_expires_at, invite_token_used_at')
-        .eq('invite_token', invite_token)
-        .maybeSingle()
+      // Read-only preview via POST RPC (never a GET .eq('invite_token', ...)
+      // query string, which PostgREST gateway edge_logs records in plaintext).
+      const { data: context, error } = await supabase
+        .rpc('invite_acceptance_context', { p_invite_token: invite_token })
 
-      if (error || !contract) return json({ error: 'not_found' }, 404)
-      if (contract.invite_token_used_at) return json({ error: 'already_used' }, 410)
-      if (contract.invite_token_expires_at
-          && new Date(contract.invite_token_expires_at) < new Date()) {
-        return json({ error: 'expired' }, 410)
-      }
+      if (error || !context) return json({ error: 'not_found' }, 404)
+      if (context.status === 'already_used') return json({ error: 'already_used' }, 410)
+      if (context.status === 'expired') return json({ error: 'expired' }, 410)
+      if (context.status !== 'ok' || !context.contract) return json({ error: 'not_found' }, 404)
+      const contract = context.contract
 
       // Everything here comes from the contract row. The URL carries only the
       // token, never the terms, so a tampered URL cannot change what the

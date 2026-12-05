@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest'
+import { createHash } from 'node:crypto'
 
 // The real delegated-counterpart-accept handler (R11-5), in-process, on a fake
 // database. These tests pin what the Edge route does with each answer; what the
@@ -42,6 +43,7 @@ const INVITE = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1'
 const ISSUER = '22222222-2222-4222-8222-222222222222'
 const GRANT_ID = 'cccccccc-0000-4000-8000-000000000001'
 const SECRET = '7'.repeat(64)
+const SECRET_HASH = createHash('sha256').update(SECRET, 'utf8').digest('hex')
 const PUB = 'sb_publishable_testkeyAAAA'
 const DIGEST = 'd'.repeat(64)
 const CONTEXT = {
@@ -76,7 +78,7 @@ beforeEach(() => {
   }
   state.rpcCalls = []
   state.rpcAnswers = {}
-  state.grantRow = { issuer_id: ISSUER }
+  state.grantRow = { issuer_id: ISSUER, secret_hash: SECRET_HASH }
   state.grantFilters = null
   state.fromTables = []
   logs = []
@@ -145,10 +147,12 @@ describe('delegated-counterpart-accept: the accept', () => {
     answer('accept_invitation_delegated', ok({ status: 'accepted', event: { id: 'e1' } }))
     const res = await reply(await post(accept))
     expect(res).toEqual({ status: 201, body: { status: 'accepted', contract_id: CONTRACT_ID, event: { id: 'e1' } } })
-    // The issuer is read only by credential id AND deal AND the secret's hash.
+    // The issuer is looked up by non-secret ids ONLY so secret_hash never enters
+    // a PostgREST GET query string (logged by edge_logs); secret_hash is verified
+    // in constant time inside Deno.
     expect(state.fromTables).toEqual(['entry_agent_credentials'])
-    expect(state.grantFilters).toEqual({ id: GRANT_ID, contract_id: CONTRACT_ID, secret_hash: expect.stringMatching(/^[0-9a-f]{64}$/) })
-    expect(state.grantFilters.secret_hash).not.toBe(SECRET)
+    expect(state.grantFilters).toEqual({ id: GRANT_ID, contract_id: CONTRACT_ID })
+    expect('secret_hash' in state.grantFilters).toBe(false)
     const [call] = calls('accept_invitation_delegated')
     expect(call.args).toMatchObject({
       p_invite_token: INVITE, p_credential_id: GRANT_ID, p_row_version: '1234', p_shown_terms_digest: DIGEST,
@@ -166,6 +170,15 @@ describe('delegated-counterpart-accept: the accept', () => {
     // Never the guest path, never a session.
     expect(calls('accept_invitation')).toEqual([])
     expect(JSON.stringify(logs)).not.toContain(SECRET)
+  })
+
+  it('refuses with 403 and zero accept RPC calls when the stored secret_hash disagrees in Deno', async () => {
+    answer('invite_acceptance_context', ok(CONTEXT))
+    state.grantRow = { issuer_id: ISSUER, secret_hash: '0'.repeat(64) }
+    expect(await reply(await post(accept))).toEqual({ status: 403, body: { error: 'delegation_refused' } })
+    expect(state.grantFilters).toEqual({ id: GRANT_ID, contract_id: CONTRACT_ID })
+    expect('secret_hash' in state.grantFilters).toBe(false)
+    expect(calls('accept_invitation_delegated')).toEqual([])
   })
 
   it('an unknown grant for this deal is refused before the writer', async () => {
