@@ -1,10 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, realpathSync, readFileSync, readdirSync, statSync, openSync, closeSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, realpathSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
-  fetchSources, queriesFor, takeTokenFromStdin, carriesCredential, countFrom, ROW_LIMIT, TOKEN_ENV, MAX_RESPONSE_BYTES,
+  fetchSources, queriesFor, readCredential, assertQuietRuntime, carriesCredential, countFrom, ROW_LIMIT, TOKEN_ENV, MAX_RESPONSE_BYTES,
 } from '../../scripts/agents/accept-log-fetch.mjs'
 import { assembleBundle } from '../../scripts/agents/accept-log-intake.mjs'
 import { auditAcceptLogs, ROUTE_PATH, REQUIRED_LOG_SOURCES } from '../../scripts/agents/accept-log-audit.mjs'
@@ -249,25 +249,48 @@ describe('hosted log fetch (mocked HTTP, offline)', () => {
     expect(calls).toEqual([])
   })
 
-  describe('token on stdin', () => {
-    const fdWith = text => { const f = path.join(dir, 'stdin.txt'); writePrivate(f, text); return openSync(f, 'r') }
-    const take = (text, opts = {}) => {
-      const fd = fdWith(text)
-      try { return takeTokenFromStdin({ fd, env: {}, isTty: () => false, ...opts }) } finally { closeSync(fd) }
+  describe('credential reader (fake producers only; the real reader is never run)', () => {
+    const REF = 'op://invented-vault/invented-item/credential'
+    const producer = (body, name = 'fake-reader') => {
+      const f = path.join(dir, name)
+      writeFileSync(f, `#!/bin/sh\n${body}\n`)
+      chmodSync(f, 0o700)
+      return f
     }
-    it('reads one line from a pipe and strips the newline', () => {
-      expect(take(`${TOKEN}\n`)).toBe(TOKEN)
-      expect(take(TOKEN)).toBe(TOKEN)
+    it('releases the value only after the reader exits 0', () => {
+      expect(readCredential({ ref: REF, program: producer(`printf '%s\\n' '${TOKEN}'; exit 0`) })).toBe(TOKEN)
     })
     it.each([
-      ['an empty pipe (the credential reader failed)', '', {}],
-      ['a too-short value', 'short\n', {}],
-      ['a value with spaces', `${TOKEN} extra\n`, {}],
-      ['more than 1 KiB', 'x'.repeat(2000), {}],
-      ['a terminal stdin', `${TOKEN}\n`, { isTty: () => true }],
-      ['the token in the environment', `${TOKEN}\n`, { env: { [TOKEN_ENV]: 'x' } }],
-    ])('refuses %s', (_l, text, opts) => {
-      expect(() => take(text, opts)).toThrow(ClientError)
+      ['a valid-looking line, then a non-zero exit', `printf '%s\\n' '${TOKEN}'; exit 1`],
+      ['a valid-looking line, then death by signal', `printf '%s\\n' '${TOKEN}'; kill -9 $$`],
+      ['empty output with exit 0', 'exit 0'],
+      ['a value with spaces', `printf '%s\\n' '${TOKEN} extra'; exit 0`],
+      ['output over the in-memory bound', `head -c 4096 /dev/zero | tr '\\0' x; exit 0`],
+    ])('refuses %s', (_l, body) => {
+      expect(() => readCredential({ ref: REF, program: producer(body) })).toThrow(ClientError)
+    })
+    it('refuses a reader that does not exit within the timeout', () => {
+      expect(() => readCredential({ ref: REF, program: producer(`printf '%s\\n' '${TOKEN}'; sleep 5`), timeoutMs: 300 })).toThrow(ClientError)
+    })
+    it('refuses a reader that cannot run', () => {
+      expect(() => readCredential({ ref: REF, program: path.join(dir, 'missing-reader') })).toThrow(ClientError)
+    })
+    it.each([['not an op ref', 'vault/item'], ['shell metacharacters', "op://v/i/f'; rm -rf x"], ['empty', '']])(
+      'refuses a reference that is %s, without running the reader', (_l, ref) => {
+        const marker = path.join(dir, 'ran')
+        expect(() => readCredential({ ref, program: producer(`touch '${marker}'; exit 0`) })).toThrow(ClientError)
+        expect(() => statSync(marker)).toThrow()
+      })
+    it.each([
+      ['the token in the environment', { env: { [TOKEN_ENV]: 'x' }, execArgv: [] }],
+      ['NODE_DEBUG', { env: { NODE_DEBUG: 'fetch,http' }, execArgv: [] }],
+      ['NODE_OPTIONS', { env: { NODE_OPTIONS: '--inspect' }, execArgv: [] }],
+      ['extra node flags', { env: {}, execArgv: ['--inspect'] }],
+    ])('refuses a noisy runtime: %s', (_l, rt) => {
+      expect(() => assertQuietRuntime(rt)).toThrow(ClientError)
+    })
+    it('accepts a quiet runtime', () => {
+      expect(() => assertQuietRuntime({ env: { PATH: '/usr/bin' }, execArgv: [] })).not.toThrow()
     })
   })
 
@@ -278,24 +301,35 @@ describe('hosted log fetch (mocked HTTP, offline)', () => {
     expect(countFrom(rows)).toBe(expected)
   })
 
-  it('the CLI refuses without a network call: no flag, a non-E2E ref, the token in env, an empty pipe', () => {
+  it('the CLI makes zero requests when the reader prints a valid-looking line and exits non-zero (and on other refusals)', () => {
     const script = path.resolve('scripts/agents/accept-log-fetch.mjs')
-    const env = { PATH: process.env.PATH, TF_CHANNEL_DIR: dir }
-    const cli = (args, input, extraEnv = {}) => {
-      try { execFileSync(process.execPath, [script, ...args], { env: { ...env, ...extraEnv }, input, stdio: 'pipe' }); return null } catch (e) { return e }
+    const bin = path.join(dir, 'bin')
+    mkdirSync(bin, { mode: 0o700 })
+    // A fake `op` first on PATH: prints a valid-looking token, then fails.
+    writeFileSync(path.join(bin, 'op'), `#!/bin/sh\nprintf '%s\\n' '${TOKEN}'\nexit 1\n`)
+    chmodSync(path.join(bin, 'op'), 0o700)
+    // Second barrier: a run window in 2099, so even a regressed credential gate
+    // stops at fetch_not_before and this test can never reach the network.
+    writePrivate(path.join(dir, 'normal-accept.json'), { mode: 'normal-only', run: 'r11-6-test', grant_id: GID, contract_id: CID, event_id: EID,
+      outcome: 'accepted', started_at: '2099-01-01T00:00:00.000Z', accept_sent_at: '2099-01-01T00:00:03.000Z', finished_at: '2099-01-01T00:00:05.000Z' })
+    const env = { PATH: `${bin}:/usr/bin:/bin`, TF_CHANNEL_DIR: dir }
+    const cli = (args, extraEnv = {}) => {
+      try { execFileSync(process.execPath, [script, ...args], { env: { ...env, ...extraEnv }, stdio: 'pipe' }); return null } catch (e) { return e }
     }
     const cases = [
-      [[], '', {}, 'usage'],
-      [['--token-stdin', '--project-ref', 'fqgpzhwvvfsxswlnbbgg'], `${TOKEN}\n`, {}, 'not the E2E project'],
-      [['--token-stdin'], '', { [TOKEN_ENV]: TOKEN }, 'set in the environment'],
-      [['--token-stdin'], '', {}, 'no token on stdin'],
+      [['--op-ref', 'op://invented/item/field'], {}, 'did not exit successfully'],
+      [[], {}, 'usage'],
+      [['--op-ref', 'op://invented/item/field', '--project-ref', 'fqgpzhwvvfsxswlnbbgg'], {}, 'not the E2E project'],
+      [['--op-ref', 'op://invented/item/field'], { [TOKEN_ENV]: TOKEN }, 'set in the environment'],
+      [['--op-ref', 'op://invented/item/field'], { NODE_DEBUG: 'fetch' }, 'NODE_DEBUG'],
     ]
-    for (const [args, input, extraEnv, msg] of cases) {
-      const e = cli(args, input, extraEnv)
+    for (const [args, extraEnv, msg] of cases) {
+      const e = cli(args, extraEnv)
       expect(e?.status).toBe(1)
       expect(String(e.stderr)).toContain(msg)
       expect(String(e.stdout) + String(e.stderr)).not.toContain(TOKEN)
     }
+    // Zero requests: the capture dir is only created once fetching starts.
     expect(() => statSync(path.join(dir, 'capture'))).toThrow()
   })
 })

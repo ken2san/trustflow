@@ -2,16 +2,19 @@
 // Hosted log fetch for the positive log audit (Row 11, R11-6). Kenji runs it;
 // workers never do, because it needs his Supabase Management API token.
 //
-//   set +x; set -o pipefail
-//   op read '<Kenji's op:// reference>' | \
-//     TF_CHANNEL_DIR=/tmp/tf-r116-normal.yVuSY8 node scripts/agents/accept-log-fetch.mjs --token-stdin
+//   set +x
+//   TF_CHANNEL_DIR=/tmp/tf-r116-normal.yVuSY8 \
+//     node scripts/agents/accept-log-fetch.mjs --op-ref '<Kenji's op:// reference>'
 //
-// The token arrives ONLY on stdin from a pipe: never in an environment
-// variable (any process environment is visible from process start), argv, a
-// URL, a file, or output. A TTY stdin, an empty one (the reader failed), or a
-// SUPABASE_ACCESS_TOKEN in the environment is refused before any request. The
-// token is sent only as the Authorization header to https://api.supabase.com.
-// Keep shell tracing and HTTP debug output off while running it.
+// The script runs the credential reader itself (`op read <ref>`: only the
+// reference is in argv), captures its stdout in memory (bounded), and uses the
+// value ONLY if the reader exited 0. A non-zero exit, a signal, a timeout,
+// oversized or malformed output is refused before any request, whatever the
+// reader printed. The credential is never in an environment variable, argv, a
+// URL, a file, or output; it is sent only as the Authorization header to
+// https://api.supabase.com. Refused before reading the credential:
+// SUPABASE_ACCESS_TOKEN in the environment, NODE_DEBUG / NODE_OPTIONS set, or
+// Node started with extra flags (inspect/trace). Keep shell tracing off.
 //
 // For each source it makes exactly two GET requests to
 // /v1/projects/yqjtawffpesplqyurlpj/analytics/endpoints/logs, over the run
@@ -43,8 +46,8 @@
 // (FAIL). function_id is optional identity and may be absent.
 
 import path from 'node:path'
-import { lstatSync, mkdirSync, readSync } from 'node:fs'
-import { isatty } from 'node:tty'
+import { spawnSync } from 'node:child_process'
+import { lstatSync, mkdirSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { ClientError, assertPrivateDir } from '../lib/delegatedClient.mjs'
 import { REQUIRED_LOG_SOURCES } from './accept-log-audit.mjs'
@@ -77,29 +80,32 @@ export function queriesFor(source) {
 }
 
 /**
- * The token from a piped stdin (at most 1 KiB, one line). Refuses a TTY, an
- * empty pipe (the credential reader failed), or the token in the environment.
- * `fd`, `env` and `isTty` are injectable for tests.
+ * Refuse a runtime that could echo the credential: the token in the
+ * environment, Node debug/option variables, or extra Node flags.
  */
-export function takeTokenFromStdin({ fd = 0, env = process.env, isTty = isatty } = {}) {
-  if (env[TOKEN_ENV] !== undefined) throw new ClientError(`refusing: ${TOKEN_ENV} is set in the environment; pipe the token on stdin instead`)
-  if (isTty(fd)) throw new ClientError('refusing: stdin is a terminal; pipe the token from the credential reader')
-  const buf = Buffer.alloc(1025)
-  let n = 0
+export function assertQuietRuntime({ env = process.env, execArgv = process.execArgv } = {}) {
+  if (env[TOKEN_ENV] !== undefined) throw new ClientError(`refusing: ${TOKEN_ENV} is set in the environment; use --op-ref`)
+  if (env.NODE_DEBUG) throw new ClientError('refusing: NODE_DEBUG is set')
+  if (env.NODE_OPTIONS) throw new ClientError('refusing: NODE_OPTIONS is set')
+  if (execArgv.length) throw new ClientError('refusing: node was started with extra flags')
+}
+
+/**
+ * The credential from `<program> read <ref>`, held only in memory and released
+ * only after the reader exits 0. `program` is injectable for tests.
+ */
+export function readCredential({ ref, program = 'op', timeoutMs = 120_000 }) {
+  if (typeof ref !== 'string' || !/^op:\/\/[^\s'"`$\\]{3,256}$/.test(ref)) throw new ClientError('refusing: --op-ref is not an op:// reference')
+  let res
   try {
-    for (;;) {
-      const got = readSync(fd, buf, n, buf.length - n, null)
-      if (got === 0) break
-      n += got
-      if (n > 1024) throw new ClientError('refusing: stdin is longer than a token')
-    }
-  } catch (e) {
-    if (e instanceof ClientError) throw e
-    throw new ClientError('refusing: cannot read the token from stdin')
+    res = spawnSync(program, ['read', ref], { encoding: 'utf8', maxBuffer: 1024, timeout: timeoutMs, stdio: ['inherit', 'pipe', 'inherit'] })
+  } catch {
+    throw new ClientError('refusing: the credential reader could not run')
   }
-  const token = buf.subarray(0, n).toString('utf8').replace(/\r?\n$/, '')
-  buf.fill(0)
-  if (!TOKEN_RE.test(token)) throw new ClientError('refusing: no token on stdin (did the credential reader fail?)')
+  const out = typeof res.stdout === 'string' ? res.stdout : ''
+  if (res.error || res.signal || res.status !== 0) throw new ClientError('refusing: the credential reader did not exit successfully')
+  const token = out.replace(/\r?\n$/, '')
+  if (!TOKEN_RE.test(token)) throw new ClientError('refusing: the credential reader returned no usable token')
   return token
 }
 
@@ -234,12 +240,13 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     process.umask(0o077)
     const args = process.argv.slice(2)
     let projectRef = E2E_PROJECT_REF
-    if (args.length === 3 && args[0] === '--token-stdin' && args[1] === '--project-ref') projectRef = args[2]
-    else if (!(args.length === 1 && args[0] === '--token-stdin')) {
-      throw new ClientError('usage: <credential reader> | accept-log-fetch.mjs --token-stdin [--project-ref yqjtawffpesplqyurlpj]')
+    if (!((args.length === 2 || args.length === 4) && args[0] === '--op-ref' && (args.length === 2 || args[2] === '--project-ref'))) {
+      throw new ClientError('usage: accept-log-fetch.mjs --op-ref <op://...> [--project-ref yqjtawffpesplqyurlpj]')
     }
+    if (args.length === 4) projectRef = args[3]
     if (projectRef !== E2E_PROJECT_REF) throw new ClientError('refusing: project ref is not the E2E project')
-    const token = takeTokenFromStdin()
+    assertQuietRuntime()
+    const token = readCredential({ ref: args[1] })
     const results = await fetchSources({ dir: process.env.TF_CHANNEL_DIR, token, projectRef })
     for (const r of results) {
       console.log(`fetch: ${r.source} ${r.label}${r.rows === undefined ? '' : ` rows=${r.rows} count=${r.count ?? 'unknown'}`}`)
