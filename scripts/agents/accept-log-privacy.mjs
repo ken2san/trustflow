@@ -12,7 +12,10 @@
 // ordinary delegated acceptance issues no guest access (both guest-access
 // columns are NULL for the normal-02 run, per HANDOFF).
 //
-// Writes <dir>/privacy.json (0600, staged then linked, never overwritten).
+// Writes <dir>/privacy.json (0600, staged then linked, never overwritten). An
+// existing privacy.json passes only if it holds exactly the same address
+// (case-insensitively) and no guest tokens; otherwise the step fails
+// (`existing_mismatch` / `existing_unreadable`) and stops the chain.
 // Output: `privacy: READY` or a fixed label, never the address.
 
 import path from 'node:path'
@@ -58,7 +61,17 @@ export function writePrivacy({ dir: given }) {
   if (!EMAIL_RE.test(address)) return 'malformed:fixture-input.json'
   const normalized = input?.counterpart_lookup?.normalized_email
   if (normalized !== undefined && normalized !== address.toLowerCase()) return 'address_mismatch'
-  return publishAtomically(dir, PRIVACY_FILE, JSON.stringify({ counterpart_address: address, guest_tokens: [] }))
+  const published = publishAtomically(dir, PRIVACY_FILE, JSON.stringify({ counterpart_address: address, guest_tokens: [] }))
+  if (published !== 'bundle_exists') return published
+  // An existing file is accepted only if it says exactly what would be written.
+  let existing
+  try { existing = readPrivateJson(path.join(dir, PRIVACY_FILE), PRIVACY_FILE, 65_536) } catch { return 'existing_unreadable' }
+  const keys = existing && typeof existing === 'object' && !Array.isArray(existing) ? Object.keys(existing).sort() : []
+  const same = keys.join(',') === 'counterpart_address,guest_tokens'
+    && typeof existing.counterpart_address === 'string'
+    && existing.counterpart_address.trim().toLowerCase() === address.toLowerCase()
+    && Array.isArray(existing.guest_tokens) && existing.guest_tokens.length === 0
+  return same ? 'exists_verified' : 'existing_mismatch'
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
@@ -67,7 +80,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     if (process.argv.length !== 2) throw new ClientError('usage: accept-log-privacy.mjs (no arguments)')
     const label = writePrivacy({ dir: process.env.TF_CHANNEL_DIR })
     if (label === 'published') console.log('privacy: READY')
-    else if (label === 'bundle_exists') console.log('privacy: EXISTS (kept as is)')
+    else if (label === 'exists_verified') console.log('privacy: EXISTS (verified to match)')
     else { console.log(`privacy: FAIL (${label})`); process.exit(1) }
   } catch (e) {
     console.error(e instanceof ClientError ? e.message : 'privacy input failed (unexpected error; nothing printed from it)')

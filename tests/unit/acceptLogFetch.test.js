@@ -19,6 +19,7 @@ const GID = '22222222-2222-4222-8222-222222222222'
 const EID = '33333333-3333-4333-8333-333333333333'
 const INVITE = '44444444-4444-4444-8444-444444444444'
 const TOKEN = 'sbp_invented0123456789abcdef0123456789abcdef'
+const KTOKEN = `sbp_${'a1'.repeat(20)}` // the Supabase access-token format keychain mode accepts
 const STARTED = '2026-12-05T12:59:57.000Z'
 const SENT = '2026-12-05T13:00:00.000Z'
 const DONE = '2026-12-05T13:00:02.000Z'
@@ -291,28 +292,44 @@ describe('hosted log fetch (mocked HTTP, offline)', () => {
       })
     it('keychain mode passes only the fixed find-generic-password arguments, and releases only after exit 0', () => {
       const argsFile = path.join(dir, 'args.txt')
-      const prog = producer(`printf '%s\\n' "$@" > '${argsFile}'; printf '%s\\n' '${TOKEN}'; exit 0`, 'fake-security')
-      expect(readKeychainCredential({ program: prog })).toBe(TOKEN)
+      const prog = producer(`printf '%s\\n' "$@" > '${argsFile}'; printf '%s\\n' '${KTOKEN}'; exit 0`, 'fake-security')
+      expect(readKeychainCredential({ program: prog })).toBe(KTOKEN)
       expect(readFileSync(argsFile, 'utf8').trim().split('\n')).toEqual([...KEYCHAIN_ARGS])
       expect(KEYCHAIN_ARGS).toEqual(['find-generic-password', '-s', 'Supabase CLI', '-a', 'supabase', '-w'])
     })
     it.each([
-      ['plain', TOKEN],
-      ['go-keyring-base64', `go-keyring-base64:${Buffer.from(TOKEN).toString('base64')}`],
-      ['go-keyring-encoded (hex)', `go-keyring-encoded:${Buffer.from(TOKEN).toString('hex')}`],
-    ])('keychain mode decodes a %s value', (_l, stored) => {
-      expect(readKeychainCredential({ program: producer(`printf '%s\\n' '${stored}'; exit 0`, 'fake-security') })).toBe(TOKEN)
+      ['plain', KTOKEN, KTOKEN],
+      ['plain OAuth form', `sbp_oauth_${'b2'.repeat(20)}`, `sbp_oauth_${'b2'.repeat(20)}`],
+      ['go-keyring-base64', `go-keyring-base64:${Buffer.from(KTOKEN).toString('base64')}`, KTOKEN],
+      ['go-keyring-encoded (hex)', `go-keyring-encoded:${Buffer.from(KTOKEN).toString('hex')}`, KTOKEN],
+    ])('keychain mode accepts a %s value', (_l, stored, expected) => {
+      expect(readKeychainCredential({ program: producer(`printf '%s\\n' '${stored}'; exit 0`, 'fake-security') })).toBe(expected)
     })
     it.each([
-      ['a valid value, then a non-zero exit', `printf '%s\\n' '${TOKEN}'; exit 44`],
+      ['a valid value, then a non-zero exit', `printf '%s\\n' '${KTOKEN}'; exit 44`],
       ['empty output', 'exit 0'],
-      ['base64 that decodes to a non-token', `printf '%s\\n' 'go-keyring-base64:${Buffer.from('short').toString('base64')}'; exit 0`],
-      ['malformed base64 prefix', "printf '%s\\n' 'go-keyring-base64:!!!'; exit 0"],
     ])('keychain mode refuses %s', (_l, body) => {
       expect(() => readKeychainCredential({ program: producer(body, 'fake-security') })).toThrow(ClientError)
     })
-    it('decodeKeyringValue never returns a non-token', () => {
-      expect(() => decodeKeyringValue(`go-keyring-encoded:${Buffer.from('a b c d e f g h i j k l').toString('hex')}`)).toThrow(ClientError)
+    const b64 = t => Buffer.from(t).toString('base64')
+    it.each([
+      // Long printable secrets that are not Supabase access tokens:
+      ['another vendor key of token length', `ghp_${'x'.repeat(40)}`],
+      ['a long password', 'Correct-Horse-Battery-Staple-0123456789!'],
+      ['the generic invented token shape', TOKEN],
+      ['upper-case hex', `sbp_${'A1'.repeat(20)}`],
+      ['39 hex digits', `sbp_${'a'.repeat(39)}`],
+      ['41 hex digits', `sbp_${'a'.repeat(41)}`],
+      ['a trailing space', `${KTOKEN} `],
+      ['base64 of a non-token', `go-keyring-base64:${b64(`ghp_${'x'.repeat(40)}`)}`],
+      ['base64 without padding', `go-keyring-base64:${b64(KTOKEN).replace(/=+$/, '')}`],
+      ['non-canonical base64 (unused bits set)', `go-keyring-base64:${b64(KTOKEN).replace(/(.)(=+)$/, (m, c, p) => String.fromCharCode(c.charCodeAt(0) + 1) + p)}`],
+      ['malformed base64', 'go-keyring-base64:!!!'],
+      ['upper-case hex encoding', `go-keyring-encoded:${Buffer.from(KTOKEN).toString('hex').toUpperCase()}`],
+      ['odd-length hex encoding', `go-keyring-encoded:${Buffer.from(KTOKEN).toString('hex')}0`],
+      ['an unknown go-keyring prefix', `go-keyring-other:${KTOKEN}`],
+    ])('decodeKeyringValue refuses %s', (_l, value) => {
+      expect(() => decodeKeyringValue(value)).toThrow(ClientError)
     })
     it.each([
       ['the token in the environment', { env: { [TOKEN_ENV]: 'x' }, execArgv: [] }],

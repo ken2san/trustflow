@@ -47,11 +47,30 @@ describe('privacy.json builder (invented fixture input, offline)', () => {
     expect(exists()).toBe(false)
   })
 
-  it('never overwrites an existing privacy.json', () => {
+  it('accepts an existing privacy.json only when it matches exactly (address case-insensitive, no guest tokens)', () => {
     writePrivate('fixture-input.json', input())
-    writePrivate(PRIVACY_FILE, '{"counterpart_address":"kept@example.test"}')
-    expect(writePrivacy({ dir })).toBe('bundle_exists')
-    expect(privacy()).toEqual({ counterpart_address: 'kept@example.test' })
+    writePrivate(PRIVACY_FILE, { counterpart_address: ADDRESS.toUpperCase(), guest_tokens: [] })
+    expect(writePrivacy({ dir })).toBe('exists_verified')
+  })
+
+  it.each([
+    ['another address', { counterpart_address: 'other@example.test', guest_tokens: [] }],
+    ['guest tokens present', { counterpart_address: ADDRESS, guest_tokens: ['invented-guest-token'] }],
+    ['guest tokens missing', { counterpart_address: ADDRESS }],
+    ['an extra key', { counterpart_address: ADDRESS, guest_tokens: [], note: 'x' }],
+    ['not an object', [ADDRESS]],
+  ])('refuses (and never overwrites) an existing privacy.json with %s', (_l, existing) => {
+    writePrivate('fixture-input.json', input())
+    writePrivate(PRIVACY_FILE, existing)
+    expect(writePrivacy({ dir })).toBe('existing_mismatch')
+    expect(privacy()).toEqual(existing)
+  })
+
+  it('refuses an existing privacy.json that cannot be read safely', () => {
+    writePrivate('fixture-input.json', input())
+    writePrivate(PRIVACY_FILE, { counterpart_address: ADDRESS, guest_tokens: [] })
+    chmodSync(path.join(dir, PRIVACY_FILE), 0o644)
+    expect(writePrivacy({ dir })).toBe('existing_unreadable')
   })
 
   it('refuses an unsafe, missing, symlinked, malformed or oversized input', () => {
@@ -80,7 +99,13 @@ describe('privacy.json builder (invented fixture input, offline)', () => {
     const out = execFileSync(process.execPath, [script], { env: { PATH: process.env.PATH, TF_CHANNEL_DIR: dir }, encoding: 'utf8' })
     expect(out.trim()).toBe('privacy: READY')
     const again = execFileSync(process.execPath, [script], { env: { PATH: process.env.PATH, TF_CHANNEL_DIR: dir }, encoding: 'utf8' })
-    expect(again.trim()).toBe('privacy: EXISTS (kept as is)')
+    expect(again.trim()).toBe('privacy: EXISTS (verified to match)')
+    writePrivate(PRIVACY_FILE, { counterpart_address: 'other@example.test', guest_tokens: [] })
+    let bad
+    try { execFileSync(process.execPath, [script], { env: { PATH: process.env.PATH, TF_CHANNEL_DIR: dir }, stdio: 'pipe' }) } catch (e) { bad = e }
+    expect(bad?.status).toBe(1)
+    expect(String(bad.stdout)).toContain('privacy: FAIL (existing_mismatch)')
+    expect(String(bad.stdout) + String(bad.stderr)).not.toContain('other@example.test')
     for (const o of [out, again]) expect(o.toLowerCase()).not.toContain(ADDRESS.toLowerCase())
   })
 })

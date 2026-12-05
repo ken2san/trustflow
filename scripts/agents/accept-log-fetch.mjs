@@ -114,15 +114,33 @@ export function readKeychainCredential({ program = '/usr/bin/security', timeoutM
   return decodeKeyringValue(runReader(program, [...KEYCHAIN_ARGS], timeoutMs, { validate: false }))
 }
 
-/** go-keyring stores values plain, `go-keyring-base64:<b64>` or `go-keyring-encoded:<hex>`. */
+// The Supabase access-token format the CLI accepts (personal or OAuth).
+export const SUPABASE_TOKEN_RE = /^sbp_(?:oauth_)?[a-f0-9]{40}$/
+
+/**
+ * go-keyring stores values plain, `go-keyring-base64:<b64>` or
+ * `go-keyring-encoded:<hex>`. Only a canonical encoding (re-encoding the
+ * decoded bytes reproduces it exactly) of a Supabase access token is accepted;
+ * anything else, including another secret of token-like length, is refused.
+ */
 export function decodeKeyringValue(value) {
+  const refuse = () => { throw new ClientError('refusing: the keychain value is not a Supabase access token') }
   let token = value
   const b64 = /^go-keyring-base64:([A-Za-z0-9+/]+={0,2})$/.exec(value)
-  const hex = /^go-keyring-encoded:((?:[0-9a-f]{2})+)$/i.exec(value)
-  if (b64) token = Buffer.from(b64[1], 'base64').toString('utf8')
-  else if (hex) token = Buffer.from(hex[1], 'hex').toString('utf8')
-  else if (/^go-keyring-/i.test(value)) throw new ClientError('refusing: the credential reader returned no usable token')
-  if (!TOKEN_RE.test(token)) throw new ClientError('refusing: the credential reader returned no usable token')
+  const hex = /^go-keyring-encoded:([0-9a-f]+)$/.exec(value)
+  if (b64) {
+    const bytes = Buffer.from(b64[1], 'base64')
+    if (bytes.toString('base64') !== b64[1]) refuse()
+    token = bytes.toString('utf8')
+  } else if (hex) {
+    if (hex[1].length % 2 !== 0) refuse()
+    const bytes = Buffer.from(hex[1], 'hex')
+    if (bytes.toString('hex') !== hex[1]) refuse()
+    token = bytes.toString('utf8')
+  } else if (/^go-keyring-/i.test(value)) {
+    refuse()
+  }
+  if (!SUPABASE_TOKEN_RE.test(token)) refuse()
   return token
 }
 
