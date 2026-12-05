@@ -536,6 +536,10 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     const check = b => checkAcceptBindingLocally({ dir, logs: b })
 
     expect(check(bundle())).toEqual({ ok: true, acceptAnchor: true, acceptJoin: true, findings: [] })
+    // An anchor without function_id still joins on a consistent execution (slug match, one function_id).
+    expect(check(bundle({ edge: [acceptRow({}, { function_id: undefined })],
+      fn: [joinRow({ log_attributes: { execution_id: EXEC, function_id: FN_ID, function_name: 'delegated-counterpart-accept', project_ref: 'yqjtawffpesplqyurlpj' } })] })))
+      .toEqual({ ok: true, acceptAnchor: true, acceptJoin: true, findings: [] })
 
     const cases = [
       ['marker not preserved by hosted logs (UNVERIFIED)', bundle({ edge: [acceptRow({}, { 'request.headers.user_agent': 'Deno/1.0' })] }), 'missing_accept_anchor'],
@@ -550,6 +554,18 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
       ['the row outside the run window', bundle({ edge: [acceptRow({ timestamp: '2001-01-01T00:00:00.000Z' })] }), 'missing_accept_anchor'],
       ['a source that is not verified', { sources: { function_edge_logs: { rows: [acceptRow()] }, function_logs: okSrc([joinRow()]) } }, 'unverified_source:function_edge_logs'],
       ['the canary marker instead of the accept marker', bundle({ edge: [acceptRow({}, { 'request.headers.user_agent': corr.canary_user_agent })] }), 'missing_accept_anchor'],
+      // T298: an anchor WITHOUT function_id, and join rows for its execution that disagree on function_id;
+      // a matching slug on one row must not establish the join.
+      ['an anchor without function_id and join rows disagreeing on it', bundle({
+        edge: [acceptRow({}, { function_id: undefined })],
+        fn: [joinRow({ log_attributes: { execution_id: EXEC, function_id: FN_ID, function_name: 'delegated-counterpart-accept', project_ref: 'yqjtawffpesplqyurlpj' } }),
+          joinRow({ log_attributes: { execution_id: EXEC, function_id: 'other-fn', project_ref: 'yqjtawffpesplqyurlpj' } })],
+      }), 'inconsistent_accept_identity'],
+      ['an anchor without function_id and join rows disagreeing, conflicting row first', bundle({
+        edge: [acceptRow({}, { function_id: undefined })],
+        fn: [joinRow({ log_attributes: { execution_id: EXEC, function_id: 'other-fn', project_ref: 'yqjtawffpesplqyurlpj' } }),
+          joinRow({ log_attributes: { execution_id: EXEC, function_id: FN_ID, function_name: 'delegated-counterpart-accept', project_ref: 'yqjtawffpesplqyurlpj' } })],
+      }), 'inconsistent_accept_identity'],
     ]
     for (const [label, b, finding] of cases) {
       const r = check(b)

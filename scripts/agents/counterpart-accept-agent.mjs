@@ -531,6 +531,10 @@ export function checkAcceptBindingLocally({ dir: given, logs }) {
   let joined = false
   if (anchor) {
     let conflict = false
+    // Cross-row function-id consensus for the anchored execution (as the canary
+    // join): every populated function_id on any row of this execution must
+    // agree, with the anchor's when it has one, and with each other when not.
+    const seenFnIds = new Set(anchor.functionId ? [anchor.functionId] : [])
     for (const entry of sourceRows.function_logs ?? []) {
       if (!entry || typeof entry !== 'object') continue
       if (!inRunWindow(entryTimestampMs(entry), startMs, endMs)) continue
@@ -539,8 +543,11 @@ export function checkAcceptBindingLocally({ dir: given, logs }) {
       if (f.executionId.conflict || f.functionId.conflict || f.functionSlug.conflict || f.projectRef.conflict || f.grantId.conflict
         || (f.projectRef.present && f.projectRef.value !== E2E_PROJECT_REF)
         || (f.functionSlug.present && f.functionSlug.value !== ROUTE_SLUG)
-        || (f.grantId.present && f.grantId.value !== grantId.toLowerCase())
-        || (anchor.functionId && f.functionId.present && f.functionId.value !== anchor.functionId)) { conflict = true; continue }
+        || (f.grantId.present && f.grantId.value !== grantId.toLowerCase())) { conflict = true; continue }
+      if (f.functionId.present) {
+        if (seenFnIds.size > 0 && !seenFnIds.has(f.functionId.value)) { conflict = true; continue }
+        seenFnIds.add(f.functionId.value)
+      }
       if ((anchor.functionId && f.functionId.value === anchor.functionId) || f.functionSlug.value === ROUTE_SLUG) joined = true
     }
     if (conflict) { addFinding('inconsistent_accept_identity'); joined = false }
