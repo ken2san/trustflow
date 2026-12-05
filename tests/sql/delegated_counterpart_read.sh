@@ -5,38 +5,58 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 container="${TF_FIXTURE_CONTAINER:-trustflow-localdb}"
-db="trustflow_cpread_$$"
+run="$$_$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+db="trustflow_cpread_${run}"
 dump="/tmp/${db}.dump"
 work="$(mktemp -d "${TMPDIR:-/tmp}/trustflowcpread.XXXXXX")"
+created_db=0
+created_dump=0
+bg_pids=()
 cleanup() {
-  docker exec "$container" dropdb -U supabase_admin --if-exists --force "$db" >/dev/null 2>&1 || echo "Could not drop disposable database $db" >&2
-  docker exec "$container" rm -f "$dump" "$dump.list" || echo "Could not remove $dump in the container" >&2
-  rm -rf "$work"
+  local p
+  for p in ${bg_pids[@]+"${bg_pids[@]}"}; do
+    kill "$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || true
+  done
+  if [[ $created_db == 1 ]]; then
+    docker exec "$container" dropdb -U supabase_admin --if-exists --force "$db" >/dev/null 2>&1 || echo "Could not drop disposable database $db" >&2
+  fi
+  if [[ $created_dump == 1 ]]; then
+    docker exec "$container" rm -f "$dump" "$dump.list" || echo "Could not remove $dump in the container" >&2
+  fi
+  [[ -n "$work" && -d "$work" && "$work" == */trustflowcpread.* ]] && rm -rf "$work"
 }
 trap cleanup EXIT
 
+fail() { echo "FAIL $*" >&2; exit 1; }
 psql_pg() { docker exec -i "$container" psql -X -qAt -U postgres -d "$db" -v ON_ERROR_STOP=1 "$@"; }
 q() { psql_pg <<< "$1"; }
-bg() {
+start_bg() {
   local app="$1" sql="$2"
   docker exec -e PGAPPNAME="$app" "$container" psql -X -qAt -U postgres -d "$db" -v ON_ERROR_STOP=1 -c "$sql" > "$work/$app" 2>&1 &
+  LAST_BG_PID=$!
+  bg_pids+=("$LAST_BG_PID")
 }
 until_true() {
   local label="$1" sql="$2" i
   for i in {1..200}; do [[ "$(q "$sql")" == t ]] && return 0; sleep .05; done
-  echo "FAIL timed out waiting for: $label" >&2; exit 1
+  fail "timed out waiting for: $label"
 }
 assert_eq() {
   local label="$1" got="$2" want="$3"
   if [[ "$got" != "$want" ]]; then
-    echo "FAIL [$label]: got='$got' want='$want'" >&2
-    exit 1
+    fail "[$label]: got='$got' want='$want'"
   fi
   echo "PASS [$label]: $got"
 }
 
+[[ "$(docker exec "$container" psql -X -qAt -U supabase_admin -d postgres -c "select count(*) from pg_database where datname = '$db'")" == 0 ]] \
+  || fail "fixture: $db already exists (not ours; not touched)"
 docker exec "$container" createdb -U supabase_admin -O postgres "$db"
+created_db=1
+docker exec "$container" test ! -e "$dump" || fail "fixture: $dump already exists in the container (not ours)"
 docker exec "$container" pg_dump -U supabase_admin -d postgres --schema-only -Fc -f "$dump"
+created_dump=1
 docker exec "$container" pg_restore -l "$dump" > "$work/toc.full"
 reviewed='ensure_rls
 issue_graphql_placeholder
@@ -193,32 +213,38 @@ SQL
 echo "$rr_err" | grep -q "READ COMMITTED" || { echo "FAIL [repeatable_read_guard]: $rr_err" >&2; exit 1; }
 echo "PASS [repeatable_read_guard]: rejected non-READ COMMITTED"
 
-# ── Two-session lock-serialized races (observed via pg_blocking_pids) ────────
+# ── Two-session lock-serialized races (observed via pg_blocking_pids, scoped to current_database()) ──
 
-# Race 1: revoke holds contract lock -> read queues -> revoke commits -> read returns revoked (no data)
+# Race 1: revoke holds contract lock -> read queues -> revoke commits -> both exit 0 and read returns revoked (no data)
 g_r1=cccccccc-cccc-4ccc-8ccc-ccccccccccc1
 h_r1=$(printf '5%.0s' {1..64})
 q "insert into public.entry_agent_credentials (id, contract_id, issuer_id, issuer_kind, secret_hash, invite_hash, scopes, expires_at)
    values ('$g_r1', '$c_acc', '$cp1', 'counterpart_account', '$h_r1', null, array['read'], clock_timestamp() + interval '1 hour');" >/dev/null
 
-bg race1_rev "begin; select public.revoke_entry_agent_credential('$c_acc', '$g_r1', '$cp1'); select pg_sleep(0.5); commit;"
-until_true "race1_rev_holds_lock" "select exists(select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where a.application_name = 'race1_rev' and l.relation = 'public.contracts'::regclass and l.granted)"
-bg race1_read "select tf_cp.read_status('$c_acc', '$g_r1', '$h_r1');"
-until_true "race1_read_blocked_by_rev" "select exists(select 1 from pg_stat_activity r join pg_stat_activity v on v.application_name = 'race1_rev' where r.application_name = 'race1_read' and v.pid = any(pg_blocking_pids(r.pid)))"
-wait
+start_bg race1_rev "begin; select public.revoke_entry_agent_credential('$c_acc', '$g_r1', '$cp1'); select pg_sleep(0.5); commit;"
+p_rev=$LAST_BG_PID
+until_true "race1_rev_holds_lock" "select exists(select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where a.datname = current_database() and a.application_name = 'race1_rev' and l.relation = 'public.contracts'::regclass and l.granted)"
+start_bg race1_read "select tf_cp.read_status('$c_acc', '$g_r1', '$h_r1');"
+p_read=$LAST_BG_PID
+until_true "race1_read_blocked_by_rev" "select exists(select 1 from pg_stat_activity r join pg_stat_activity v on v.datname = current_database() and v.application_name = 'race1_rev' where r.datname = current_database() and r.application_name = 'race1_read' and v.pid = any(pg_blocking_pids(r.pid)))"
+wait "$p_rev" || fail "race1_rev exited non-zero: $(cat "$work/race1_rev")"
+wait "$p_read" || fail "race1_read exited non-zero: $(cat "$work/race1_read")"
 assert_eq "race1_revoke_blocks_read" "$(cat "$work/race1_read")" "revoked"
 
-# Race 2: grant expires while read waits on contract lock -> read samples clock AFTER lock -> returns expired (no data)
+# Race 2: grant expires while read waits on contract lock -> read samples clock AFTER lock -> both exit 0 and read returns expired (no data)
 g_r2=cccccccc-cccc-4ccc-8ccc-ccccccccccc2
 h_r2=$(printf '6%.0s' {1..64})
 q "insert into public.entry_agent_credentials (id, contract_id, issuer_id, issuer_kind, secret_hash, invite_hash, scopes, expires_at)
    values ('$g_r2', '$c_acc', '$cp1', 'counterpart_account', '$h_r2', null, array['read'], clock_timestamp() + interval '350 milliseconds');" >/dev/null
 
-bg race2_hold "begin; select id from public.contracts where id = '$c_acc' for update; select pg_sleep(0.6); commit;"
-until_true "race2_hold_lock" "select exists(select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where a.application_name = 'race2_hold' and l.relation = 'public.contracts'::regclass and l.granted)"
-bg race2_read "select tf_cp.read_status('$c_acc', '$g_r2', '$h_r2');"
-until_true "race2_read_blocked" "select exists(select 1 from pg_stat_activity r join pg_stat_activity h on h.application_name = 'race2_hold' where r.application_name = 'race2_read' and h.pid = any(pg_blocking_pids(r.pid)))"
-wait
+start_bg race2_hold "begin; select id from public.contracts where id = '$c_acc' for update; select pg_sleep(0.6); commit;"
+p_hold=$LAST_BG_PID
+until_true "race2_hold_lock" "select exists(select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where a.datname = current_database() and a.application_name = 'race2_hold' and l.relation = 'public.contracts'::regclass and l.granted)"
+start_bg race2_read "select tf_cp.read_status('$c_acc', '$g_r2', '$h_r2');"
+p_read2=$LAST_BG_PID
+until_true "race2_read_blocked" "select exists(select 1 from pg_stat_activity r join pg_stat_activity h on h.datname = current_database() and h.application_name = 'race2_hold' where r.datname = current_database() and r.application_name = 'race2_read' and h.pid = any(pg_blocking_pids(r.pid)))"
+wait "$p_hold" || fail "race2_hold exited non-zero: $(cat "$work/race2_hold")"
+wait "$p_read2" || fail "race2_read exited non-zero: $(cat "$work/race2_read")"
 assert_eq "race2_expiry_under_lock" "$(cat "$work/race2_read")" "expired"
 
 echo "=== ALL R12-2 SQL UNIT & RACE TESTS PASSED ==="
