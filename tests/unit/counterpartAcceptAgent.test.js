@@ -183,11 +183,17 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
       path: '/functions/v1/delegated-counterpart-accept',
       canary_status: 403,
     })
-    expect(corr.canary_traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
-    // Unique traceparent is bound ONLY to the single synthetic canary probe.
+    expect(corr.canary_user_agent).toMatch(/^trustflow-r116-canary\/[0-9a-f]{32}$/)
+    expect(corr.canary_user_agent).not.toContain(GID)
+    expect(corr.canary_user_agent).not.toContain(CID)
+    expect(corr.canary_user_agent).not.toContain(EID)
+    expect(corr.canary_user_agent).not.toContain(SECRET)
+    expect(corr.canary_user_agent).not.toContain(canarySecret)
+    expect(corr.canary_user_agent).not.toContain(INVITE)
+    // Unique non-secret User-Agent marker is bound ONLY to the single synthetic canary probe.
     const acceptCalls = calls.filter(c => c.kind === 'accept')
-    expect(acceptCalls[0].extra).toEqual([['traceparent', corr.canary_traceparent]])
-    expect(acceptCalls.slice(1).every(c => !(c.extra ?? []).some(([k]) => k.toLowerCase() === 'traceparent'))).toBe(true)
+    expect(acceptCalls[0].extra).toEqual([['User-Agent', corr.canary_user_agent]])
+    expect(acceptCalls.slice(1).every(c => !(c.extra ?? []).some(([k]) => k.toLowerCase() === 'user-agent'))).toBe(true)
     expect(typeof corr.started_at).toBe('string')
     expect(typeof corr.canary_sent_at).toBe('string')
     expect(typeof corr.finished_at).toBe('string')
@@ -208,7 +214,7 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     expect(readFileSync(canaryPath, 'utf8').trim()).toMatch(/^[0-9a-f]{64}$/)
   })
 
-  it('checkLogsLocally anchors exact function_edge 403 by canary traceparent, joins function_logs by execution_id + identity, and fails closed on gaps', async () => {
+  it('checkLogsLocally anchors exact function_edge 403 by canary User-Agent, joins function_logs by execution_id + identity, and fails closed on gaps', async () => {
     const { client } = fakeServer()
     expect(await runAcceptAgent({ dir, env: {}, client })).toEqual([])
     const canarySecret = readFileSync(path.join(dir, 'canary.secret'), 'utf8').trim()
@@ -226,7 +232,7 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
       execution_id: EXEC_ID,
       function_id: FN_ID,
       project_ref: 'yqjtawffpesplqyurlpj',
-      request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: { traceparent: corr.canary_traceparent } },
+      request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: { user_agent: corr.canary_user_agent } },
       response: { status_code: 403 },
       header: 'x-trustflow-grant: [redacted]',
       ...over,
@@ -262,7 +268,7 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     expect(() => checkLogsLocally({ dir, logs: makeCleanBundle() })).toThrow(/0600/)
     chmodSync(privPath, 0o600)
 
-    // Clean structured bundle with exact nested request.headers.traceparent anchor + execution_id + function_id join passes.
+    // Clean structured bundle with exact nested request.headers.user_agent anchor + execution_id + function_id join passes.
     expect(checkLogsLocally({ dir, logs: makeCleanBundle() })).toEqual({
       ok: true,
       sourcesChecked: ['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs'],
@@ -271,18 +277,22 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
       findings: [],
     })
 
-    // Exact flattened log_attributes['request.headers.traceparent'] also passes.
+    // Exact flattened log_attributes['request.headers.user_agent'] + string status_code "403" also passes.
     const flatHeader = makeCleanBundle()
     flatHeader.sources.function_edge_logs = okSrc([makeCanaryEdgeRow({
       request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: {} },
-      log_attributes: { 'request.headers.traceparent': corr.canary_traceparent },
+      response: { status_code: '403' },
+      log_attributes: { 'request.headers.user_agent': corr.canary_user_agent },
     })])
     expect(checkLogsLocally({ dir, logs: flatHeader }).ok).toBe(true)
 
-    // Top-level traceparent or trace_id (not the documented structured request header) is rejected.
+    // Misplaced or wrong markers (top-level user_agent, event_message, old traceparent header, wrong/suffixed UA) are rejected.
     for (const badHeaderRow of [
-      makeCanaryEdgeRow({ request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: {} }, traceparent: corr.canary_traceparent }),
-      makeCanaryEdgeRow({ request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: {} }, trace_id: corr.canary_traceparent }),
+      makeCanaryEdgeRow({ request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: {} }, user_agent: corr.canary_user_agent }),
+      makeCanaryEdgeRow({ request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: {} }, event_message: corr.canary_user_agent }),
+      makeCanaryEdgeRow({ request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: { traceparent: '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01' } } }),
+      makeCanaryEdgeRow({ request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: { user_agent: `${corr.canary_user_agent} extra` } } }),
+      makeCanaryEdgeRow({ request: { pathname: '/functions/v1/delegated-counterpart-accept', headers: { user_agent: 'trustflow-r116-canary/00000000000000000000000000000000' } } }),
     ]) {
       const b = makeCleanBundle()
       b.sources.function_edge_logs = okSrc([badHeaderRow])
@@ -291,6 +301,17 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
       expect(res.canaryAnchor).toBe(false)
       expect(res.findings).toEqual(expect.arrayContaining(['missing_canary_anchor', 'missing_canary_execution_join']))
     }
+
+    // Old correlation.json format (canary_traceparent without canary_user_agent) fails closed.
+    const corrPath = path.join(dir, 'correlation.json')
+    const savedCorrRaw = readFileSync(corrPath, 'utf8')
+    const oldCorr = { ...corr, canary_traceparent: '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01' }
+    delete oldCorr.canary_user_agent
+    writeFileSync(corrPath, JSON.stringify(oldCorr))
+    chmodSync(corrPath, 0o600)
+    expect(() => checkLogsLocally({ dir, logs: makeCleanBundle() })).toThrow(/correlation\.json/)
+    writeFileSync(corrPath, savedCorrRaw)
+    chmodSync(corrPath, 0o600)
 
     // Explicit conflicting function name/slug or inconsistent identity on anchor OR join row is rejected even when execution_id matches.
     const conflictingAnchorSlug = makeCleanBundle()
@@ -313,7 +334,7 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     // Same-row alias disagreement on header, execution_id, or identity is rejected (no first-match hiding).
     const sameRowHeaderConflict = makeCleanBundle()
     sameRowHeaderConflict.sources.function_edge_logs = okSrc([makeCanaryEdgeRow({
-      metadata: { request: { headers: { traceparent: '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01' } } },
+      metadata: { request: { headers: { user_agent: 'curl/8.0' } } },
     })])
     expect(checkLogsLocally({ dir, logs: sameRowHeaderConflict }).findings)
       .toEqual(expect.arrayContaining(['inconsistent_canary_identity', 'missing_canary_anchor', 'missing_canary_execution_join']))
@@ -404,10 +425,15 @@ describe('counterpart accept agent (R11-6 harness, offline)', () => {
     expect(checkLogsLocally({ dir, logs: gatewayOnly }).findings)
       .toEqual(expect.arrayContaining(['missing_canary_anchor', 'missing_canary_execution_join']))
 
-    // Ambiguous traceparent anchor (two distinct execution_ids) fails closed.
+    // Duplicate/ambiguous canary anchor (both two distinct execution_ids AND duplicate rows with the same execution_id) fails closed.
     const ambiguous = makeCleanBundle()
     ambiguous.sources.function_edge_logs = okSrc([makeCanaryEdgeRow(), makeCanaryEdgeRow({ execution_id: 'exec-other-999' })])
     expect(checkLogsLocally({ dir, logs: ambiguous }).findings)
+      .toEqual(expect.arrayContaining(['ambiguous_canary_anchor', 'missing_canary_execution_join']))
+
+    const duplicateSameExec = makeCleanBundle()
+    duplicateSameExec.sources.function_edge_logs = okSrc([makeCanaryEdgeRow(), makeCanaryEdgeRow()])
+    expect(checkLogsLocally({ dir, logs: duplicateSameExec }).findings)
       .toEqual(expect.arrayContaining(['ambiguous_canary_anchor', 'missing_canary_execution_join']))
 
     // Mismatched or missing function identity on function_logs fails closed even with matching execution_id.

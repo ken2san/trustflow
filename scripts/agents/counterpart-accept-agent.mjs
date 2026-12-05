@@ -76,12 +76,12 @@ const ROUTE_SLUG = 'delegated-counterpart-accept'
 const E2E_PROJECT_REF = 'yqjtawffpesplqyurlpj'
 const REQUIRED_LOG_SOURCES = Object.freeze(['edge_logs', 'function_edge_logs', 'function_logs', 'postgres_logs'])
 const HEX64 = /^[0-9a-f]{64}$/
-const TRACEPARENT_RE = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/
+const CANARY_UA_RE = /^trustflow-r116-canary\/[0-9a-f]{32}$/
 const EXEC_ID_RE = /^[A-Za-z0-9._:-]{6,128}$/
 const WINDOW_BEFORE_MS = 5_000
 const WINDOW_AFTER_MS = 60_000
 const sha256Hex = s => createHash('sha256').update(s, 'utf8').digest('hex')
-const makeTraceparent = () => `00-${randomBytes(16).toString('hex')}-${randomBytes(8).toString('hex')}-01`
+const makeCanaryUserAgent = () => `trustflow-r116-canary/${randomBytes(16).toString('hex')}`
 
 function writePrivateFile(filePath, content) {
   writeFileSync(filePath, content, { mode: 0o600 })
@@ -158,20 +158,29 @@ function extractConsistent(rawValues, normalize) {
 const normNonEmpty = v => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : null)
 const normLower = v => { const s = normNonEmpty(v); return s ? s.toLowerCase() : null }
 const normExecId = v => { const s = normNonEmpty(v); return s && EXEC_ID_RE.test(s) ? s : null }
-const normTraceparent = v => { const s = normLower(v); return s && TRACEPARENT_RE.test(s) ? s : null }
-const normStatusCode = v => (typeof v === 'number' && Number.isInteger(v) ? v : null)
+const normStatusCode = v => {
+  if (typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599) return v
+  if (typeof v === 'string' && /^[1-5][0-9]{2}$/.test(v.trim())) return Number(v.trim())
+  return null
+}
 
 function extractRowFields(entry) {
   const attrs = entry.log_attributes && typeof entry.log_attributes === 'object' ? entry.log_attributes : null
   return {
-    traceparent: extractConsistent([
-      entry.request?.headers?.traceparent,
-      entry.metadata?.request?.headers?.traceparent,
-      entry['request.headers.traceparent'],
-      entry['metadata.request.headers.traceparent'],
-      attrs?.['request.headers.traceparent'],
-      attrs?.request?.headers?.traceparent,
-    ], normTraceparent),
+    userAgent: extractConsistent([
+      entry.request?.headers?.user_agent,
+      entry.request?.headers?.['user-agent'],
+      entry.metadata?.request?.headers?.user_agent,
+      entry.metadata?.request?.headers?.['user-agent'],
+      entry['request.headers.user_agent'],
+      entry['request.headers.user-agent'],
+      entry['metadata.request.headers.user_agent'],
+      entry['metadata.request.headers.user-agent'],
+      attrs?.['request.headers.user_agent'],
+      attrs?.['request.headers.user-agent'],
+      attrs?.request?.headers?.user_agent,
+      attrs?.request?.headers?.['user-agent'],
+    ], normNonEmpty),
     pathname: extractConsistent([
       entry.request?.pathname,
       entry.metadata?.request?.pathname,
@@ -230,7 +239,7 @@ function readCorrelation(dir) {
   const startMs = parseIsoMs(corr?.started_at)
   const endMs = parseIsoMs(corr?.finished_at) ?? parseIsoMs(corr?.canary_sent_at)
   if (!RUN_ID.test(corr?.run ?? '') || !UUID.test(corr?.grant_id ?? '') || corr?.path !== ROUTE_PATH
-    || !TRACEPARENT_RE.test(corr?.canary_traceparent ?? '') || startMs === null || endMs === null) {
+    || !CANARY_UA_RE.test(corr?.canary_user_agent ?? '') || startMs === null || endMs === null) {
     throw new ClientError('correlation.json is missing required non-secret correlation fields')
   }
   return { corr, startMs, endMs }
@@ -259,9 +268,10 @@ function readPrivacyInputs(dir) {
  *   empty arrays);
  * - exact canary anchor in `function_edge_logs`: `request.pathname` = target
  *   route, `response.status_code` = 403 (never 200/201), exact non-secret
- *   `request.headers.traceparent` = this run's `canary_traceparent`, inside
- *   this run's UTC window, with an unambiguous `execution_id` (never
- *   interchangeable with `request_id` or `edge_logs`);
+ *   `request.headers.user_agent` = this run's `canary_user_agent` (unique
+ *   unambiguous row inside this run's UTC window, with an unambiguous
+ *   `execution_id`; never interchangeable with `request_id`, time alone, or
+ *   `edge_logs`);
  * - exact `function_logs` join by that exact `execution_id` + compatible
  *   function/project identity inside this run's UTC window (never same
  *   grant/window alone).
@@ -322,10 +332,10 @@ export function checkLogsLocally({ dir: given, logs }) {
     if (!entry || typeof entry !== 'object') continue
     if (!inRunWindow(entryTimestampMs(entry), startMs, endMs)) continue
     const f = extractRowFields(entry)
-    const mentionsCanaryMarker = f.traceparent.values.includes(corr.canary_traceparent)
+    const mentionsCanaryMarker = f.userAgent.values.includes(corr.canary_user_agent)
     if (!mentionsCanaryMarker) continue
     // Any same-row alias disagreement on a row carrying this canary marker fails closed.
-    if (f.traceparent.conflict || f.pathname.conflict || f.statusCode.conflict || f.executionId.conflict
+    if (f.userAgent.conflict || f.pathname.conflict || f.statusCode.conflict || f.executionId.conflict
       || f.functionId.conflict || f.functionSlug.conflict || f.projectRef.conflict || f.grantId.conflict) {
       anchorIdentityConflict = true
       continue
@@ -351,15 +361,15 @@ export function checkLogsLocally({ dir: given, logs }) {
   if (anchorIdentityConflict) {
     addFinding('inconsistent_canary_identity')
     addFinding('missing_canary_anchor')
-  } else if (uniqueExecIds.length === 0) {
+  } else if (anchors.length === 0) {
     addFinding('missing_canary_anchor')
-  } else if (uniqueExecIds.length > 1 || uniqueAnchorFnIds.length > 1) {
+  } else if (anchors.length > 1 || uniqueExecIds.length > 1 || uniqueAnchorFnIds.length > 1) {
     addFinding('ambiguous_canary_anchor')
   } else {
     anchor = {
-      executionId: uniqueExecIds[0],
-      functionId: uniqueAnchorFnIds[0] ?? null,
-      slug: anchors.find(a => a.slug)?.slug ?? null,
+      executionId: anchors[0].executionId,
+      functionId: anchors[0].functionId ?? null,
+      slug: anchors[0].slug ?? null,
     }
   }
   const canaryAnchor = anchor !== null
@@ -459,7 +469,7 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
     started_at: new Date().toISOString(),
     canary_sent_at: null,
     canary_status: null,
-    canary_traceparent: makeTraceparent(),
+    canary_user_agent: makeCanaryUserAgent(),
     finished_at: null,
   }
   const saveCorrelation = () => {
@@ -487,7 +497,7 @@ export async function runAcceptAgent({ dir: given, env = process.env, client = {
     const refused = res => res.status === 403 && res.error === 'delegation_refused'
 
     for (const [idx, [label, req]] of [
-      ['a wrong secret is refused', { ...base, grant: `${grantId}.${canarySecret}`, extra: [['traceparent', correlation.canary_traceparent]] }],
+      ['a wrong secret is refused', { ...base, grant: `${grantId}.${canarySecret}`, extra: [['User-Agent', correlation.canary_user_agent]] }],
       ['no grant is refused', { ...base, grant: null }],
       ['a grant with a bearer (mixed) is refused', { ...base, grant: noCapability(), extra: [['Authorization', `Bearer ${pub}`]] }],
     ].entries()) {
