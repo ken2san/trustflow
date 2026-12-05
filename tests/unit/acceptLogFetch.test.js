@@ -421,5 +421,5 @@ describe('hosted log fetch (mocked HTTP, offline)', () => {
     }
     // Zero requests: the capture dir is only created once fetching starts.
     expect(() => statSync(path.join(dir, 'capture'))).toThrow()
-  })
+  }, 30_000) // spawns 9 node processes; under full-suite load this exceeds vitest's 5 s default
 })
