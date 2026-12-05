@@ -1,14 +1,17 @@
 # HANDOFF
 
-Last updated: **2026-12-05** (T395). Current state:
-- **M2 is MET** (2026-12-04, Kenji OK 12:47 PM ET). **Row 10 is complete on production** (E4 live; prod gate `ENTRY_CREDENTIAL_ISSUANCE=on`; 8b PASS). Rollback target (flagless) `dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`, only with Kenji's OK.
+Last updated: **2026-12-05** (T396). Current state:
+- **M2 is MET** (2026-12-04). **Row 10 is complete on production** (E4 live; 8b PASS). Rollback target (flagless) `dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`, only with Kenji's OK.
 - **Row 11 (counterpart one-shot accept): release NO-GO.**
-  - **R11-6 normal-only hosted E2E PASS** (2026-12-05 09:38 ET, `r11-6-normal-02`): one ordinary acceptance, offline receipt VERIFIED, then the gate was closed, `ENTRY_DELEGATED_ACCEPT` was removed, and the test grant was revoked (readback vs `B2` PASS). This is **not** formal R3 evidence.
-  - **Still pending:** the four-source log fetch and the exact-value scan of the supplied window. The scan is not run-bound: the 201 is reported as `anchor=unverified_window_match`, `scope=supplied_window_only`. The local chain is fetch `accept-log-fetch.mjs` (T395/b/c, Kenji runs it with `--op-ref`; Codex T286/T287 REVISE addressed, awaiting re-review) → intake `accept-log-intake.mjs` (v3, Codex GO) → audit `accept-log-audit.mjs` (rev 2, Codex GO). Private run dir `/tmp/tf-r116-normal.yVuSY8` is retained 0700/0600.
-  - **Unverified on hosted:** log retention, the response envelope (`{result, error}`; anything else is withheld), and the `log_attributes` keys behind the path/status/execution-id aliases. If those are wrong, the expected anchor is missing and the audit FAILs. `function_id` is optional identity, and its absence does not invalidate the window scan.
-  - **Deadline (assumed ~1 day log retention, unverified):** fetch before **2026-12-06 09:28 AM ET**.
-  - **Formal R3 is not waived.** A pass of the positive audit is neither R3 nor a release pass.
-- **Row 12:** prep note only (`.ada/agy-row12-prep-note.md`, Codex GO for prep); implementation waits for Row 11 sign-off.
+  - **Local status:** R11-1..R11-6 done locally, unpushed (local commits ahead of origin; latest recorded HEAD `99b1d94` before T396).
+  - **Hosted E2E normal acceptance PASS once** (2026-12-05, `r11-6-normal-02`): one ordinary acceptance, offline receipt VERIFIED, then the gate was closed, the flag removed and the grant revoked (readback vs `B2`).
+  - **Positive log audit PASS within the runner window only** (`scope=supplied_window_only`, sources 4/4, `anchor=unverified_window_match`, join verified, findings none).
+  - **Remaining for sign-off** (see `.ada/row11-signoff-gaps.md`):
+    - a run-bound 201;
+    - **formal R3** as defined in `docs/plans/row11-r11-6-e2e.md` §10c, which is not waived and not substituted by the runner-window check;
+    - the wider fixture window (`14:28:40Z`–`14:37:06Z`), not yet scanned. Log retention is assumed ~1 day (unverified), so the earliest of that window may age out around **2026-12-06 09:28 AM ET**;
+    - cleanup of the earlier fixtures (rerun-01, Run 1).
+- **Row 12:** prep note only (`.ada/agy-row12-prep-note.md`); implementation waits for Row 11 sign-off.
 
 **This file says where the project is**, not what each session did — that is
 what `git log` and `.ada/claude-report-*.md` are for. It was a session log of
