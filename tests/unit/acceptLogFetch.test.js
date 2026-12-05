@@ -269,6 +269,14 @@ describe('hosted log fetch (mocked HTTP, offline)', () => {
     ])('refuses %s', (_l, body) => {
       expect(() => readCredential({ ref: REF, program: producer(body) })).toThrow(ClientError)
     })
+    it('discards the reader stderr: a marker there never reaches this process, on success or failure', () => {
+      const writes = []
+      const spy = vi.spyOn(process.stderr, 'write').mockImplementation(c => { writes.push(String(c)); return true })
+      expect(readCredential({ ref: REF, program: producer(`printf 'INVENTED-STDERR-MARKER' >&2; printf '%s\\n' '${TOKEN}'; exit 0`) })).toBe(TOKEN)
+      expect(() => readCredential({ ref: REF, program: producer(`printf 'INVENTED-STDERR-MARKER %s' '${TOKEN}' >&2; exit 1`, 'r2') })).toThrow(ClientError)
+      spy.mockRestore()
+      expect(writes.join('')).not.toContain('INVENTED-STDERR-MARKER')
+    })
     it('refuses a reader that does not exit within the timeout', () => {
       expect(() => readCredential({ ref: REF, program: producer(`printf '%s\\n' '${TOKEN}'; sleep 5`), timeoutMs: 300 })).toThrow(ClientError)
     })
@@ -306,7 +314,8 @@ describe('hosted log fetch (mocked HTTP, offline)', () => {
     const bin = path.join(dir, 'bin')
     mkdirSync(bin, { mode: 0o700 })
     // A fake `op` first on PATH: prints a valid-looking token, then fails.
-    writeFileSync(path.join(bin, 'op'), `#!/bin/sh\nprintf '%s\\n' '${TOKEN}'\nexit 1\n`)
+    // It also writes the credential and a marker to stderr before failing.
+    writeFileSync(path.join(bin, 'op'), `#!/bin/sh\nprintf '%s\\n' '${TOKEN}'\nprintf 'INVENTED-STDERR-MARKER %s\\n' '${TOKEN}' >&2\nexit 1\n`)
     chmodSync(path.join(bin, 'op'), 0o700)
     // Second barrier: a run window in 2099, so even a regressed credential gate
     // stops at fetch_not_before and this test can never reach the network.
@@ -328,6 +337,7 @@ describe('hosted log fetch (mocked HTTP, offline)', () => {
       expect(e?.status).toBe(1)
       expect(String(e.stderr)).toContain(msg)
       expect(String(e.stdout) + String(e.stderr)).not.toContain(TOKEN)
+      expect(String(e.stdout) + String(e.stderr)).not.toContain('INVENTED-STDERR-MARKER')
     }
     // Zero requests: the capture dir is only created once fetching starts.
     expect(() => statSync(path.join(dir, 'capture'))).toThrow()

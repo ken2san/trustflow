@@ -8,7 +8,8 @@
 //
 // The script runs the credential reader itself (`op read <ref>`: only the
 // reference is in argv), captures its stdout in memory (bounded), and uses the
-// value ONLY if the reader exited 0. A non-zero exit, a signal, a timeout,
+// value ONLY if the reader exited 0. The reader's stderr is discarded (never
+// shown, never buffered), so nothing it prints reaches this process's output. A non-zero exit, a signal, a timeout,
 // oversized or malformed output is refused before any request, whatever the
 // reader printed. The credential is never in an environment variable, argv, a
 // URL, a file, or output; it is sent only as the Authorization header to
@@ -98,7 +99,7 @@ export function readCredential({ ref, program = 'op', timeoutMs = 120_000 }) {
   if (typeof ref !== 'string' || !/^op:\/\/[^\s'"`$\\]{3,256}$/.test(ref)) throw new ClientError('refusing: --op-ref is not an op:// reference')
   let res
   try {
-    res = spawnSync(program, ['read', ref], { encoding: 'utf8', maxBuffer: 1024, timeout: timeoutMs, stdio: ['inherit', 'pipe', 'inherit'] })
+    res = spawnSync(program, ['read', ref], { encoding: 'utf8', maxBuffer: 1024, timeout: timeoutMs, stdio: ['inherit', 'pipe', 'ignore'] })
   } catch {
     throw new ClientError('refusing: the credential reader could not run')
   }
