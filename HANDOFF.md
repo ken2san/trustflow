@@ -1788,3 +1788,8 @@ TASK: 348 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Reject unrecognized dry
 
 TASK: 349 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped GO in .ada/codex-report-349.md | EVIDENCE: e5520eb; 41/41 offline | BLOCKER: none for scoped review | TURN: 2/n
 TASK: 418 | STATE: DONE | OWNER: touryou | NEXT_ACTION: Re-run R14-4 (migrate dry run) needs Kenji's OK | EVIDENCE: CLI 2.105.0 prints the dry-run list on stderr (measured on a throwaway local postgres); 038d79d + e5520eb: both streams saved, strict parse (header once, every bullet an item, no stray names, exact 5 in order); card rev 8; r14Wrappers 41/41, npm test 2052/2052, deno baseline match; Codex T348 NO-GO -> T349 GO; .ada/claude-report-418.md | BLOCKER: Kenji OK for R14-4 | TURN: done
+
+TASK: 350 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Bind R14-7 to the approved repinned snapshot | EVIDENCE: .ada/codex-report-350.md; saved digest and comparator checks | BLOCKER: Final verifier still references the old accept target artifact | TURN: 1/n
+
+TASK: 351 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped GO in .ada/codex-report-351.md | EVIDENCE: Post-T88 SHA-256 and both jq outcomes verified offline | BLOCKER: none for scoped review | TURN: 2/n
+TASK: 421 | STATE: DONE | OWNER: touryou | NEXT_ACTION: R14-6d verification-only re-run on prod (fn-read v6d + predicate + flag-off probes), then 6e/6f, under Kenji's own OK | EVIDENCE: agy T88 PASS; card rev 9 re-pins delegated-counterpart-accept M3 to 229eaeea (pin build verified on E2E, T87/T88), R14-7 bound to fn-t88-post.json (sha256 be13537d...), validate-invite-token identical-closure exception recorded; Codex T350 NO-GO -> T351 GO; .ada/claude-report-421.md | BLOCKER: Kenji OK for 6d verification | TURN: done
