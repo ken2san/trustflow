@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { E2E, PROD } from '../../scripts/r14/lib.mjs'
 import {
-  DEAL_FILE, ISSUE_SETTLE_MS, KEY_FILE, LOCK_FILE, PROD_ORIGIN, PUB_FILE, STATE_FILE, main, pinFetch, pinProdFetch, revokeAll, runStage,
-  sessionCheck, stageDeal, stageKey, stagePub,
+  DEAL_FILE, KEY_FILE, LOCK_FILE, PROD_ORIGIN, PUB_FILE, STATE_FILE, main, pinFetch, pinProdFetch, revokeAll, runStage,
+  refreshSession, sessionCheck, stageDeal, stageKey, stagePub,
 } from '../../scripts/r14/phase2-smoke.mjs'
 import { APPROVED_APP } from '../../scripts/r14/lib.mjs'
 import { digestV2 } from '../../scripts/agents/published-digest.mjs'
@@ -27,7 +27,8 @@ beforeEach(() => {
   mkdirSync(dir, { mode: 0o700 }); chmodSync(dir, 0o700)
 })
 afterEach(() => rmSync(path.dirname(dir), { recursive: true, force: true }))
-const ready = () => { writePrivate(DEAL_FILE, { contract_id: CID, invite_token: INVITE }); writePrivate(KEY_FILE, { refresh_token: REFRESH }) }
+const EMAIL = 'cp@example.test'
+const ready = () => { writePrivate(DEAL_FILE, { contract_id: CID, invite_token: INVITE, counterpart_email: EMAIL }); writePrivate(KEY_FILE, { refresh_token: REFRESH }) }
 const err = async fn => { try { await fn(); return null } catch (e) { return e } }
 
 /**
@@ -57,12 +58,12 @@ function fakeProd(over = {}) {
       if (body.action === 'issue') {
         const id = `aaaaaaaa-0000-4000-8000-${String(++seq).padStart(12, '0')}`
         const secret = String(seq).repeat(64).slice(0, 64).replace(/[^0-9a-f]/g, 'a')
-        grants.push({ id, secret, scopes: body.scopes, revoked_at: null, expires_at: body.expires_at })
+        grants.push({ id, secret, scopes: body.scopes, revoked_at: null, expires_at: body.expires_at, created_at: new Date(NOW).toISOString() })
         return answer(201, { grant: { id, status: 'issued', contract_id: body.contract_id, issuer_id: USER, issuer_kind: body.issuer_kind, scopes: body.scopes }, secret })
       }
       if (body.action === 'revoke') { const g = grants.find(x => x.id === body.id); if (!g) return answer(403, { error: 'not_authorized' }); g.revoked_at = '2026-12-06T21:01:00Z'; return answer(200, { status: 'revoked' }) }
       if (body.action === 'list') {
-        return answer(200, { grants: grants.map(({ id, scopes, revoked_at, expires_at }) => ({ id, scopes, revoked_at, expires_at })), live_count: grants.filter(g => !g.revoked_at).length, inactive_omitted: 0 })
+        return answer(200, { grants: grants.map(({ id, scopes, revoked_at, expires_at, created_at }) => ({ id, scopes, revoked_at, expires_at, created_at })), live_count: grants.filter(g => !g.revoked_at).length, inactive_omitted: 0 })
       }
     }
     const grantOf = () => grants.find(g => `${g.id}.${g.secret}` === headers['x-trustflow-grant'])
@@ -90,7 +91,7 @@ function fakeProd(over = {}) {
   return { fetchImpl, calls, grants }
 }
 const depsFor = (fake, over = {}) => ({ fetchImpl: fake.fetchImpl, pub: 'sb_publishable_x', now: () => NOW, runId: 'run1',
-  session: async () => ({ token: TOKEN, userId: USER }), ...over })
+  session: async () => ({ token: TOKEN, userId: USER, email: EMAIL }), ...over })
 const state = () => JSON.parse(readFileSync(path.join(dir, STATE_FILE), 'utf8'))
 const fresh = () => { rmSync(dir, { recursive: true }); mkdirSync(dir, { mode: 0o700 }); chmodSync(dir, 0o700); ready() }
 
@@ -127,7 +128,7 @@ describe('bound to production, and only when told so', () => {
 
   it('the run dir must be private, absolute and outside the repo', async () => {
     chmodSync(dir, 0o755)
-    expect((await err(() => stageDeal({ dir, contractId: CID, input: INVITE }))).label).toBe('run_dir_not_private_0700')
+    expect((await err(() => stageDeal({ dir, contractId: CID, counterpartEmail: EMAIL, input: INVITE }))).label).toBe('run_dir_not_private_0700')
   })
 })
 
@@ -153,12 +154,13 @@ describe('staging the handed-over inputs', () => {
   })
 
   it('stage-deal takes the one invite token from a pasted link (never the contract id), 0600', async () => {
-    stageDeal({ dir, contractId: CID, input: `https://project-trustflow.vercel.app/invite/${INVITE.toUpperCase()}?c=${CID}` })
-    expect(JSON.parse(readFileSync(path.join(dir, DEAL_FILE), 'utf8'))).toEqual({ contract_id: CID, invite_token: INVITE })
+    stageDeal({ dir, contractId: CID, counterpartEmail: ' CP@Example.test ', input: `https://project-trustflow.vercel.app/invite/${INVITE.toUpperCase()}?c=${CID}` })
+    expect(JSON.parse(readFileSync(path.join(dir, DEAL_FILE), 'utf8'))).toEqual({ contract_id: CID, invite_token: INVITE, counterpart_email: EMAIL })
     expect(statSync(path.join(dir, DEAL_FILE)).mode & 0o777).toBe(0o600)
     rmSync(path.join(dir, DEAL_FILE))
-    expect((await err(() => stageDeal({ dir, contractId: CID, input: `${INVITE} ${'66666666-6666-4666-8666-666666666666'}` }))).label).toBe('invite_token_not_unique')
-    expect((await err(() => stageDeal({ dir, contractId: 'nope', input: INVITE }))).label).toBe('contract_id_required')
+    expect((await err(() => stageDeal({ dir, contractId: CID, counterpartEmail: EMAIL, input: `${INVITE} ${'66666666-6666-4666-8666-666666666666'}` }))).label).toBe('invite_token_not_unique')
+    expect((await err(() => stageDeal({ dir, contractId: 'nope', counterpartEmail: EMAIL, input: INVITE }))).label).toBe('contract_id_required')
+    expect((await err(() => stageDeal({ dir, contractId: CID, input: INVITE }))).label).toBe('counterpart_email_required')
   })
 })
 
@@ -288,14 +290,24 @@ describe('revoke-all (recovery)', () => {
     expect(fake.grants.find(g => g.id.endsWith('ee')).revoked_at).not.toBeNull()
   })
 
-  it('a pending issue must settle before recovery can conclude, and a known grant missing from the list is not contained', async () => {
+  it('an unknown issue is resolved only by evidence (a matching grant, or its own expiry passed), never by elapsed time alone', async () => {
     ready()
-    writePrivate(STATE_FILE, { counterpart_user_id: USER, accept: { stage: 'accept', status: 'issue_outcome_unknown', started_at: new Date(NOW - 10_000).toISOString() } })
-    const fake = fakeProd()
-    const e = await err(() => revokeAll({ dir, deps: depsFor(fake) }))
-    expect([e.label, e.exitCode]).toEqual(['pending_issue_not_settled:accept', 3])
-    expect(fake.calls).toEqual([])
-    expect(await revokeAll({ dir, deps: depsFor(fake, { now: () => NOW + ISSUE_SETTLE_MS }) })).toMatchObject({ ok: true, live_count: 0 })
+    const pending = { stage: 'accept', status: 'issue_outcome_unknown', scopes: ['read', 'accept'],
+      requested_expires_at: new Date(NOW + 3_600_000).toISOString(), started_at: new Date(NOW - 10 * 60_000).toISOString() }
+    writePrivate(STATE_FILE, { counterpart_user_id: USER, recovery_required: true, accept: pending })
+    // Nothing listed, 10 minutes later: still unresolved.
+    const e = await err(() => revokeAll({ dir, deps: depsFor(fakeProd()) }))
+    expect([e.label, e.exitCode]).toEqual(['issue_outcome_unresolved:accept', 3])
+    expect(state().recovery_required).toBe(true)
+    // A matching grant (same scopes, created after the request) resolves it, once revoked.
+    const found = fakeProd()
+    found.grants.push({ id: 'aaaaaaaa-0000-4000-8000-0000000000a1', secret: 'a'.repeat(64), scopes: ['read', 'accept'], revoked_at: null,
+      expires_at: pending.requested_expires_at, created_at: new Date(NOW - 9 * 60_000).toISOString() })
+    expect(await revokeAll({ dir, deps: depsFor(found) })).toMatchObject({ ok: true, confirmed_revoked: ['aaaaaaaa-0000-4000-8000-0000000000a1'] })
+    expect(state().recovery_required).toBe(false)
+    // Or the request's own expiry has passed: anything it made is expired.
+    writePrivate(STATE_FILE, { counterpart_user_id: USER, recovery_required: true, accept: pending })
+    expect(await revokeAll({ dir, deps: depsFor(fakeProd(), { now: () => NOW + 3_600_001 }) })).toMatchObject({ ok: true })
 
     writePrivate(STATE_FILE, { counterpart_user_id: USER, read: { stage: 'read', status: 'revocation_unconfirmed', grant_id: 'aaaaaaaa-0000-4000-8000-0000000000ff', started_at: new Date(NOW).toISOString() } })
     const e2 = await err(() => revokeAll({ dir, deps: depsFor(fakeProd()) }))
@@ -321,12 +333,40 @@ describe('binding, serialization and durable ambiguity', () => {
     expect(state().recovery_required).toBe(false)
   })
 
+  it('only the approved counterpart account may act, on an invite that names it', async () => {
+    ready()
+    const fake = fakeProd()
+    const e = await err(() => runStage({ dir, stage: 'accept', deps: depsFor(fake, { session: async () => ({ token: TOKEN, userId: USER, email: 'someone@else.test' }) }) }))
+    expect(e.label).toBe('counterpart_not_approved_account')
+    expect(fake.calls).toEqual([])
+    fresh()
+    const wrongInvite = fakeProd({ 'validate-invite-token': () => ({ status: 200, json: { ...PREVIEW, invited_hirer_email: 'other@example.test' } }) })
+    const e2 = await err(() => runStage({ dir, stage: 'accept', deps: depsFor(wrongInvite) }))
+    expect(e2.label).toBe('invite_not_for_approved_counterpart')
+    expect(wrongInvite.calls.some(c => c.fn === 'delegated-counterpart-accept')).toBe(false)
+    expect(wrongInvite.grants.every(g => g.revoked_at)).toBe(true)
+  })
+
+  it('the recovery gate is written before the issue and stays set unless the stage affirmatively succeeds', async () => {
+    ready()
+    const seen = []
+    const fake = fakeProd()
+    await runStage({ dir, stage: 'accept', deps: depsFor(fake, { writeState: (d, v) => { seen.push(v.recovery_required); writeFileSync(path.join(d, STATE_FILE), JSON.stringify(v), { mode: 0o600 }) } }) })
+    expect(seen).toEqual([true, false])
+    fresh()
+    let n = 0
+    const fake2 = fakeProd()
+    await err(() => runStage({ dir, stage: 'accept', deps: depsFor(fake2, { writeState: (d, v) => { if (n++ > 0) throw new Error('disk'); writeFileSync(path.join(d, STATE_FILE), JSON.stringify(v), { mode: 0o600 }) } }) }))
+    expect(state().recovery_required).toBe(true)
+  })
+
   it('a held session lock refuses before any request; the lock is released afterwards', async () => {
     ready()
     writePrivate(LOCK_FILE, {})
     const fake = fakeProd()
     expect((await err(() => runStage({ dir, stage: 'accept', deps: depsFor(fake) }))).label).toBe('session_locked')
     expect((await err(() => revokeAll({ dir, deps: depsFor(fake) }))).label).toBe('session_locked')
+    expect((await err(() => sessionCheck({ dir, deps: depsFor(fake) }))).label).toBe('session_locked')
     expect(fake.calls).toEqual([])
     rmSync(path.join(dir, LOCK_FILE))
     fresh()
@@ -340,7 +380,7 @@ describe('binding, serialization and durable ambiguity', () => {
     await runStage({ dir, stage: 'accept', deps: depsFor(fake) })
     expect(state().counterpart_user_id).toBe(USER)
     const other = fakeProd()
-    const e = await err(() => runStage({ dir, stage: 'read', deps: depsFor(other, { session: async () => ({ token: TOKEN, userId: '66666666-6666-4666-8666-666666666666' }) }) }))
+    const e = await err(() => runStage({ dir, stage: 'read', deps: depsFor(other, { session: async () => ({ token: TOKEN, userId: '66666666-6666-4666-8666-666666666666', email: EMAIL }) }) }))
     expect(e.label).toBe('counterpart_identity_changed')
     expect(other.calls).toEqual([])
   })
@@ -389,6 +429,21 @@ describe('binding, serialization and durable ambiguity', () => {
 })
 
 describe('public key and session containment', () => {
+  it('refreshSession: a refresh (never a sign-in) returning id and normalized email; rotation saved 0600; failures refused', async () => {
+    writeFileSync(path.join(dir, KEY_FILE), JSON.stringify({ refresh_token: REFRESH }), { mode: 0o600 })
+    const ok = async (u, init) => {
+      expect(u).toBe(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`)
+      expect(init.headers.apikey).toBe('sb_publishable_x')
+      return new Response(JSON.stringify({ access_token: TOKEN, refresh_token: 'nextToken_1234567890', user: { id: USER, email: ' CP@example.test ' } }))
+    }
+    expect(await refreshSession({ fetchImpl: ok, pub: 'sb_publishable_x', keyFile: path.join(dir, KEY_FILE) })).toEqual({ token: TOKEN, userId: USER, email: EMAIL })
+    expect(JSON.parse(readFileSync(path.join(dir, KEY_FILE), 'utf8')).refresh_token).toBe('nextToken_1234567890')
+    expect(statSync(path.join(dir, KEY_FILE)).mode & 0o777).toBe(0o600)
+    const bad = async () => new Response(JSON.stringify({ error_code: 'refresh_token_not_found' }), { status: 400 })
+    expect((await err(() => refreshSession({ fetchImpl: bad, pub: 'p', keyFile: path.join(dir, KEY_FILE) }))).label).toBe('counterpart_refresh_failed:400')
+  })
+
+
   it('stage-pub takes the one sb_publishable_ key from the production bundle, via the app origin only', async () => {
     const page = (html, js) => async u => (u === `${APPROVED_APP}/` ? new Response(html) : u === `${APPROVED_APP}/assets/index-abc.js` ? new Response(js) : new Response('', { status: 404 }))
     const html = '<script src="/assets/index-abc.js"></script>'
@@ -404,17 +459,21 @@ describe('public key and session containment', () => {
     await expect(appOnly(`${PROD_ORIGIN}/rest/v1/`)).rejects.toThrow(/pinned origin/)
   })
 
-  it('session-check: refused refresh = contained (exit 0); a live session = exit 1; unknown = exit 3', async () => {
+  it("session-check: only GoTrue's session-gone answer is containment; a live session = exit 1; anything else = exit 3", async () => {
     ready()
     writeFileSync(path.join(dir, KEY_FILE), JSON.stringify({ refresh_token: REFRESH }), { mode: 0o600 })
-    const at = status => ({ fetchImpl: async (u, init) => { expect(u).toBe(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`); expect(init.body).toContain(REFRESH); return new Response(JSON.stringify(status === 200 ? { refresh_token: 'rotatedToken_1234567890' } : {}), { status }) }, pub: 'sb_publishable_x' })
-    expect(await sessionCheck({ dir, deps: at(400) })).toEqual({ ok: true, session: 'contained' })
-    expect(await sessionCheck({ dir, deps: at(401) })).toEqual({ ok: true, session: 'contained' })
-    expect((await err(() => sessionCheck({ dir, deps: at(200) }))).label).toBe('session_still_live')
-    expect(JSON.parse(readFileSync(path.join(dir, KEY_FILE), 'utf8')).refresh_token).toBe('rotatedToken_1234567890')
-    expect((await err(() => sessionCheck({ dir, deps: at(503) }))).exitCode).toBe(3)
+    const at = (status, body) => ({ fetchImpl: async (u, init) => { expect(u).toBe(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`); expect(init.body).toContain(REFRESH); return new Response(JSON.stringify(body), { status }) }, pub: 'sb_publishable_x' })
+    expect(await sessionCheck({ dir, deps: at(400, { error_code: 'refresh_token_not_found' }) })).toEqual({ ok: true, session: 'contained' })
+    expect(await sessionCheck({ dir, deps: at(400, { error_code: 'session_not_found' }) })).toEqual({ ok: true, session: 'contained' })
+    for (const [status, body] of [[401, { message: 'Invalid API key' }], [400, { error_code: 'validation_failed' }], [400, {}], [503, {}]]) {
+      expect((await err(() => sessionCheck({ dir, deps: at(status, body) }))).exitCode, `${status}`).toBe(3)
+    }
     expect((await err(() => sessionCheck({ dir, deps: { fetchImpl: async () => { throw new Error('net') }, pub: 'p' } }))).exitCode).toBe(3)
+    expect((await err(() => sessionCheck({ dir, deps: at(200, { refresh_token: 'rotatedToken_1234567890' }) }))).label).toBe('session_still_live')
+    expect(JSON.parse(readFileSync(path.join(dir, KEY_FILE), 'utf8')).refresh_token).toBe('rotatedToken_1234567890')
+    expect(existsSync(path.join(dir, LOCK_FILE))).toBe(false)
   })
+
 
   it('the R13/E2E tools are unchanged by this module (still E2E-pinned)', () => {
     const helper = readFileSync(path.join(process.cwd(), 'scripts/agents/r13-fixture-helper.mjs'), 'utf8')

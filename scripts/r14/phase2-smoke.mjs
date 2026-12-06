@@ -27,21 +27,24 @@
 //   stage-pub     the sb_publishable_ key from the production app bundle → pub.json
 //   stage-key     stdin: the counterpart's refresh token (or the whole
 //                 `sb-…-auth-token` localStorage JSON) → counterpart-key.json
-//   stage-deal    --contract <uuid>; stdin: the invite link or token → deal.json
+//   stage-deal    --contract <uuid> --counterpart-email <approved address>;
+//                 stdin: the invite link or token → deal.json
 //   accept        flag ENTRY_DELEGATED_ACCEPT on: issue {read, accept} with the
 //                 invite → preview → v2 digest → accept 201 → revoke → readback
 //   read          flag ENTRY_DELEGATED_COUNTERPART_READ on: issue {read} → read
 //                 200 (private, no-store; holds the acceptance event) → revoke
 //   append        flag ENTRY_DELEGATED_COUNTERPART_APPEND on: issue
 //                 {payment.reported} → append 201 → replay 200 (same event) → revoke
-//   revoke-all    recovery: settle pending issues, revoke every live grant this
-//                 counterpart holds on the deal, require per-grant REVOKED
+//   revoke-all    recovery: resolve unknown issues by evidence, revoke every live
+//                 grant this counterpart holds on the deal, require per-grant REVOKED
 //   session-check after Kenji signs the counterpart session out: exit 0 only if
 //                 the handed-over refresh token is refused
 // Stages are single-shot and ordered; a stage counts as done only when its
 // grant is confirmed REVOKED. Any ambiguity sets `recovery_required`, which
-// blocks further stages until revoke-all succeeds. Stages and recovery hold a
-// no-clobber session lock, and the counterpart identity is bound on first use.
+// blocks further stages until revoke-all succeeds; the gate is written before
+// every issue. Stages, recovery and session-check hold a no-clobber session lock
+// over the whole state transaction. Every session must be the counterpart
+// account Kenji approved (email) and the invite must name it.
 // Exit: 0 verified; 1 refused or failed with the state known; 3 AMBIGUOUS
 // (a grant may be live, a write outcome is unknown, or state could not be
 // recorded) → revoke-all and the card's per-flag recovery.
@@ -53,7 +56,7 @@ import { closeSync, constants, existsSync, lstatSync, openSync, readFileSync, rm
 import { pathToFileURL } from 'node:url'
 import { APPROVED_APP, PROD, R14Error, REPO_ROOT, AMBIGUOUS, refuseForeignTarget } from './lib.mjs'
 import { writeCredentialFile } from '../lib/credentialFile.mjs'
-import { loadOwnerKey, ownerSessionFromKey } from '../lib/ownerKey.mjs'
+import { loadOwnerKey } from '../lib/ownerKey.mjs'
 import { digestV2 } from '../agents/published-digest.mjs'
 import { isOwnEvent } from '../agents/counterpart-phase2-agent.mjs'
 import { isOwnAcceptance } from '../agents/counterpart-accept-agent.mjs'
@@ -65,8 +68,8 @@ export const DEAL_FILE = 'deal.json'
 export const PUB_FILE = 'pub.json'
 export const STATE_FILE = 'smoke-state.json'
 export const LOCK_FILE = '.session.lock'
-/** An issue still in flight is settled once this much time has passed since it started. */
-export const ISSUE_SETTLE_MS = 120_000
+/** GoTrue's answers that prove a refresh token's session is gone (anything else is unresolved). */
+export const SESSION_GONE_CODES = Object.freeze(['refresh_token_not_found', 'session_not_found'])
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const PUBLISHABLE = /sb_publishable_[A-Za-z0-9_-]{10,}/g
 const GRANT_TTL_MS = 60 * 60 * 1000
@@ -151,15 +154,47 @@ export async function stageKey({ dir, input }) {
   return { ok: true, staged: KEY_FILE }
 }
 
-/** stage-deal: the dedicated test deal and its invite token (a capability: 0600, never printed). */
-export function stageDeal({ dir, contractId, input }) {
+const normEmail = e => (typeof e === 'string' ? e.trim().toLowerCase() : '')
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+/**
+ * stage-deal: the dedicated test deal, its invite token (a capability) and the
+ * counterpart account's email Kenji approves; 0600, never printed. Every
+ * session and the invite itself are checked against that email.
+ */
+export function stageDeal({ dir, contractId, counterpartEmail, input }) {
   assertRunDir(dir)
   if (!UUID.test(contractId ?? '')) fail('contract_id_required')
+  const email = normEmail(counterpartEmail)
+  if (!EMAIL.test(email)) fail('counterpart_email_required')
   const found = String(input ?? '').match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? []
   const tokens = [...new Set(found.map(t => t.toLowerCase()))].filter(t => t !== contractId)
   if (tokens.length !== 1) fail('invite_token_not_unique')
-  writeNew(path.join(dir, DEAL_FILE), { contract_id: contractId, invite_token: tokens[0] }, DEAL_FILE)
+  writeNew(path.join(dir, DEAL_FILE), { contract_id: contractId, invite_token: tokens[0], counterpart_email: email }, DEAL_FILE)
   return { ok: true, staged: DEAL_FILE, contract_id: contractId }
+}
+
+function readDeal(dir) {
+  const deal = readPrivateJson(path.join(dir, DEAL_FILE), DEAL_FILE)
+  if (!UUID.test(deal.contract_id ?? '') || !UUID.test(deal.invite_token ?? '') || !EMAIL.test(deal.counterpart_email ?? '')) fail(`malformed:${DEAL_FILE}`)
+  return deal
+}
+
+/**
+ * The counterpart session from the handed-over refresh token (a refresh, not a
+ * sign-in), rotation written back 0600. Returns { token, userId, email }.
+ */
+export async function refreshSession({ fetchImpl, pub, keyFile }) {
+  const refreshToken = await loadOwnerKey(keyFile)
+  const r = await fetchImpl(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`, {
+    method: 'POST', headers: { apikey: pub, 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: refreshToken }),
+  })
+  const s = await r.json().catch(() => null)
+  if (r.status !== 200 || !s?.access_token) fail(`counterpart_refresh_failed:${r.status}`)
+  if (s.refresh_token && s.refresh_token !== refreshToken) {
+    await writeCredentialFile(keyFile, { refresh_token: s.refresh_token, rotated_at: new Date().toISOString() })
+  }
+  return { token: s.access_token, userId: s.user?.id ?? null, email: normEmail(s.user?.email) }
 }
 
 /** stage-pub: the one sb_publishable_ key the production app bundle carries (public). */
@@ -210,10 +245,14 @@ async function revokeAndConfirm(api, token, contractId, grantId) {
   return { revoked_status: rvStatus, revoked, none_live: noneLive, confirmed: rvStatus === 200 && revoked && noneLive }
 }
 
-/** The counterpart session, bound to the identity recorded on first use. */
-async function boundSession(deps, dir, state) {
+/**
+ * The counterpart session, bound to the email Kenji approved at stage-deal and
+ * to the user id recorded on first use.
+ */
+async function boundSession(deps, dir, state, deal) {
   const session = await deps.session(path.join(dir, KEY_FILE))
   if (!session?.token || !UUID.test(session.userId ?? '')) fail('counterpart_session_failed')
+  if (normEmail(session.email) !== deal.counterpart_email) fail('counterpart_not_approved_account')
   if (state.counterpart_user_id && state.counterpart_user_id !== session.userId) fail('counterpart_identity_changed')
   return session
 }
@@ -225,18 +264,17 @@ async function boundSession(deps, dir, state) {
 export async function runStage({ dir, stage, deps }) {
   if (!STAGES.includes(stage)) fail(`unknown_stage:${stage}`)
   assertRunDir(dir)
-  const deal = readPrivateJson(path.join(dir, DEAL_FILE), DEAL_FILE)
-  if (!UUID.test(deal.contract_id ?? '') || !UUID.test(deal.invite_token ?? '')) fail(`malformed:${DEAL_FILE}`)
-  readPrivateJson(path.join(dir, KEY_FILE), KEY_FILE)
-  const state = readState(dir)
-  if (state.recovery_required) fail('recovery_required:run_revoke_all')
-  const prev = PREV[stage] ? state[PREV[stage]] : null
-  if (PREV[stage] && !(prev?.status === 'ok' && prev?.revocation?.confirmed === true)) fail(`previous_stage_not_ok:${PREV[stage]}`)
-  const save = value => (deps.writeState ?? writeState)(dir, value)
-  // Single shot, then one session holder: both before any credential is used.
-  writeNew(path.join(dir, `.claim-${stage}`), { stage, at: new Date(deps.now()).toISOString() }, `.claim-${stage}`)
+  // The lock covers the whole state transaction: read, check, claim, act, record.
   const release = acquireLock(dir)
   try {
+    const deal = readDeal(dir)
+    readPrivateJson(path.join(dir, KEY_FILE), KEY_FILE)
+    const state = readState(dir)
+    if (state.recovery_required) fail('recovery_required:run_revoke_all')
+    const prev = PREV[stage] ? state[PREV[stage]] : null
+    if (PREV[stage] && !(prev?.status === 'ok' && prev?.revocation?.confirmed === true)) fail(`previous_stage_not_ok:${PREV[stage]}`)
+    const save = value => (deps.writeState ?? writeState)(dir, value)
+    writeNew(path.join(dir, `.claim-${stage}`), { stage, at: new Date(deps.now()).toISOString() }, `.claim-${stage}`)
     return await stageUnderLock({ dir, stage, deps, deal, state, save })
   } finally {
     release()
@@ -245,12 +283,15 @@ export async function runStage({ dir, stage, deps }) {
 
 async function stageUnderLock({ dir, stage, deps, deal, state, save }) {
   const api = makeApi({ fetchImpl: deps.fetchImpl, pub: deps.pub })
-  const session = await boundSession(deps, dir, state)
+  const session = await boundSession(deps, dir, state, deal)
   const contractId = deal.contract_id
   const base = { ...state, counterpart_user_id: session.userId }
-  const record = { stage, status: 'issuing', contract_id: contractId, issuer_id: session.userId, started_at: new Date(deps.now()).toISOString() }
-  // Write-ahead: if this cannot be recorded, nothing is issued.
-  try { save({ ...base, [stage]: record }) } catch { fail('state_write_failed_before_issue') }
+  const expiresAt = new Date(deps.now() + GRANT_TTL_MS).toISOString()
+  const record = { stage, status: 'issuing', contract_id: contractId, issuer_id: session.userId, scopes: [...SCOPES[stage]],
+    requested_expires_at: expiresAt, started_at: new Date(deps.now()).toISOString() }
+  // Write-ahead, with the recovery gate already set: if this cannot be
+  // recorded, nothing is issued; once recorded, only an affirmative success clears it.
+  try { save({ ...base, recovery_required: true, [stage]: record }) } catch { fail('state_write_failed_before_issue') }
 
   const markAmbiguous = (extra, label) => {
     try { save({ ...base, recovery_required: true, [stage]: { ...record, ...extra } }) } catch { /* still ambiguous */ }
@@ -258,8 +299,7 @@ async function stageUnderLock({ dir, stage, deps, deal, state, save }) {
   }
   let issued
   try {
-    issued = await api.issue(session.token, contractId, [...SCOPES[stage]], new Date(deps.now() + GRANT_TTL_MS).toISOString(),
-      stage === 'accept' ? deal.invite_token : undefined)
+    issued = await api.issue(session.token, contractId, [...SCOPES[stage]], expiresAt, stage === 'accept' ? deal.invite_token : undefined)
   } catch {
     return markAmbiguous({ status: 'issue_outcome_unknown' }, 'issue_outcome_unknown')
   }
@@ -267,7 +307,7 @@ async function stageUnderLock({ dir, stage, deps, deal, state, save }) {
   if (issued.status !== 201 || !grantId) {
     // A refusal answer means nothing was written (the API's contract); anything else is unknown.
     if ([400, 403, 429, 503].includes(issued.status)) {
-      try { save({ ...base, [stage]: { ...record, status: 'issue_refused', issue_status: issued.status } }) } catch {
+      try { save({ ...base, recovery_required: false, [stage]: { ...record, status: 'issue_refused', issue_status: issued.status } }) } catch {
         return markAmbiguous({ status: 'issue_refused' }, 'state_write_failed')
       }
       return fail(`issue_refused:${issued.status}`)
@@ -294,7 +334,7 @@ async function stageUnderLock({ dir, stage, deps, deal, state, save }) {
   const finalRecord = { ...record, grant_id: grantId, revocation: rev, finished_at: new Date(deps.now()).toISOString(),
     ...(error ? { status: 'failed', error: error.label } : rev.confirmed ? { status: 'ok', ...result } : { status: 'revocation_unconfirmed', ...result }) }
   const needsRecovery = !rev.confirmed || error?.exitCode === AMBIGUOUS
-  try { save({ ...base, ...(needsRecovery ? { recovery_required: true } : {}), [stage]: finalRecord }) } catch {
+  try { save({ ...base, recovery_required: needsRecovery, [stage]: finalRecord }) } catch {
     return ambiguous('state_write_failed')
   }
   if (!rev.confirmed) return ambiguous(`grant_not_confirmed_revoked:${grantId}`)
@@ -314,6 +354,7 @@ async function act(stage, { api, grant, grantId, deal, state, runId }) {
   if (stage === 'accept') {
     const shown = await api.preview(deal.invite_token)
     if (shown.status !== 200 || !shown.json || typeof shown.json !== 'object') fail(`preview_failed:${shown.status}`)
+    if (normEmail(shown.json.invited_hirer_email) !== deal.counterpart_email || shown.json.contract_id !== contractId) fail('invite_not_for_approved_counterpart')
     let digest
     try { digest = digestV2(shown.json) } catch { digest = null }
     if (!/^[0-9a-f]{64}$/.test(digest ?? '')) fail('digest_failed')
@@ -352,20 +393,25 @@ async function act(stage, { api, grant, grantId, deal, state, runId }) {
  */
 export async function revokeAll({ dir, deps }) {
   assertRunDir(dir)
-  const deal = readPrivateJson(path.join(dir, DEAL_FILE), DEAL_FILE)
-  const state = readState(dir)
   const release = acquireLock(dir)
   try {
+    const deal = readDeal(dir)
+    const state = readState(dir)
     const save = value => (deps.writeState ?? writeState)(dir, value)
     const api = makeApi({ fetchImpl: deps.fetchImpl, pub: deps.pub })
-    const session = await boundSession(deps, dir, state)
+    const session = await boundSession(deps, dir, state, deal)
     const stages = STAGES.map(s => state[s]).filter(Boolean)
-    const pending = stages.filter(r => PENDING.has(r.status))
-    const unsettled = pending.filter(r => !(deps.now() - Date.parse(r.started_at) >= ISSUE_SETTLE_MS))
-    if (unsettled.length) return ambiguous(`pending_issue_not_settled:${unsettled.map(r => r.stage).join(',')}`)
     const ls = await api.list(session.token, deal.contract_id)
     if (ls.status !== 200 || !Array.isArray(ls.json?.grants)) return ambiguous(`list_failed:${ls.status}`)
     const known = stages.map(r => r.grant_id).filter(Boolean)
+    // An issue whose outcome is unknown is resolved only by evidence: a grant
+    // matching its scopes created at or after it (then revoked below), or its
+    // own requested expiry having passed (any grant it made is expired, inert).
+    const matches = r => ls.json.grants.filter(g => g && JSON.stringify(g.scopes) === JSON.stringify(r.scopes)
+      && Date.parse(g.created_at) >= Date.parse(r.started_at) - 5_000)
+    const pending = stages.filter(r => PENDING.has(r.status))
+    const unresolved = pending.filter(r => !matches(r).length && !(deps.now() > Date.parse(r.requested_expires_at)))
+    const pendingIds = pending.flatMap(r => matches(r).map(g => g.id))
     const targets = ls.json.grants.filter(g => g && !g.revoked_at).map(g => g.id)
     for (const id of targets) {
       try { await api.revoke(session.token, deal.contract_id, id) } catch { /* the readback decides */ }
@@ -373,13 +419,15 @@ export async function revokeAll({ dir, deps }) {
     const after = await api.list(session.token, deal.contract_id)
     const rows = after.status === 200 && Array.isArray(after.json?.grants) ? after.json.grants : null
     const isRevoked = id => Boolean(rows?.find(g => g?.id === id)?.revoked_at)
-    const unrevoked = [...new Set([...targets, ...known])].filter(id => !isRevoked(id))
-    const contained = rows !== null && after.json?.live_count === 0 && unrevoked.length === 0
+    const unrevoked = [...new Set([...targets, ...known, ...pendingIds])].filter(id => !isRevoked(id))
+    const contained = rows !== null && after.json?.live_count === 0 && unrevoked.length === 0 && unresolved.length === 0
     try {
-      save({ ...state, ...(contained ? { recovery_required: false } : {}), recovery: { at: new Date(deps.now()).toISOString(), targets, known, unrevoked, contained } })
+      save({ ...state, recovery_required: !contained, recovery: { at: new Date(deps.now()).toISOString(), targets, known, unrevoked,
+        unresolved_issues: unresolved.map(r => r.stage), contained } })
     } catch { return ambiguous('state_write_failed') }
+    if (unresolved.length) return ambiguous(`issue_outcome_unresolved:${unresolved.map(r => r.stage).join(',')}`)
     if (!contained) return ambiguous(`grants_not_confirmed_revoked:${unrevoked.join(',') || 'live_count'}`)
-    return { ok: true, revoked: targets, confirmed_revoked: [...new Set([...targets, ...known])], live_count: 0 }
+    return { ok: true, revoked: targets, confirmed_revoked: [...new Set([...targets, ...known, ...pendingIds])], live_count: 0 }
   } catch (e) {
     throw asAmbiguous(e, 'revoke_all_outcome_unknown')
   } finally {
@@ -387,24 +435,34 @@ export async function revokeAll({ dir, deps }) {
   }
 }
 
-/** After sign-out: the handed-over refresh token must be refused (400/401). */
+/**
+ * After sign-out: the handed-over refresh token must be refused with GoTrue's
+ * session-gone answer (SESSION_GONE_CODES). Any other refusal (an API-key or
+ * gateway error) is unresolved, not containment. Serialized with the stages.
+ */
 export async function sessionCheck({ dir, deps }) {
   assertRunDir(dir)
-  const token = await loadOwnerKey(path.join(dir, KEY_FILE)).catch(() => fail(`missing:${KEY_FILE}`))
-  let r
+  const release = acquireLock(dir)
   try {
-    r = await deps.fetchImpl(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`, {
-      method: 'POST', headers: { apikey: deps.pub, 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: token }),
-    })
-  } catch { return ambiguous('session_check_outcome_unknown') }
-  if (r.status === 400 || r.status === 401) return { ok: true, session: 'contained' }
-  if (r.status === 200) {
-    // Still live: keep the rotated token so the record matches reality, then refuse.
-    const s = await r.json().catch(() => null)
-    if (s?.refresh_token) await writeCredentialFile(path.join(dir, KEY_FILE), { refresh_token: s.refresh_token, rotated_at: new Date().toISOString() })
-    return fail('session_still_live')
+    const token = await loadOwnerKey(path.join(dir, KEY_FILE)).catch(() => fail(`missing:${KEY_FILE}`))
+    let r
+    try {
+      r = await deps.fetchImpl(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`, {
+        method: 'POST', headers: { apikey: deps.pub, 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: token }),
+      })
+    } catch { return ambiguous('session_check_outcome_unknown') }
+    const body = await r.json().catch(() => null)
+    if (r.status === 400 && SESSION_GONE_CODES.includes(body?.error_code)) return { ok: true, session: 'contained' }
+    if (r.status === 200) {
+      // Still live, and this refresh consumed the stored token: keep the rotated
+      // one so the file names the live credential, then refuse.
+      if (body?.refresh_token) await writeCredentialFile(path.join(dir, KEY_FILE), { refresh_token: body.refresh_token, rotated_at: new Date().toISOString() })
+      return fail('session_still_live')
+    }
+    return ambiguous(`session_check_unresolved:${r.status}`)
+  } finally {
+    release()
   }
-  return ambiguous(`session_check_outcome_unknown:${r.status}`)
 }
 
 /** --key value pairs; unknown keys refused. */
@@ -413,7 +471,7 @@ function parseArgs(argv) {
   const opts = {}
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]
-    if (!['--run-dir', '--project-ref', '--contract'].includes(k) || rest[i + 1] === undefined) fail(`bad_argument:${k ?? ''}`)
+    if (!['--run-dir', '--project-ref', '--contract', '--counterpart-email'].includes(k) || rest[i + 1] === undefined) fail(`bad_argument:${k ?? ''}`)
     opts[k.slice(2)] = rest[i + 1]
   }
   return { op, opts }
@@ -430,7 +488,7 @@ export async function main({ argv = process.argv.slice(2), env = process.env, de
     const dir = opts['run-dir']
     let result
     if (op === 'stage-key') result = await stageKey({ dir, input: await input() })
-    else if (op === 'stage-deal') result = stageDeal({ dir, contractId: opts.contract, input: await input() })
+    else if (op === 'stage-deal') result = stageDeal({ dir, contractId: opts.contract, counterpartEmail: opts['counterpart-email'], input: await input() })
     else if (op === 'stage-pub') result = await stagePub({ dir, fetchImpl: appFetch ?? pinFetch(globalThis.fetch, APPROVED_APP) })
     else if (STAGES.includes(op)) result = await runStage({ dir, stage: op, deps: await deps(dir) })
     else if (op === 'revoke-all') result = await revokeAll({ dir, deps: await deps(dir) })
@@ -455,7 +513,7 @@ async function liveDeps(dir) {
   globalThis.fetch = fetchImpl
   return {
     fetchImpl, pub, now: () => Date.now(), runId: randomBytes(6).toString('hex'),
-    session: async keyFile => { const s = await ownerSessionFromKey(PROD_ORIGIN, pub, keyFile); return { token: s.token, userId: s.userId } },
+    session: keyFile => refreshSession({ fetchImpl, pub, keyFile }),
   }
 }
 
