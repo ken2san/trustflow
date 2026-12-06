@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
-  AMBIGUOUS, APPROVED_REMOTE, B0_SLUGS, PRIVS_FUNCTIONS, SMOKE_PRELOAD_SHA256, readE2ePrivs, E2E, MIGRATIONS, PROD, R14Error, ROLLBACK_SOURCE, SMOKE_PRELOAD, SMOKE_SCRIPT, TARGET_FUNCTIONS,
+  AMBIGUOUS, APPROVED_REMOTE, B0_SLUGS, PRIVS_FUNCTIONS, SMOKE_PRELOAD_SHA256, readE2ePrivs, E2E, MIGRATIONS, PROD, R14Error, ROLLBACK_FUNCTIONS, ROLLBACK_SOURCES, SMOKE_PRELOAD, SMOKE_SCRIPT, TARGET_FUNCTIONS,
   assertSql, baselineFunctions, deploy, dryRunList, fnRead, guardCommand, main, makeContext, migrate, push, querySql,
   refuseForeignTarget, rollback, secretsRead, smoke, verifyFinal,
 } from '../../scripts/r14/lib.mjs'
@@ -212,6 +212,52 @@ describe('deploy and rollback', () => {
     { when: is('git', 'diff', '--quiet'), res: { status: 0 } },
   ]
   const list = rows => ({ stdout: JSON.stringify(rows) })
+  const revParseOk = { when: is('git', 'rev-parse', '--verify'), res: (c, a) => ({ stdout: `${a[2].replace('^{commit}', '')}\n` }) }
+
+  it('rollback sources are set per route: Task 36 artifacts from 4b571bf, Row 9 P3 artifacts from 724d75a', () => {
+    expect(ROLLBACK_SOURCES).toEqual({
+      'guest-contract-events': '724d75abde5a53eb60e4193422d03d783ea1b5cc',
+      'validate-invite-token': '4b571bf709c2809f4d3b3e5c5d448f28c0ce6200',
+      'reissue-guest-access': '4b571bf709c2809f4d3b3e5c5d448f28c0ce6200',
+      'log-event': '724d75abde5a53eb60e4193422d03d783ea1b5cc',
+    })
+    expect(Object.isFrozen(ROLLBACK_SOURCES)).toBe(true)
+    expect(ROLLBACK_FUNCTIONS).toEqual(Object.keys(ROLLBACK_SOURCES))
+    for (const fn of ROLLBACK_FUNCTIONS) {
+      rmSync(runDir, { recursive: true }); mkdirSync(runDir, { mode: 0o700 }); chmodSync(runDir, 0o700)
+      snapshot('cur', norm(fnRows({ [fn]: { ezbr_sha256: H(7) } })))
+      const s = stub([{ when: is('git', 'status'), res: { stdout: '' } }, { when: is('git', 'restore'), res: { status: 0 } }, revParseOk,
+        { when: is('supabase', 'functions', 'list'), res: [list(fnRows({ [fn]: { ezbr_sha256: H(7) } })), list(fnRows({ [fn]: { ezbr_sha256: H(3) } }))] },
+        { when: is('supabase', 'functions', 'deploy'), res: { status: 0 } }])
+      expect(rollback(ctxFor(PROD, s.run), fn, { expectEzbr: H(3), prevLabel: 'cur' }), fn).toMatchObject({ ok: true, ezbr: H(3), restored: true })
+      const first = s.calls.find(c => c.args[0] === 'restore')
+      expect(first.args.slice(1), fn).toEqual([`--source=${ROLLBACK_SOURCES[fn]}`, '--', `supabase/functions/${fn}/`, 'supabase/functions/_shared/'])
+    }
+  })
+
+  it('a rollback whose deploy does not reproduce B0 exactly is refused as ambiguous (exit 3), on every route', () => {
+    for (const fn of ROLLBACK_FUNCTIONS) {
+      rmSync(runDir, { recursive: true }); mkdirSync(runDir, { mode: 0o700 }); chmodSync(runDir, 0o700)
+      snapshot('cur', norm(fnRows({ [fn]: { ezbr_sha256: H(7) } })))
+      // The rebuilt source yields a different digest (the T78 validate-invite-token case).
+      const s = stub([{ when: is('git', 'status'), res: { stdout: '' } }, { when: is('git', 'restore'), res: { status: 0 } }, revParseOk,
+        { when: is('supabase', 'functions', 'list'), res: [list(fnRows({ [fn]: { ezbr_sha256: H(7) } })), list(fnRows({ [fn]: { ezbr_sha256: H(8) } }))] },
+        { when: is('supabase', 'functions', 'deploy'), res: { status: 0 } }])
+      const e = err(() => rollback(ctxFor(PROD, s.run), fn, { expectEzbr: H(3), prevLabel: 'cur' }))
+      expect([e.label, e.exitCode], fn).toEqual([`deploy_outcome_unknown:${fn}:ezbr_${H(8).slice(0, 12)}`, AMBIGUOUS])
+      expect(s.calls.filter(c => c.args[0] === 'restore').at(-1).args[1], fn).toBe('--source=HEAD')
+    }
+  })
+
+  it('a rollback source commit that is not available locally refuses before anything is restored', () => {
+    snapshot('cur', norm(fnRows()))
+    for (const res of [{ status: 128, stdout: '' }, { stdout: `${'f'.repeat(40)}\n` }]) {
+      const s = stub([{ when: is('git', 'status'), res: { stdout: '' } }, { when: is('git', 'rev-parse', '--verify'), res }])
+      expect(err(() => rollback(ctxFor(PROD, s.run), 'validate-invite-token', { expectEzbr: H(3), prevLabel: 'cur' })).label)
+        .toBe('rollback_source_unavailable:validate-invite-token')
+      expect(s.calls.some(c => c.args[0] === 'restore' || c.args[1] === 'deploy')).toBe(false)
+    }
+  })
 
   it('deploys only on a clean pin and an unmoved snapshot, then requires the target ezbr', () => {
     snapshot('b0', norm(fnRows()))
@@ -261,17 +307,17 @@ describe('deploy and rollback', () => {
 
   it('rollback restores the old source, deploys, requires the B0 ezbr and always restores HEAD', () => {
     snapshot('cur', norm(fnRows({ 'log-event': { ezbr_sha256: H(7) } })))
-    const s = stub([{ when: is('git', 'status'), res: { stdout: '' } }, { when: is('git', 'restore'), res: { status: 0 } },
+    const s = stub([{ when: is('git', 'status'), res: { stdout: '' } }, { when: is('git', 'restore'), res: { status: 0 } }, revParseOk,
       { when: is('supabase', 'functions', 'list'), res: [list(fnRows({ 'log-event': { ezbr_sha256: H(7) } })), list(fnRows())] },
       { when: is('supabase', 'functions', 'deploy'), res: { status: 0 } }])
     expect(rollback(ctxFor(PROD, s.run), 'log-event', { expectEzbr: H(3), prevLabel: 'cur' })).toMatchObject({ ok: true, ezbr: H(3), restored: true })
     const restores = s.calls.filter(c => c.args[0] === 'restore').map(c => c.args.slice(1))
-    expect(restores).toEqual([[`--source=${ROLLBACK_SOURCE}`, '--', 'supabase/functions/log-event/', 'supabase/functions/_shared/'], ['--source=HEAD', '--', 'supabase/functions/']])
+    expect(restores).toEqual([[`--source=${ROLLBACK_SOURCES['log-event']}`, '--', 'supabase/functions/log-event/', 'supabase/functions/_shared/'], ['--source=HEAD', '--', 'supabase/functions/']])
   })
 
   it('rollback restores HEAD even when the deploy or readback fails, and an unrestorable checkout is ambiguous', () => {
     snapshot('cur', norm(fnRows()))
-    const s = stub([{ when: is('git', 'status'), res: [{ stdout: '' }, { stdout: '' }] }, { when: is('git', 'restore'), res: { status: 0 } },
+    const s = stub([{ when: is('git', 'status'), res: [{ stdout: '' }, { stdout: '' }] }, { when: is('git', 'restore'), res: { status: 0 } }, revParseOk,
       { when: is('supabase', 'functions', 'list'), res: [list(fnRows()), { status: 1 }] },
       { when: is('supabase', 'functions', 'deploy'), res: { status: 1 } }])
     const e = err(() => rollback(ctxFor(PROD, s.run), 'log-event', { expectEzbr: H(3), prevLabel: 'cur' }))
@@ -281,7 +327,7 @@ describe('deploy and rollback', () => {
     rmSync(runDir, { recursive: true }); mkdirSync(runDir, { mode: 0o700 }); chmodSync(runDir, 0o700)
     snapshot('cur', norm(fnRows()))
     const stuck = stub([{ when: is('git', 'status'), res: [{ stdout: '' }, { stdout: ' M supabase/functions/log-event/index.ts' }] },
-      { when: is('git', 'restore'), res: [{ status: 0 }, { status: 1 }] },
+      { when: is('git', 'restore'), res: [{ status: 0 }, { status: 1 }] }, revParseOk,
       { when: is('supabase', 'functions', 'list'), res: [list(fnRows()), list(fnRows({ 'log-event': { ezbr_sha256: H(3) } }))] },
       { when: is('supabase', 'functions', 'deploy'), res: { status: 0 } }])
     const e2 = err(() => rollback(ctxFor(PROD, stuck.run), 'log-event', { expectEzbr: H(3), prevLabel: 'cur' }))
@@ -293,7 +339,7 @@ describe('deploy and rollback', () => {
     expect(err(() => rollback(ctxFor(PROD, dirty.run), 'log-event', { expectEzbr: H(3), prevLabel: 'cur' })).label).toBe('checkout_not_clean')
     expect(err(() => rollback(ctxFor(PROD, stub([]).run), 'delegated-counterpart-read', { expectEzbr: H(3), prevLabel: 'cur' })).label)
       .toBe('not_a_rollback_function:delegated-counterpart-read')
-    const clean = stub([{ when: is('git', 'status'), res: { stdout: '' } }])
+    const clean = stub([{ when: is('git', 'status'), res: { stdout: '' } }, revParseOk])
     expect(err(() => rollback(ctxFor(PROD, clean.run), 'log-event', { expectEzbr: H(3), prevLabel: 'none' })).label).toBe('snapshot_missing:none')
     expect(clean.calls.some(c => c.args[0] === 'restore')).toBe(false)
   })

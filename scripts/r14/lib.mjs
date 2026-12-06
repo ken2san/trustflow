@@ -33,8 +33,21 @@ export const E2E = Object.freeze({
 })
 const other = target => (target.ref === PROD.ref ? E2E : PROD)
 
-/** Production's current function source (origin/main at card time; Row 9 P3 + B5). */
-export const ROLLBACK_SOURCE = '724d75abde5a53eb60e4193422d03d783ea1b5cc'
+/**
+ * Per route, the commit whose `<fn>/` + `_shared/` tree built production's B0
+ * artifact (T416):
+ *   - validate-invite-token and reissue-guest-access still run the Task 36
+ *     artifacts built from 4b571bf (Row 9 P3 left them untouched);
+ *   - guest-contract-events and log-event run the Row 9 P3 artifacts built from
+ *     a8501f9, whose functions tree equals 724d75a.
+ * A rollback must reproduce B0's ezbr exactly; there is no weaker criterion.
+ */
+export const ROLLBACK_SOURCES = Object.freeze({
+  'guest-contract-events': '724d75abde5a53eb60e4193422d03d783ea1b5cc',
+  'validate-invite-token': '4b571bf709c2809f4d3b3e5c5d448f28c0ce6200',
+  'reissue-guest-access': '4b571bf709c2809f4d3b3e5c5d448f28c0ce6200',
+  'log-event': '724d75abde5a53eb60e4193422d03d783ea1b5cc',
+})
 export const CA_SHA256 = '700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7'
 export const APPROVED_APP = 'https://project-trustflow.vercel.app'
 /** The release repository; fetch and push go to this URL literally, never via a remote name. */
@@ -68,7 +81,7 @@ export const MIGRATIONS = Object.freeze([
 export const TARGET_FUNCTIONS = Object.freeze(['guest-contract-events', 'validate-invite-token', 'delegated-counterpart-read',
   'delegated-counterpart-accept', 'reissue-guest-access', 'log-event'])
 /** Existing production routes that ROLLBACK may restore (the 2 new routes roll back by their flags). */
-export const ROLLBACK_FUNCTIONS = Object.freeze(['guest-contract-events', 'validate-invite-token', 'reissue-guest-access', 'log-event'])
+export const ROLLBACK_FUNCTIONS = Object.freeze(Object.keys(ROLLBACK_SOURCES))
 /** Reviewed assertion SQL, pinned; a changed file is refused. */
 export const SQL_FILES = Object.freeze({
   'baseline.sql': 'e4ead4162ec9b444e182bd5c6208734ef55822e8f3fa9a3114576911fa115659',
@@ -328,15 +341,20 @@ function restoreHead(ctx) {
 }
 
 /**
- * ROLLBACK: restore ROLLBACK_SOURCE for one function (+ _shared) in the main
+ * ROLLBACK: restore that route's ROLLBACK_SOURCES commit for one function (+ _shared) in the main
  * checkout, deploy, require `expectEzbr`, and ALWAYS restore HEAD, including
  * on a signal. A checkout that cannot be restored is reported ambiguous.
  */
 export function rollback(ctx, fn, { expectEzbr, prevLabel }) {
   if (!ROLLBACK_FUNCTIONS.includes(fn)) fail(`not_a_rollback_function:${fn}`)
   if (!/^[0-9a-f]{64}$/.test(expectEzbr ?? '')) fail('expected_ezbr_required')
+  const source = ROLLBACK_SOURCES[fn]
+  if (!/^[0-9a-f]{40}$/.test(source ?? '')) fail(`rollback_source_missing:${fn}`)
   const st = exec(ctx, 'git', ['status', '--porcelain'])
   if (st.stdout.trim()) fail('checkout_not_clean')
+  // The source commit must exist locally before anything is restored.
+  const v = exec(ctx, 'git', ['rev-parse', '--verify', `${source}^{commit}`], { allowFail: true })
+  if (v.status !== 0 || v.stdout.trim() !== source) fail(`rollback_source_unavailable:${fn}`)
   const prev = readSnapshot(ctx, prevLabel)
   const pre = fnRead(ctx, `pre-rb-${fn}`)
   if (!same(pre, prev)) fail(`moved_since:${prevLabel}`)
@@ -346,7 +364,7 @@ export function rollback(ctx, fn, { expectEzbr, prevLabel }) {
   let result
   let error = null
   try {
-    exec(ctx, 'git', ['restore', `--source=${ROLLBACK_SOURCE}`, '--', `supabase/functions/${fn}/`, 'supabase/functions/_shared/'])
+    exec(ctx, 'git', ['restore', `--source=${source}`, '--', `supabase/functions/${fn}/`, 'supabase/functions/_shared/'])
     result = deployAndClassify(ctx, fn, { expectEzbr, pre, tag: `rb-${fn}` })
   } catch (e) {
     error = e
