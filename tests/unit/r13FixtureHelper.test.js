@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
   GRANT_SPECS, SHORT_TTL_MS, HOUR_MS, TEST_DEAL_PREFIX, ownerAssertedEvent, parseCliArgs, readFixtureInput, resolveRunDirs,
-  runCreateDeal, runExportOwnerReceipt, runMintPostAccept, runMintPreAccept, runMintShort, runOwnerDelegate, runRevokeAll,
-  spawnOwnerAgent, verifyGrantReadback,
+  FAKE_GRANT, runCreateDeal, runExportOwnerReceipt, runMintPostAccept, runMintPreAccept, runMintShort, runOwnerDelegate, runProbeRevoked,
+  runRevokeAll, runTeardownProbes, spawnOwnerAgent, verifyGrantReadback,
 } from '../../scripts/agents/r13-fixture-helper.mjs'
 import { readAcceptConfig } from '../../scripts/agents/counterpart-accept-agent.mjs'
 import { readAgentConfig } from '../../scripts/agents/owner-delegate-agent.mjs'
@@ -328,11 +328,13 @@ describe('run-owner-delegate', () => {
       readOwner: async req => { reads.push(req); return { status: 200, json: { events: [asserted({ type: 'dod.consent_recorded', issuer_kind: 'counterpart_account', credential_id: GRANT_IDS[0], id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee0' }), asserted()] } } } })
     expect(r).toMatchObject({ status: 'ok', grant_id: GRANT_IDS[1], event_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1' })
     expect(spawned).toEqual([{ ownerDir: path.join(runDir, 'owner'), env: { PATH: '/usr/bin', HOME: '/home/x', SUPABASE_SERVICE_ROLE_KEY: 'must-not-pass' } }])
-    expect(reads[0]).toEqual({ pub: PUB_KEY, grant: `${GRANT_IDS[1]}.${SECRETS[1]}`, contractId: CONTRACT_ID })
+    expect(reads[0]).toMatchObject({ pub: PUB_KEY, grant: `${GRANT_IDS[1]}.${SECRETS[1]}`, contractId: CONTRACT_ID })
+    expect(reads[0].userAgent).toMatch(/^trustflow-r13-owner\/[0-9a-f]{32}$/)
     const corr = path.join(runDir, 'owner', 'owner-correlation.json')
     expect(mode(corr)).toBe(0o600)
     expect(readJson(corr)).toEqual({ run: RUN, contract_id: CONTRACT_ID, grant_id: GRANT_IDS[1], started_at: new Date(NOW).toISOString(),
-      finished_at: new Date(NOW).toISOString(), event_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', routes: ['delegated-owner-read', 'log-event'] })
+      finished_at: new Date(NOW).toISOString(), event_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', user_agent: reads[0].userAgent,
+      routes: ['delegated-owner-read', 'log-event'] })
     for (const s of SECRETS) expect(readFileSync(corr, 'utf8')).not.toContain(s)
     await expect(runOwnerDelegate({ ...common(), runAgent: () => ({ status: 0 }) })).rejects.toThrow(/already_exists_refusing_repeat/)
   })
@@ -343,6 +345,7 @@ describe('run-owner-delegate', () => {
     expect(r).toMatchObject({ status: 'failed', reason: 'owner_agent_failed' })
     expect(existsSync(path.join(runDir, 'owner', 'owner-correlation.json'))).toBe(false)
     await expect(runOwnerDelegate({ ...common(), runAgent: () => ({ status: 0 }) })).rejects.toThrow(/owner_run_already_failed/)
+    expect(existsSync(path.join(admin, '.claim-run-owner-delegate'))).toBe(true)
     expect(ownerAssertedEvent({ status: 200, json: { events: [asserted(), asserted({ id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2' })] } },
       { contractId: CONTRACT_ID, grantId: GRANT_IDS[1] })).toMatchObject({ ok: false, reason: 'asserted_event_ambiguous' })
     expect(ownerAssertedEvent({ status: 200, json: { events: [asserted({ hash_version: 4 }), asserted({ credential_id: GRANT_IDS[0] })] } },
@@ -370,7 +373,8 @@ describe('export-owner-receipt', () => {
   it('writes the owner receipt 0600 and passes only on 409 counterpart_account_bound', async () => {
     seedDeal()
     ownerAuth()
-    const o = owner(async () => ({ status: 409, error: 'counterpart_account_bound' }))
+    const uas = []
+    const o = owner(async ({ userAgent }) => { uas.push(userAgent); return { status: 409, error: 'counterpart_account_bound' } })
     const r = await runExportOwnerReceipt({ ...common(), getOwnerSession: async () => ({ token: OWNER_TOKEN, userId: EARNER_ID, apiKey: PUB_KEY }), owner: o,
       buildReceipt: async ({ rows, source }) => ({ acts: rows, source }) })
     expect(r).toMatchObject({ status: 'ok', acts: 4, reissue_status: 409, reissue_error: 'counterpart_account_bound', owner_auth_disposed: 'deleted' })
@@ -382,7 +386,8 @@ describe('export-owner-receipt', () => {
     const corr = path.join(admin, 'export-correlation.json')
     expect(mode(corr)).toBe(0o600)
     expect(readJson(corr)).toEqual({ run: RUN, contract_id: CONTRACT_ID, started_at: new Date(NOW).toISOString(), finished_at: new Date(NOW).toISOString(),
-      reissue_status: 409, routes: ['reissue-guest-access'] })
+      reissue_status: 409, user_agent: uas[0], routes: ['reissue-guest-access'] })
+    expect(uas[0]).toMatch(/^trustflow-r13-export\/[0-9a-f]{32}$/)
     for (const s of [OWNER_TOKEN, PUB_KEY, INVITE_TOKEN]) expect(readFileSync(corr, 'utf8')).not.toContain(s)
   })
 
@@ -398,87 +403,136 @@ describe('export-owner-receipt', () => {
   })
 })
 
-describe('revoke-all', () => {
+describe('stage claims', () => {
+  it('lets exactly one of two concurrent launches through, and an interrupted claim blocks later runs with zero calls', async () => {
+    seedDeal()
+    const svc = fakeService()
+    const results = await Promise.allSettled([0, 1].map(() => runMintPreAccept({ ...common(), ...ids(), service: svc })))
+    expect(results.filter(r => r.status === 'fulfilled' && r.value.status === 'ok')).toHaveLength(1)
+    expect(results.filter(r => r.status === 'rejected').map(r => r.reason.message)).toEqual(['stage_already_claimed_mint-pre-accept'])
+    expect(svc.calls.issue).toHaveLength(2)
+    expect(mode(path.join(admin, '.claim-mint-pre-accept'))).toBe(0o600)
+  })
+
+  it('refuses a stage whose claim survived an interrupted run, before any key is read', async () => {
+    seedDeal()
+    writePrivate(path.join(admin, '.claim-mint-pre-accept'), { stage: 'mint-pre-accept' })
+    let keyReads = 0
+    await expect(runMintPreAccept({ ...common(), getServiceRoleKey: async () => { keyReads += 1; return SR }, ...ids(), service: fakeService() }))
+      .rejects.toThrow(/stage_already_claimed/)
+    expect(keyReads).toBe(0)
+  })
+})
+
+describe('revoke-all (revocation only)', () => {
   const grantRow = (id, extra = {}) => ({ id, contract_id: CONTRACT_ID, issuer_id: COUNTERPART_ID, issuer_kind: 'counterpart_account', expires_at: new Date(NOW + HOUR_MS).toISOString(), revoked_at: null, ...extra })
 
-  it('revokes every live grant on the contract found authoritatively, including ones unknown locally', async () => {
+  it('revokes every live grant on the contract found authoritatively, including ones unknown locally, and records the evidence', async () => {
     seedDeal({ grants: { cp_accept: { grant_id: GRANT_IDS[0], status: 'issued' } } })
     const svc = fakeService({ extraRows: [grantRow(GRANT_IDS[0]), grantRow(GRANT_IDS[1], { revoked_at: new Date(NOW).toISOString() }), grantRow(GRANT_IDS[2], { issuer_id: EARNER_ID }),
       { ...grantRow(GRANT_IDS[3]), contract_id: OTHER_CONTRACT }] })
-    const r = await runRevokeAll({ ...common(), service: svc })
-    expect(r).toMatchObject({ status: 'ok', run_grants_total: 3, run_grants_live: 0, revoke_errors: [], local_grants_not_listed: [] })
+    let probes = 0
+    const r = await runRevokeAll({ ...common(), service: svc, probe: () => { probes += 1 } })
+    expect(r).toMatchObject({ status: 'ok', run_grants_total: 3, run_grants_live: 0, revoke_errors: [], unresolved_local_grants: [] })
     expect(svc.calls.revoke).toEqual([GRANT_IDS[0], GRANT_IDS[2]])
     expect(svc.rows.find(g => g.contract_id === OTHER_CONTRACT).revoked_at).toBeNull()
+    expect(probes).toBe(0)
+    expect(Object.keys(readJson(path.join(admin, 'fixture-state.json')).revocation.grants).sort()).toEqual(GRANT_IDS.slice(0, 3))
+    expect((await runRevokeAll({ ...common(), service: svc })).status).toBe('ok')
   })
 
-  it('fails when a grant stays live, and refuses a listing that names another contract without revoking anything', async () => {
+  it('is UNRESOLVED when a pending or ambiguous local mint is not listed, but accepts an unlisted refused mint', async () => {
+    seedDeal({ grants: { cp_accept: { grant_id: GRANT_IDS[0], status: 'issued' }, owner: { grant_id: GRANT_IDS[1], status: 'ambiguous' } } })
+    const r = await runRevokeAll({ ...common(), service: fakeService({ extraRows: [grantRow(GRANT_IDS[0])] }) })
+    expect(r).toMatchObject({ status: 'unresolved', reason: 'local_grant_unresolved', unresolved_local_grants: ['owner'] })
+    expect(readJson(path.join(admin, 'fixture-state.json')).revocation).toBeUndefined()
+
+    seedDeal({ grants: { cp_accept: { grant_id: GRANT_IDS[0], status: 'issued' }, owner: { grant_id: GRANT_IDS[1], status: 'refused' } } })
+    expect((await runRevokeAll({ ...common(), service: fakeService({ extraRows: [grantRow(GRANT_IDS[0])] }) })).status).toBe('ok')
+  })
+
+  it('fails when a grant stays live, when a previously listed grant disappears, or when a listing names another contract', async () => {
     seedDeal()
     const svc = fakeService({ extraRows: [grantRow(GRANT_IDS[0]), grantRow(GRANT_IDS[1])], failRevoke: GRANT_IDS[1] })
     const r = await runRevokeAll({ ...common(), service: svc })
-    expect(r).toMatchObject({ status: 'failed', reason: 'grants_still_live', live_grant_ids: [GRANT_IDS[1]], revoke_errors: [GRANT_IDS[1]] })
-    expect(svc.calls.revoke).toEqual([GRANT_IDS[0], GRANT_IDS[1]])
+    expect(r).toMatchObject({ status: 'failed', reason: 'grants_still_live,revoke_rpc_failed', live_grant_ids: [GRANT_IDS[1]] })
+
+    const gone = fakeService({ extraRows: [grantRow(GRANT_IDS[2])] })
+    let lists = 0
+    const vanish = { ...gone, listContractGrants: async a => (++lists === 1 ? gone.listContractGrants(a) : { status: 200, body: [] }) }
+    expect(await runRevokeAll({ ...common(), service: vanish })).toMatchObject({ status: 'failed', reason: 'revocation_evidence_missing', revocation_evidence_missing: [GRANT_IDS[2]] })
 
     const leak = fakeService({ extraRows: [grantRow(GRANT_IDS[2]), { ...grantRow(GRANT_IDS[3]), contract_id: OTHER_CONTRACT, __leak: true }] })
-    const r2 = await runRevokeAll({ ...common(), service: leak })
-    expect(r2).toMatchObject({ status: 'failed', reason: 'list_row_invalid' })
+    expect(await runRevokeAll({ ...common(), service: leak })).toMatchObject({ status: 'failed', reason: 'list_row_invalid' })
     expect(leak.calls.revoke).toEqual([])
   })
 })
 
-describe('revoke-all post-revoke probes (Row 9)', () => {
+describe('probe-revoked (Row 9) and teardown-probes (Row 10)', () => {
   async function fullRun() {
     const svc = fakeService()
     await preAccepted(svc)
     expect((await runMintPostAccept({ ...common(), ...nth(2), service: svc })).status).toBe('ok')
+    expect((await runMintShort({ ...common(), ...nth(3), service: svc })).status).toBe('ok')
     return svc
   }
+  const refuse = async () => ({ status: 403, error: 'delegation_refused' })
 
-  it('probes G_cp_post and G_owner only after revocation is verified, with the publishable key and no service key', async () => {
+  it('refuses to probe before revoke-all has verified all four run grants', async () => {
     const svc = await fullRun()
+    await expect(runProbeRevoked({ ...common(), probe: refuse })).rejects.toThrow(/revocation_not_verified/)
+    expect(existsSync(path.join(admin, '.claim-probe-revoked'))).toBe(false)
+    expect((await runRevokeAll({ ...common(), service: svc })).status).toBe('ok')
+    expect((await runProbeRevoked({ ...common(), probe: refuse })).status).toBe('ok')
+  })
+
+  it('probes G_cp_post and G_owner with one UA marker and no service key, and writes the correlation once', async () => {
+    const svc = await fullRun()
+    expect((await runRevokeAll({ ...common(), service: svc })).status).toBe('ok')
     const sent = []
-    const r = await runRevokeAll({ ...common(), service: svc, probe: async req => {
-      expect(svc.rows.every(g => g.revoked_at !== null)).toBe(true)
-      sent.push(req)
-      return { status: 403, error: 'delegation_refused' }
-    } })
-    expect(r).toMatchObject({ status: 'ok', run_grants_total: 3, run_grants_live: 0, probes_complete: true, revoke_correlation: 'written' })
+    const r = await runProbeRevoked({ ...common(), probe: async req => { sent.push(req); return refuse() } })
+    expect(r).toMatchObject({ status: 'ok', stage: 'probe_revoked' })
     expect(sent.map(p => [p.fn, p.body.idempotency_key ?? null])).toEqual([
       ['delegated-counterpart-read', null], ['log-event', `r13-${RUN}-revoked-acc`], ['log-event', `r13-${RUN}-acc`],
       ['delegated-owner-read', null], ['log-event', `r13-${RUN}-revoked-owner`]])
     expect(sent.slice(0, 3).every(p => p.grantHeader === `${GRANT_IDS[2]}.${SECRETS[2]}`)).toBe(true)
     expect(sent.slice(3).every(p => p.grantHeader === `${GRANT_IDS[1]}.${SECRETS[1]}`)).toBe(true)
-    expect(sent.every(p => p.pub === PUB_KEY && !JSON.stringify(p).includes(SR.key))).toBe(true)
+    const ua = sent[0].extra[0][1]
+    expect(ua).toMatch(/^trustflow-r13-revoke\/[0-9a-f]{32}$/)
+    expect(sent.every(p => p.pub === PUB_KEY && p.extra[0][1] === ua && !JSON.stringify(p).includes(SR.key))).toBe(true)
     const corr = path.join(admin, 'revoke-correlation.json')
     expect(mode(corr)).toBe(0o600)
-    expect(readJson(corr)).toMatchObject({ run: RUN, contract_id: CONTRACT_ID, grant_ids: GRANT_IDS.slice(0, 3), probe_statuses: 403,
-      routes: ['delegated-counterpart-read', 'log-event', 'delegated-owner-read'] })
+    expect(readJson(corr)).toMatchObject({ run: RUN, contract_id: CONTRACT_ID, grant_ids: GRANT_IDS, probe_statuses: 403, user_agent: ua })
     for (const sec of SECRETS) expect(JSON.stringify(r) + readFileSync(corr, 'utf8')).not.toContain(sec)
-
-    const again = await runRevokeAll({ ...common(), service: svc, probe: async () => ({ status: 403, error: 'delegation_refused' }) })
-    expect(again).toMatchObject({ status: 'ok', revoke_correlation: 'exists' })
+    await expect(runProbeRevoked({ ...common(), probe: refuse })).rejects.toThrow(/revoke_correlation_already_exists/)
   })
 
-  it('fails without a correlation file when any probe is not 403, and sends no probe while a grant stays live', async () => {
+  it('fails without a correlation file when any probe is not 403, and the claim blocks a retry', async () => {
     const svc = await fullRun()
-    const r = await runRevokeAll({ ...common(), service: svc, probe: async ({ fn }) => (fn === 'delegated-owner-read' ? { status: 200, error: 'none' } : { status: 403, error: 'delegation_refused' }) })
-    expect(r).toMatchObject({ status: 'failed', reason: 'post_revoke_probe_not_refused', probes: { owner_read: '200 none' }, revoke_correlation: 'not_written' })
+    expect((await runRevokeAll({ ...common(), service: svc })).status).toBe('ok')
+    const r = await runProbeRevoked({ ...common(), probe: async ({ fn }) => (fn === 'delegated-owner-read' ? { status: 200, error: 'none' } : refuse()) })
+    expect(r).toMatchObject({ status: 'failed', reason: 'post_revoke_probe_not_refused', probes: { owner_read: '200 none' } })
     expect(existsSync(path.join(admin, 'revoke-correlation.json'))).toBe(false)
-
-    const stuck = await fullRunWithStuckGrant()
-    let probes = 0
-    const r2 = await runRevokeAll({ ...common(), service: stuck, probe: async () => { probes += 1 } })
-    expect(r2).toMatchObject({ status: 'failed', reason: 'grants_still_live' })
-    expect(probes).toBe(0)
+    await expect(runProbeRevoked({ ...common(), probe: refuse })).rejects.toThrow(/stage_already_claimed/)
   })
 
-  async function fullRunWithStuckGrant() {
-    rmSync(runDir, { recursive: true })
-    mkdirSync(runDir, { mode: 0o700 })
-    for (const d of ['admin', 'cp-accept', 'owner', 'cp-post']) { mkdirSync(path.join(runDir, d), { mode: 0o700 }); chmodSync(path.join(runDir, d), 0o700) }
-    chmodSync(runDir, 0o700)
-    writeInput()
-    const svc = fakeService({ failRevoke: GRANT_IDS[1] })
-    await preAccepted(svc)
-    return svc
-  }
+  it('teardown-probes sends the four Group B probes with the synthetic grant and records a run-bound 503 correlation', async () => {
+    await fullRun()
+    const sent = []
+    const words = { 'delegated-counterpart-read': 'delegated_counterpart_read_unavailable', 'log-event': 'delegated_append_unavailable',
+      'delegated-owner-read': 'delegated_read_unavailable', 'delegated-counterpart-accept': 'delegated_accept_unavailable' }
+    const r = await runTeardownProbes({ ...common(), probe: async req => { sent.push(req); return { status: 503, error: words[req.fn] } } })
+    expect(r).toMatchObject({ status: 'ok', stage: 'teardown_probes' })
+    expect(sent.map(p => p.fn)).toEqual(Object.keys(words))
+    expect(sent.every(p => p.grantHeader === FAKE_GRANT && p.pub === PUB_KEY && /^trustflow-r13-teardown\/[0-9a-f]{32}$/.test(p.extra[0][1]))).toBe(true)
+    expect(readJson(path.join(admin, 'teardown-correlation.json'))).toMatchObject({ run: RUN, contract_id: CONTRACT_ID, probe_statuses: 503,
+      user_agent: sent[0].extra[0][1], routes: Object.keys(words) })
+  })
+
+  it('teardown-probes fails on any probe that is not the expected 503, without a correlation file', async () => {
+    await fullRun()
+    const r = await runTeardownProbes({ ...common(), probe: async ({ fn }) => ({ status: fn === 'log-event' ? 403 : 503, error: 'delegation_refused' }) })
+    expect(r).toMatchObject({ status: 'failed', reason: 'flag_off_probe_not_503' })
+    expect(existsSync(path.join(admin, 'teardown-correlation.json'))).toBe(false)
+  })
 })

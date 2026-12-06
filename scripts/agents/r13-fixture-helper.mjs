@@ -44,15 +44,25 @@
 //                         counterpart_account_bound; admin/export-correlation.json.
 //   revoke-all            service_role in memory: every grant bound to the run's
 //                         contract, queried authoritatively (never from local
-//                         state alone), revoked, and re-read until all carry
-//                         revoked_at. Then the Row 9 post-revoke probes, which
-//                         carry only the publishable key and a revoked grant
-//                         (never the service_role key): G_cp_post on
-//                         delegated-counterpart-read and log-event (fresh key
-//                         and the prior r13-<run>-acc key), G_owner on
-//                         delegated-owner-read and log-event, each exactly 403
-//                         delegation_refused; admin/revoke-correlation.json.
-//                         Exposure-reducing, so it may be re-run.
+//                         state alone), revoked, and re-read; success only when
+//                         every listed and every locally recorded grant carries
+//                         revoked_at (an unlisted pending/ambiguous mint is
+//                         UNRESOLVED). Records the evidence in the state. No
+//                         probes: it is the containment action and may re-run.
+//   probe-revoked         Row 9 step 3, publishable key and revoked grants only:
+//                         needs revoke-all's evidence for exactly the four run
+//                         grants; G_cp_post on delegated-counterpart-read and
+//                         log-event (fresh key and the prior r13-<run>-acc key),
+//                         G_owner on delegated-owner-read and log-event, each
+//                         exactly 403 delegation_refused; revoke-correlation.json.
+//   teardown-probes       Row 10 step 4: the card's four Group B probes
+//                         (synthetic grant), each 503 with its route's word;
+//                         teardown-correlation.json bound to the run.
+//
+// Single-shot stages take an exclusive claim (admin/.claim-<stage>, O_EXCL)
+// before any side effect; a claim is never cleared here. Every hosted step
+// that feeds the Row 11 log audit sends its own User-Agent marker
+// (`trustflow-r13-<step>/<32 hex>`) and records it in its correlation file.
 //
 // ENTRY_CREDENTIAL_ISSUANCE must stay unset (grants go through the reviewed
 // issue_entry_agent_credential RPC; only sha256(secret) leaves the machine).
@@ -68,7 +78,7 @@ import { open, rename, unlink } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { E2E_ORIGIN, installPinnedFetch, isPinned } from '../lib/pinnedFetch.mjs'
 import {
-  ClientError, PUBLISHABLE_TOKEN, RUN_ID, UUID, assertPrivateDir, delegatedRead, delegatedRequest, readGrantFile, word,
+  ClientError, PUBLISHABLE_TOKEN, RUN_ID, UUID, assertPrivateDir, delegatedRequest, readGrantFile, word,
 } from '../lib/delegatedClient.mjs'
 import { writeCredentialFile } from '../lib/credentialFile.mjs'
 import { fetchAllEvents } from '../lib/pagedEvents.mjs'
@@ -84,7 +94,14 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 
 export const ALLOWED_STAGES = Object.freeze([
   'create-deal', 'mint-pre-accept', 'mint-post-accept', 'mint-short', 'run-owner-delegate', 'export-owner-receipt', 'revoke-all',
+  'probe-revoked', 'teardown-probes',
 ])
+/** Stages that may run once only; each takes an exclusive claim file before any side effect. */
+export const CLAIMED_STAGES = Object.freeze(['mint-pre-accept', 'mint-post-accept', 'mint-short', 'run-owner-delegate',
+  'export-owner-receipt', 'probe-revoked', 'teardown-probes'])
+/** The synthetic grant of the card's Pinned HTTP Probes (Group A/B). Not a credential. */
+export const FAKE_GRANT = `00000000-0000-4000-8000-000000000000.${'0'.repeat(64)}`
+export const FAKE_ID = '00000000-0000-4000-8000-000000000000'
 export const TEST_RUN_PREFIX = 'r13-'
 export const TEST_DEAL_PREFIX = '[R13 E2E TEST] '
 export const TEST_EARNER_DISPLAY_NAME = 'R13 E2E QA Earner'
@@ -117,6 +134,8 @@ const E2E_PROJECT_REF = 'yqjtawffpesplqyurlpj'
 const sha256Hex = s => createHash('sha256').update(s, 'utf8').digest('hex')
 const httpLabel = s => `http_${Number.isInteger(s) ? s : 'unknown'}`
 const iso = ms => new Date(ms).toISOString()
+/** A fresh non-secret User-Agent marker binding one step's requests to its correlation file. */
+export const makeUserAgent = step => `trustflow-r13-${step}/${randomBytes(16).toString('hex')}`
 
 /** Exactly one stage and nothing else, so nothing private can arrive in argv. */
 export function parseCliArgs(argv) {
@@ -222,6 +241,23 @@ async function replacePrivateJson(filePath, next, label) {
 
 const updateState = (statePath, next) => replacePrivateJson(statePath, next, 'fixture-state.json')
 
+/**
+ * Take this stage's exclusive claim: admin/.claim-<stage>, created with
+ * O_CREAT|O_EXCL semantics (link(2), never clobbering) before any side effect.
+ * Of two concurrent launches exactly one gets it; a claim left by an
+ * interrupted run is never cleared here, so the stage refuses until the
+ * operator has reconciled it.
+ */
+export async function claimStage(adminDir, stage, nowMs) {
+  if (!CLAIMED_STAGES.includes(stage)) throw new ClientError('unknown_claim')
+  try {
+    await writeCredentialFile(path.join(adminDir, `.claim-${stage}`), { stage, pid: process.pid, claimed_at: iso(nowMs) }, { noClobber: true })
+  } catch (e) {
+    if (e?.code === 'EEXIST') throw new ClientError(`stage_already_claimed_${stage}`)
+    throw new ClientError(`stage_claim_failed_${stage}`)
+  }
+}
+
 /** State and deal file, cross-checked against the fixture input. */
 function readRunRecords(dirs, input) {
   const state = readPrivateJson(path.join(dirs.admin, 'fixture-state.json'), 'fixture-state.json')
@@ -300,10 +336,10 @@ async function ownerRest({ ownerToken, apiKey, query }) {
   return { status: r.status, body: await readJsonBody(r) }
 }
 
-async function postReissue({ ownerToken, apiKey, contractId }) {
+async function postReissue({ ownerToken, apiKey, contractId, userAgent }) {
   if (!isPinned()) throw new ClientError('pinned_fetch_not_installed')
   const r = await fetch(`${E2E_ORIGIN}/functions/v1/reissue-guest-access`, {
-    method: 'POST', headers: { apikey: apiKey, Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+    method: 'POST', headers: { apikey: apiKey, Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json', 'User-Agent': userAgent },
     body: JSON.stringify({ contract_id: contractId }),
   })
   const body = await readJsonBody(r)
@@ -505,6 +541,7 @@ export async function runMintPreAccept({
   const statePath = path.join(dirs.admin, 'fixture-state.json')
   const { state, deal } = readRunRecords(dirs, input)
   if (state.pre_accept_status !== 'not_started') throw new ClientError(`pre_accept_already_${safeReason(state.pre_accept_status, 'attempted')}_refusing_repeat`)
+  await claimStage(dirs.admin, 'mint-pre-accept', now())
   const publishableKey = await checkPublishableKey(getPublishableKey)
   const serviceAuth = await getServiceRoleKey()
   checkServiceAuth(serviceAuth)
@@ -551,6 +588,7 @@ export async function runMintPostAccept({
   // G_cp_accept is copied for the OD-2 B negative probe; it must be the grant this run minted.
   const acceptRef = readGrantFile(path.join(dirs['cp-accept'], 'grant'), { envName: 'cp-accept/grant' })
   if (acceptRef.grantId !== state.grants.cp_accept.grant_id) throw new ClientError('cp_accept_grant_mismatch')
+  await claimStage(dirs.admin, 'mint-post-accept', now())
   const publishableKey = await checkPublishableKey(getPublishableKey)
   const serviceAuth = await getServiceRoleKey()
   checkServiceAuth(serviceAuth)
@@ -603,6 +641,7 @@ export async function runMintShort({
     || phase2.grant_short_id !== undefined) {
     throw new ClientError('phase2.json mismatch')
   }
+  await claimStage(dirs.admin, 'mint-short', now())
   const serviceAuth = await getServiceRoleKey()
   checkServiceAuth(serviceAuth)
 
@@ -637,6 +676,10 @@ export function ownerAssertedEvent(res, { contractId, grantId }) {
   return { ok: true, eventId: hits[0].id }
 }
 
+/** The authoritative owner read, carrying this step's User-Agent marker for the log audit. */
+const markedOwnerRead = ({ pub, grant, contractId, userAgent }) =>
+  delegatedRequest({ fn: 'delegated-owner-read', pub, grantHeader: grant, body: { contract_id: contractId }, extra: [['User-Agent', userAgent]] })
+
 /**
  * Stage `run-owner-delegate` (Row 6): the owner agent in a minimal environment,
  * then an authoritative read under G_owner requiring exactly one v5
@@ -644,7 +687,7 @@ export function ownerAssertedEvent(res, { contractId, grantId }) {
  */
 export async function runOwnerDelegate({
   dir, env = process.env, repoRoot = REPO_ROOT, supabaseUrl = E2E_ORIGIN, now = () => Date.now(),
-  runAgent = spawnOwnerAgent, readOwner = delegatedRead,
+  runAgent = spawnOwnerAgent, readOwner = markedOwnerRead,
 } = {}) {
   const { projectRef, dirs, input } = setup({ dir, env, repoRoot, supabaseUrl })
   const corrPath = path.join(dirs.owner, 'owner-correlation.json')
@@ -660,6 +703,7 @@ export async function runOwnerDelegate({
   if (cfg.grant_id !== grantId || grantId !== state.grants.owner.grant_id || cfg.contract_id !== deal.contract_id || cfg.run !== input.run) {
     throw new ClientError('owner channel mismatch')
   }
+  await claimStage(dirs.admin, 'run-owner-delegate', now())
   const out = { stage: 'run_owner_delegate', project_ref: projectRef, run: input.run, contract_id: deal.contract_id, grant_id: grantId }
   const startedAt = iso(now())
   let cur = await updateState(statePath, { ...state, owner_run_status: 'pending', updated_at: startedAt })
@@ -671,12 +715,13 @@ export async function runOwnerDelegate({
   const child = runAgent({ ownerDir: dirs.owner, env })
   if (child?.status !== 0) return fail(child?.signal ? 'owner_agent_killed' : 'owner_agent_failed')
   let res
-  try { res = await readOwner({ pub: cfg.publishable_key, grant, contractId: deal.contract_id }) } catch { return fail('owner_read_network_or_timeout') }
+  const userAgent = makeUserAgent('owner')
+  try { res = await readOwner({ pub: cfg.publishable_key, grant, contractId: deal.contract_id, userAgent }) } catch { return fail('owner_read_network_or_timeout') }
   const found = ownerAssertedEvent(res, { contractId: deal.contract_id, grantId })
   if (!found.ok) return fail(found.reason)
   const finishedAt = iso(now())
   await writeCredentialFile(corrPath, { run: input.run, contract_id: deal.contract_id, grant_id: grantId, started_at: startedAt,
-    finished_at: finishedAt, event_id: found.eventId, routes: ['delegated-owner-read', 'log-event'] }, { noClobber: true })
+    finished_at: finishedAt, event_id: found.eventId, user_agent: userAgent, routes: ['delegated-owner-read', 'log-event'] }, { noClobber: true })
   await updateState(statePath, { ...cur, owner_run_status: 'done', owner_event_id: found.eventId, updated_at: finishedAt })
   return { ...out, status: 'ok', event_id: found.eventId }
 }
@@ -707,6 +752,7 @@ export async function runExportOwnerReceipt({
     const statePath = path.join(dirs.admin, 'fixture-state.json')
     const { state, deal } = readRunRecords(dirs, input)
     if (state.export_status !== 'not_started') throw new ClientError(`export_already_${safeReason(state.export_status, 'attempted')}_refusing_repeat`)
+    await claimStage(dirs.admin, 'export-owner-receipt', now())
     const startedAt = iso(now())
     let cur = await updateState(statePath, { ...state, export_status: 'pending', updated_at: startedAt })
     const out = { stage: 'export_owner_receipt', project_ref: projectRef, run: input.run, contract_id: deal.contract_id }
@@ -740,13 +786,14 @@ export async function runExportOwnerReceipt({
     const acts = Array.isArray(receipt?.acts) ? receipt.acts.length : null
 
     let re
-    try { re = await owner.reissue({ ownerToken: session.token, apiKey: session.apiKey, contractId: deal.contract_id }) } catch {
+    const userAgent = makeUserAgent('export')
+    try { re = await owner.reissue({ ownerToken: session.token, apiKey: session.apiKey, contractId: deal.contract_id, userAgent }) } catch {
       return done('failed', 'reissue_check_network_or_timeout', { acts })
     }
     const refused = re?.status === 409 && re?.error === 'counterpart_account_bound'
     // The request was sent whatever it answered, so its window is recorded either way.
     await writeCredentialFile(corrPath, { run: input.run, contract_id: deal.contract_id, started_at: startedAt, finished_at: iso(now()),
-      reissue_status: Number.isInteger(re?.status) ? re.status : null, routes: ['reissue-guest-access'] }, { noClobber: true })
+      reissue_status: Number.isInteger(re?.status) ? re.status : null, user_agent: userAgent, routes: ['reissue-guest-access'] }, { noClobber: true })
     return done(refused ? 'ok' : 'failed', refused ? null : 'reissue_not_refused_as_bound',
       { acts, reissue_status: Number.isInteger(re?.status) ? re.status : null, reissue_error: word(re?.error) })
   } finally {
@@ -770,28 +817,34 @@ export function postRevokeProbes({ run, contractId }) {
   }
 }
 
-function readOptionalGrant(file, label) {
-  try { lstatSync(file) } catch (e) {
-    if (e?.code === 'ENOENT') return null
-    throw new ClientError(`${label}_check_failed`)
-  }
-  return readGrantFile(file, { envName: label })
-}
+/** The card's Group B (flag-off) probes: synthetic grant, each exactly 503 with its route's word. */
+export const GROUP_B_PROBES = Object.freeze([
+  { fn: 'delegated-counterpart-read', body: { contract_id: FAKE_ID }, error: 'delegated_counterpart_read_unavailable' },
+  { fn: 'log-event', body: { type: 'performance.accepted', contract_id: FAKE_ID, payload: {} }, error: 'delegated_append_unavailable' },
+  { fn: 'delegated-owner-read', body: { contract_id: FAKE_ID }, error: 'delegated_read_unavailable' },
+  { fn: 'delegated-counterpart-accept', body: { invite_token: FAKE_ID, shown_terms_version: 2, shown_terms_digest: '0'.repeat(64) }, error: 'delegated_accept_unavailable' },
+])
+
+const isRevoked = g => typeof g?.revoked_at === 'string' && Number.isFinite(Date.parse(g.revoked_at))
 
 /**
- * Stage `revoke-all`: list every grant on the run's contract from
- * entry_agent_credentials (service_role), revoke each live one through the
- * reviewed RPC (each attempted independently), then re-list and require
- * revoked_at on all. Grants on any other contract are never touched. Only
- * after that, the post-revoke probes for whichever of G_cp_post and G_owner
- * this run holds; when both exist and every probe is 403,
- * admin/revoke-correlation.json is written (once). Re-runnable.
+ * Stage `revoke-all` (Row 9 step 1 and every containment): list every grant on
+ * the run's contract from entry_agent_credentials (service_role), revoke each
+ * live one through the reviewed RPC (each attempted independently), re-list,
+ * and succeed only when (a) every grant listed before is listed again with a
+ * revoked_at, (b) every listed grant is revoked, and (c) every grant this run
+ * ever recorded locally is listed and revoked, except one the server
+ * definitively refused. A pending or ambiguous mint that is not listed is
+ * UNRESOLVED (it may still land), never success. On success the revocation
+ * evidence is recorded in fixture-state.json for `probe-revoked`. Grants on any
+ * other contract are never touched. No probes here: it is safe to re-run.
  */
 export async function runRevokeAll({
   dir, env = process.env, repoRoot = REPO_ROOT, supabaseUrl = E2E_ORIGIN, now = () => Date.now(),
-  getServiceRoleKey, service = defaultService, probe = delegatedRequest,
+  getServiceRoleKey, service = defaultService,
 } = {}) {
   const { projectRef, dirs, input } = setup({ dir, env, repoRoot, supabaseUrl })
+  const statePath = path.join(dirs.admin, 'fixture-state.json')
   const { state, deal } = readRunRecords(dirs, input)
   const contractId = deal.contract_id
   const startedAt = iso(now())
@@ -814,60 +867,115 @@ export async function runRevokeAll({
   const before = await list()
   if (!before.ok) return { ...out, status: 'failed', reason: before.reason }
   const revokeErrors = []
-  for (const g of before.rows.filter(g => g.revoked_at === null || g.revoked_at === undefined)) {
+  for (const g of before.rows.filter(g => !isRevoked(g))) {
     let r
     try { r = await service.revokeGrant({ serviceAuth, contractId, grantId: g.id, issuerId: g.issuer_id }) } catch { r = null }
     if (!(r?.status === 200 && r.body?.status === 'revoked')) revokeErrors.push(g.id)
   }
   const after = await list()
   if (!after.ok) return { ...out, status: 'failed', reason: `reverify_${after.reason}`, revoke_errors: revokeErrors }
-  const live = after.rows.filter(g => g.revoked_at === null || g.revoked_at === undefined).map(g => g.id)
-  const listed = new Set(after.rows.map(g => g.id))
-  const localIds = Object.values(state.grants ?? {}).map(g => g?.grant_id).filter(id => UUID.test(id ?? ''))
+
+  const byId = new Map(after.rows.map(g => [g.id, g]))
+  const live = after.rows.filter(g => !isRevoked(g)).map(g => g.id)
+  const vanished = before.rows.filter(g => !isRevoked(byId.get(g.id))).map(g => g.id).filter(id => !live.includes(id))
+  const unresolved = Object.entries(state.grants ?? {})
+    .filter(([, g]) => UUID.test(g?.grant_id ?? '') && !(g.status === 'refused' && !byId.has(g.grant_id)) && !isRevoked(byId.get(g.grant_id)))
+    .map(([key]) => key)
+  const reasons = [
+    ...(live.length ? ['grants_still_live'] : []), ...(revokeErrors.length ? ['revoke_rpc_failed'] : []),
+    ...(vanished.length ? ['revocation_evidence_missing'] : []), ...(unresolved.length ? ['local_grant_unresolved'] : []),
+  ]
   const revocation = {
     run_grants_total: after.rows.length, run_grants_live: live.length, grant_ids: after.rows.map(g => g.id),
-    live_grant_ids: live, revoke_errors: revokeErrors, local_grants_not_listed: localIds.filter(id => !listed.has(id)),
+    live_grant_ids: live, revoke_errors: revokeErrors, revocation_evidence_missing: vanished, unresolved_local_grants: unresolved,
   }
-  if (live.length || revokeErrors.length) {
-    return { ...out, status: 'failed', reason: live.length ? 'grants_still_live' : 'revoke_rpc_failed', ...revocation }
-  }
+  if (reasons.length) return { ...out, status: reasons.includes('local_grant_unresolved') && reasons.length === 1 ? 'unresolved' : 'failed', reason: reasons.join(','), ...revocation }
+  await updateState(statePath, { ...state, revocation: { started_at: startedAt, verified_at: iso(now()),
+    grants: Object.fromEntries(after.rows.map(g => [g.id, g.revoked_at])) }, updated_at: iso(now()) })
+  return { ...out, status: 'ok', ...revocation }
+}
 
-  // Post-revoke probes: publishable key and a revoked grant only.
+function publishableKeyOf(dirs) {
+  return readAcceptConfig(dirs['cp-accept']).publishable_key
+}
+
+/**
+ * Stage `probe-revoked` (Row 9 step 3, publishable key and revoked grants only,
+ * no service key): requires revoke-all's recorded evidence that exactly the four
+ * run grants are revoked, then runs every post-revoke probe with this step's
+ * User-Agent marker. revoke-correlation.json is written only when all five
+ * probes ran and each was 403 delegation_refused. Runs once.
+ */
+export async function runProbeRevoked({
+  dir, env = process.env, repoRoot = REPO_ROOT, supabaseUrl = E2E_ORIGIN, now = () => Date.now(), probe = delegatedRequest,
+} = {}) {
+  const { projectRef, dirs, input } = setup({ dir, env, repoRoot, supabaseUrl })
+  const corrPath = path.join(dirs.admin, 'revoke-correlation.json')
+  assertAbsent(corrPath, 'revoke_correlation')
+  const { state, deal } = readRunRecords(dirs, input)
+  const keysOf = ['cp_accept', 'owner', 'cp_post', 'cp_short']
+  const runIds = keysOf.map(k => (state.grants?.[k]?.status === 'issued' ? state.grants[k].grant_id : null))
+  if (!runIds.every(id => UUID.test(id ?? ''))) throw new ClientError('run_grants_not_all_issued')
+  const rev = state.revocation?.grants
+  if (!rev || typeof rev !== 'object' || Object.keys(rev).length !== 4 || !runIds.every(id => isRevoked({ revoked_at: rev[id] }))) {
+    throw new ClientError('revocation_not_verified_for_all_run_grants')
+  }
   const held = {
-    cp_post: readOptionalGrant(path.join(dirs['cp-post'], 'grant-post'), 'cp-post/grant-post'),
-    owner: readOptionalGrant(path.join(dirs.owner, 'grant'), 'owner/grant'),
+    cp_post: readGrantFile(path.join(dirs['cp-post'], 'grant-post'), { envName: 'cp-post/grant-post' }),
+    owner: readGrantFile(path.join(dirs.owner, 'grant'), { envName: 'owner/grant' }),
   }
-  const heldIds = Object.values(held).filter(Boolean).map(h => h.grantId)
-  if (heldIds.some(id => !listed.has(id))) return { ...out, status: 'failed', reason: 'probe_grant_not_on_contract', ...revocation }
-  const plan = postRevokeProbes({ run: input.run, contractId })
+  if (held.cp_post.grantId !== state.grants.cp_post.grant_id || held.owner.grantId !== state.grants.owner.grant_id) throw new ClientError('probe_grant_mismatch')
+  const pub = publishableKeyOf(dirs)
+  await claimStage(dirs.admin, 'probe-revoked', now())
+
+  const userAgent = makeUserAgent('revoke')
+  const startedAt = iso(now())
+  const plan = postRevokeProbes({ run: input.run, contractId: deal.contract_id })
   const probes = {}
-  if (heldIds.length) {
-    const pub = readAcceptConfig(dirs['cp-accept']).publishable_key
-    for (const [who, h] of Object.entries(held)) {
-      if (!h) continue
-      for (const p of plan[who]) {
-        let r
-        try { r = await probe({ fn: p.fn, pub, grantHeader: h.grant, body: p.body }) } catch { r = null }
-        probes[p.name] = Number.isInteger(r?.status) ? `${r.status} ${word(r.error)}` : 'no_response'
-      }
+  for (const who of ['cp_post', 'owner']) {
+    for (const p of plan[who]) {
+      let r
+      try { r = await probe({ fn: p.fn, pub, grantHeader: held[who].grant, body: p.body, extra: [['User-Agent', userAgent]] }) } catch { r = null }
+      probes[p.name] = Number.isInteger(r?.status) ? `${r.status} ${word(r.error)}` : 'no_response'
     }
   }
-  const probesOk = Object.values(probes).every(v => v === '403 delegation_refused')
-  const complete = Boolean(held.cp_post && held.owner)
-  let correlation = 'not_written'
-  if (probesOk && complete) {
-    try {
-      await writeCredentialFile(path.join(dirs.admin, 'revoke-correlation.json'), { run: input.run, contract_id: contractId,
-        grant_ids: revocation.grant_ids, started_at: startedAt, finished_at: iso(now()), probe_statuses: 403,
-        routes: ['delegated-counterpart-read', 'log-event', 'delegated-owner-read'] }, { noClobber: true })
-      correlation = 'written'
-    } catch (e) {
-      correlation = e?.code === 'EEXIST' ? 'exists' : 'write_failed'
-    }
+  const out = { stage: 'probe_revoked', project_ref: projectRef, run: input.run, contract_id: deal.contract_id, probes }
+  if (!Object.values(probes).every(v => v === '403 delegation_refused')) return { ...out, status: 'failed', reason: 'post_revoke_probe_not_refused' }
+  await writeCredentialFile(corrPath, { run: input.run, contract_id: deal.contract_id, grant_ids: runIds, started_at: startedAt,
+    finished_at: iso(now()), revocation_verified_at: state.revocation.verified_at, probe_statuses: 403, user_agent: userAgent,
+    routes: ['delegated-counterpart-read', 'log-event', 'delegated-owner-read'] }, { noClobber: true })
+  return { ...out, status: 'ok' }
+}
+
+/**
+ * Stage `teardown-probes` (Row 10 step 4, after the flags are unset and the
+ * gate closed): the card's four Group B probes with the synthetic grant and
+ * this step's User-Agent marker; each must be 503 with its route's word.
+ * teardown-correlation.json (bound to this run and contract) is written only
+ * when all four pass. Runs once.
+ */
+export async function runTeardownProbes({
+  dir, env = process.env, repoRoot = REPO_ROOT, supabaseUrl = E2E_ORIGIN, now = () => Date.now(), probe = delegatedRequest,
+} = {}) {
+  const { projectRef, dirs, input } = setup({ dir, env, repoRoot, supabaseUrl })
+  const corrPath = path.join(dirs.admin, 'teardown-correlation.json')
+  assertAbsent(corrPath, 'teardown_correlation')
+  const { deal } = readRunRecords(dirs, input)
+  const pub = publishableKeyOf(dirs)
+  await claimStage(dirs.admin, 'teardown-probes', now())
+  const userAgent = makeUserAgent('teardown')
+  const startedAt = iso(now())
+  const probes = {}
+  for (const p of GROUP_B_PROBES) {
+    let r
+    try { r = await probe({ fn: p.fn, pub, grantHeader: FAKE_GRANT, body: p.body, extra: [['User-Agent', userAgent]] }) } catch { r = null }
+    probes[p.fn] = Number.isInteger(r?.status) ? `${r.status} ${word(r.error)}` : 'no_response'
   }
-  const ok = probesOk && correlation !== 'write_failed'
-  return { ...out, status: ok ? 'ok' : 'failed', ...(ok ? {} : { reason: probesOk ? 'correlation_write_failed' : 'post_revoke_probe_not_refused' }),
-    ...revocation, probes, probes_complete: complete, revoke_correlation: correlation }
+  const out = { stage: 'teardown_probes', project_ref: projectRef, run: input.run, contract_id: deal.contract_id, probes }
+  if (!GROUP_B_PROBES.every(p => probes[p.fn] === `503 ${p.error}`)) return { ...out, status: 'failed', reason: 'flag_off_probe_not_503' }
+  await writeCredentialFile(corrPath, { run: input.run, contract_id: deal.contract_id, started_at: startedAt, finished_at: iso(now()),
+    probe_statuses: 503, user_agent: userAgent, routes: GROUP_B_PROBES.map(p => p.fn) }, { noClobber: true })
+  return { ...out, status: 'ok' }
 }
 
 async function main() {
@@ -888,6 +996,8 @@ async function main() {
       'run-owner-delegate': () => runOwnerDelegate({ dir }),
       'export-owner-receipt': () => runExportOwnerReceipt({ dir, getOwnerSession: ownerSession }),
       'revoke-all': () => runRevokeAll({ dir, getServiceRoleKey }),
+      'probe-revoked': () => runProbeRevoked({ dir }),
+      'teardown-probes': () => runTeardownProbes({ dir }),
     }
     const result = await run[stage]()
     console.log(JSON.stringify(result))
