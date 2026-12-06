@@ -465,6 +465,11 @@ describe('migrate', () => {
       [['', `${H}\n${bullets(MIGRATIONS)}\n${H}\n`], 'dry_run_list_ambiguous'],
       [['', `${H}\n${bullets(MIGRATIONS.slice(0, 2))}\nthen 20261211140000_row12_reissue_and_guest_lookup.sql\n`], 'dry_run_list_stray_names'],
       [[`also 20990101000000_extra.sql\n`, `${H}\n${bullets(MIGRATIONS)}\n`], 'dry_run_list_stray_names'],
+      // A sixth bullet outside the strict grammar must not end the list silently (Codex T348).
+      [['', `${H}\n${bullets(MIGRATIONS)}\n • 20990101000000_Extra-Name.sql\n`], 'dry_run_list_unrecognized_item'],
+      [['', `${H}\n${bullets(MIGRATIONS)}\n • something else\n`], 'dry_run_list_unrecognized_item'],
+      [['', `${H}\n${bullets(MIGRATIONS)}\n•20990101000000_x.sql\n`], 'dry_run_list_unrecognized_item'],
+      [['', `${H}\n${bullets(MIGRATIONS)}\nnote 20990101000000_Upper.SQL\n`], 'dry_run_list_stray_names'],
     ]
     for (const [[out, errText], label] of refusals) expect(err(() => dryRunList(out, errText)).label, label).toBe(label)
   })

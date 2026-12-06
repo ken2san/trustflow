@@ -377,8 +377,11 @@ export function rollback(ctx, fn, { expectEzbr, prevLabel }) {
 }
 
 const DRY_RUN_HEADER = 'Would push these migrations:'
+const DRY_RUN_BULLET = /^\s*•/
 const DRY_RUN_ITEM = /^\s*•\s+(\d{14}_[a-z0-9_]+\.sql)\s*$/
-const MIGRATION_NAME = /\d{14}_[a-z0-9_]+\.sql/g
+// Any migration-like token, any case and characters, so nothing outside the
+// strict item grammar can hide from the count.
+const MIGRATION_NAME = /\d{14}_\S*?\.sql/gi
 
 /**
  * The migration list a `db push --dry-run` prints, in order. CLI 2.105.0
@@ -386,8 +389,10 @@ const MIGRATION_NAME = /\d{14}_[a-z0-9_]+\.sql/g
  *   Would push these migrations:
  *    • 20261209120000_….sql
  * Both streams are read. The header must appear exactly once in total; the
- * list is only the bullet lines directly under it; any migration file name
- * elsewhere in either stream is refused. Returns the names (may be empty).
+ * list is every contiguous bullet line directly under it, and each one must be
+ * a well-formed migration file name (else `dry_run_list_unrecognized_item`);
+ * any migration-like name elsewhere in either stream is refused. Returns the
+ * names (may be empty).
  */
 export function dryRunList(stdout, stderr) {
   const blocks = []
@@ -399,9 +404,9 @@ export function dryRunList(stdout, stderr) {
   if (blocks.length > 1) fail('dry_run_list_ambiguous')
   const { lines, i } = blocks[0]
   const names = []
-  for (let j = i + 1; j < lines.length; j += 1) {
+  for (let j = i + 1; j < lines.length && DRY_RUN_BULLET.test(lines[j]); j += 1) {
     const m = DRY_RUN_ITEM.exec(lines[j])
-    if (!m) break
+    if (!m) fail('dry_run_list_unrecognized_item')
     names.push(m[1])
   }
   const mentioned = [...`${stdout ?? ''}\n${stderr ?? ''}`.matchAll(MIGRATION_NAME)].length
