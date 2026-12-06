@@ -5,7 +5,7 @@ import path from 'node:path'
 import { E2E, PROD } from '../../scripts/r14/lib.mjs'
 import {
   DEAL_FILE, KEY_FILE, LOCK_FILE, PROD_ORIGIN, PUB_FILE, STATE_FILE, main, pinFetch, pinProdFetch, revokeAll, runStage,
-  refreshSession, sessionCheck, stageDeal, stageKey, stagePub,
+  REFRESH_MARKER, refreshSession, sessionCheck, stageDeal, stageKey, stagePub,
 } from '../../scripts/r14/phase2-smoke.mjs'
 import { APPROVED_APP } from '../../scripts/r14/lib.mjs'
 import { digestV2 } from '../../scripts/agents/published-digest.mjs'
@@ -40,7 +40,9 @@ function fakeProd(over = {}) {
   const calls = []
   const events = [{ id: 'eeeeeeee-0000-4000-8000-000000000000', type: 'contract.created' }]
   let seq = 0
-  const answer = (status, json, cacheControl) => new Response(JSON.stringify(json), { status, headers: cacheControl ? { 'cache-control': cacheControl } : {} })
+  const clock = { now: NOW }
+  const answer = (status, json, cacheControl) => new Response(JSON.stringify(json), { status,
+    headers: { date: new Date(clock.now).toUTCString(), ...(cacheControl ? { 'cache-control': cacheControl } : {}) } })
   const fetchImpl = async (url, init) => {
     const u = new URL(url)
     expect(u.origin).toBe(PROD_ORIGIN)
@@ -88,7 +90,7 @@ function fakeProd(over = {}) {
     }
     return answer(404, { error: 'not_found' })
   }
-  return { fetchImpl, calls, grants }
+  return { fetchImpl, calls, grants, clock }
 }
 const depsFor = (fake, over = {}) => ({ fetchImpl: fake.fetchImpl, pub: 'sb_publishable_x', now: () => NOW, runId: 'run1',
   session: async () => ({ token: TOKEN, userId: USER, email: EMAIL }), ...over })
@@ -290,28 +292,38 @@ describe('revoke-all (recovery)', () => {
     expect(fake.grants.find(g => g.id.endsWith('ee')).revoked_at).not.toBeNull()
   })
 
-  it('an unknown issue is resolved only by evidence (a matching grant, or its own expiry passed), never by elapsed time alone', async () => {
+  it("an unknown issue is resolved only by the server's clock passing its requested expiry; a look-alike grant never resolves it", async () => {
     ready()
     const pending = { stage: 'accept', status: 'issue_outcome_unknown', scopes: ['read', 'accept'],
       requested_expires_at: new Date(NOW + 3_600_000).toISOString(), started_at: new Date(NOW - 10 * 60_000).toISOString() }
     writePrivate(STATE_FILE, { counterpart_user_id: USER, recovery_required: true, accept: pending })
-    // Nothing listed, 10 minutes later: still unresolved.
+    // Nothing listed, 10 minutes later: unresolved.
     const e = await err(() => revokeAll({ dir, deps: depsFor(fakeProd()) }))
     expect([e.label, e.exitCode]).toEqual(['issue_outcome_unresolved:accept', 3])
     expect(state().recovery_required).toBe(true)
-    // A matching grant (same scopes, created after the request) resolves it, once revoked.
-    const found = fakeProd()
-    found.grants.push({ id: 'aaaaaaaa-0000-4000-8000-0000000000a1', secret: 'a'.repeat(64), scopes: ['read', 'accept'], revoked_at: null,
+    // A same-scope grant created after the request is revoked, but does not resolve the request.
+    const lookalike = fakeProd()
+    lookalike.grants.push({ id: 'aaaaaaaa-0000-4000-8000-0000000000a1', secret: 'a'.repeat(64), scopes: ['read', 'accept'], revoked_at: null,
       expires_at: pending.requested_expires_at, created_at: new Date(NOW - 9 * 60_000).toISOString() })
-    expect(await revokeAll({ dir, deps: depsFor(found) })).toMatchObject({ ok: true, confirmed_revoked: ['aaaaaaaa-0000-4000-8000-0000000000a1'] })
+    const e1 = await err(() => revokeAll({ dir, deps: depsFor(lookalike) }))
+    expect([e1.label, e1.exitCode]).toEqual(['issue_outcome_unresolved:accept', 3])
+    expect(lookalike.grants[0].revoked_at).not.toBeNull()
+    // The local clock is not authority: only the server's Date header counts.
+    const e2 = await err(() => revokeAll({ dir, deps: depsFor(fakeProd(), { now: () => NOW + 7_200_000 }) }))
+    expect(e2.label).toBe('issue_outcome_unresolved:accept')
+    const late = fakeProd()
+    late.clock.now = NOW + 3_601_000
+    expect(await revokeAll({ dir, deps: depsFor(late) })).toMatchObject({ ok: true })
     expect(state().recovery_required).toBe(false)
-    // Or the request's own expiry has passed: anything it made is expired.
+    // No server time at all: ambiguous.
     writePrivate(STATE_FILE, { counterpart_user_id: USER, recovery_required: true, accept: pending })
-    expect(await revokeAll({ dir, deps: depsFor(fakeProd(), { now: () => NOW + 3_600_001 }) })).toMatchObject({ ok: true })
+    const noDate = fakeProd()
+    const bare = { ...depsFor(noDate), fetchImpl: async (u, i) => { const r = await noDate.fetchImpl(u, i); return new Response(await r.text(), { status: r.status }) } }
+    expect((await err(() => revokeAll({ dir, deps: bare }))).label).toBe('server_time_unavailable')
 
     writePrivate(STATE_FILE, { counterpart_user_id: USER, read: { stage: 'read', status: 'revocation_unconfirmed', grant_id: 'aaaaaaaa-0000-4000-8000-0000000000ff', started_at: new Date(NOW).toISOString() } })
-    const e2 = await err(() => revokeAll({ dir, deps: depsFor(fakeProd()) }))
-    expect([e2.label, e2.exitCode]).toEqual(['grants_not_confirmed_revoked:aaaaaaaa-0000-4000-8000-0000000000ff', 3])
+    const e3 = await err(() => revokeAll({ dir, deps: depsFor(fakeProd()) }))
+    expect([e3.label, e3.exitCode]).toEqual(['grants_not_confirmed_revoked:aaaaaaaa-0000-4000-8000-0000000000ff', 3])
   })
 
   it('an unexpected error in recovery is ambiguous, not a known failure', async () => {
@@ -429,20 +441,41 @@ describe('binding, serialization and durable ambiguity', () => {
 })
 
 describe('public key and session containment', () => {
-  it('refreshSession: a refresh (never a sign-in) returning id and normalized email; rotation saved 0600; failures refused', async () => {
-    writeFileSync(path.join(dir, KEY_FILE), JSON.stringify({ refresh_token: REFRESH }), { mode: 0o600 })
-    const ok = async (u, init) => {
+  it('refreshSession: verified rotation saved 0600 and the marker cleared; any uncertain outcome leaves the marker and blocks', async () => {
+    const keyFile = path.join(dir, KEY_FILE)
+    const marker = path.join(dir, REFRESH_MARKER)
+    const reset = () => { rmSync(marker, { force: true }); writeFileSync(keyFile, JSON.stringify({ refresh_token: REFRESH }), { mode: 0o600 }) }
+    const reply = (status, body) => async (u, init) => {
       expect(u).toBe(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`)
       expect(init.headers.apikey).toBe('sb_publishable_x')
-      return new Response(JSON.stringify({ access_token: TOKEN, refresh_token: 'nextToken_1234567890', user: { id: USER, email: ' CP@example.test ' } }))
+      expect(existsSync(marker)).toBe(true)
+      return new Response(JSON.stringify(body), { status })
     }
-    expect(await refreshSession({ fetchImpl: ok, pub: 'sb_publishable_x', keyFile: path.join(dir, KEY_FILE) })).toEqual({ token: TOKEN, userId: USER, email: EMAIL })
-    expect(JSON.parse(readFileSync(path.join(dir, KEY_FILE), 'utf8')).refresh_token).toBe('nextToken_1234567890')
-    expect(statSync(path.join(dir, KEY_FILE)).mode & 0o777).toBe(0o600)
-    const bad = async () => new Response(JSON.stringify({ error_code: 'refresh_token_not_found' }), { status: 400 })
-    expect((await err(() => refreshSession({ fetchImpl: bad, pub: 'p', keyFile: path.join(dir, KEY_FILE) }))).label).toBe('counterpart_refresh_failed:400')
+    reset()
+    expect(await refreshSession({ fetchImpl: reply(200, { access_token: TOKEN, refresh_token: 'nextToken_1234567890', user: { id: USER, email: ' CP@example.test ' } }), pub: 'sb_publishable_x', keyFile }))
+      .toEqual({ token: TOKEN, userId: USER, email: EMAIL })
+    expect(JSON.parse(readFileSync(keyFile, 'utf8')).refresh_token).toBe('nextToken_1234567890')
+    expect(statSync(keyFile).mode & 0o777).toBe(0o600)
+    expect(existsSync(marker)).toBe(false)
+    for (const [fetchImpl, label] of [
+      [reply(200, { access_token: TOKEN, user: { id: USER } }), 'session_rotation_unknown'],
+      [reply(200, { access_token: TOKEN, refresh_token: REFRESH, user: { id: USER } }), 'session_rotation_unknown'],
+      [reply(200, { access_token: TOKEN, refresh_token: 'bad token!' }), 'session_rotation_unknown'],
+      [reply(502, {}), 'session_refresh_outcome_unknown:502'],
+      [async () => { throw new Error('net') }, 'session_refresh_outcome_unknown'],
+    ]) {
+      reset()
+      const e = await err(() => refreshSession({ fetchImpl, pub: 'sb_publishable_x', keyFile }))
+      expect([e.label, e.exitCode, existsSync(marker)], label).toEqual([label, 3, true])
+    }
+    // While the marker stands, nothing refreshes again.
+    let called = false
+    expect((await err(() => refreshSession({ fetchImpl: async () => { called = true }, pub: 'p', keyFile }))).label).toBe('session_rotation_unresolved')
+    expect(called).toBe(false)
+    reset()
+    const gone = await err(() => refreshSession({ fetchImpl: reply(400, { error_code: 'refresh_token_not_found' }), pub: 'sb_publishable_x', keyFile }))
+    expect([gone.label, gone.exitCode, existsSync(marker)]).toEqual(['counterpart_session_gone', 1, false])
   })
-
 
   it('stage-pub takes the one sb_publishable_ key from the production bundle, via the app origin only', async () => {
     const page = (html, js) => async u => (u === `${APPROVED_APP}/` ? new Response(html) : u === `${APPROVED_APP}/assets/index-abc.js` ? new Response(js) : new Response('', { status: 404 }))
@@ -459,20 +492,37 @@ describe('public key and session containment', () => {
     await expect(appOnly(`${PROD_ORIGIN}/rest/v1/`)).rejects.toThrow(/pinned origin/)
   })
 
-  it("session-check: only GoTrue's session-gone answer is containment; a live session = exit 1; anything else = exit 3", async () => {
+  it("session-check: only GoTrue's session-gone answer is containment; uncertain rotation needs the sign-out-everywhere attestation", async () => {
     ready()
-    writeFileSync(path.join(dir, KEY_FILE), JSON.stringify({ refresh_token: REFRESH }), { mode: 0o600 })
+    const marker = path.join(dir, REFRESH_MARKER)
+    const reset = () => { rmSync(marker, { force: true }); writeFileSync(path.join(dir, KEY_FILE), JSON.stringify({ refresh_token: REFRESH }), { mode: 0o600 }) }
     const at = (status, body) => ({ fetchImpl: async (u, init) => { expect(u).toBe(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`); expect(init.body).toContain(REFRESH); return new Response(JSON.stringify(body), { status }) }, pub: 'sb_publishable_x' })
-    expect(await sessionCheck({ dir, deps: at(400, { error_code: 'refresh_token_not_found' }) })).toEqual({ ok: true, session: 'contained' })
-    expect(await sessionCheck({ dir, deps: at(400, { error_code: 'session_not_found' }) })).toEqual({ ok: true, session: 'contained' })
-    for (const [status, body] of [[401, { message: 'Invalid API key' }], [400, { error_code: 'validation_failed' }], [400, {}], [503, {}]]) {
-      expect((await err(() => sessionCheck({ dir, deps: at(status, body) }))).exitCode, `${status}`).toBe(3)
+    for (const code of ['refresh_token_not_found', 'session_not_found']) {
+      reset()
+      expect(await sessionCheck({ dir, deps: at(400, { error_code: code }) })).toEqual({ ok: true, session: 'contained' })
+      expect(existsSync(marker)).toBe(false)
     }
+    for (const [status, body] of [[401, { message: 'Invalid API key' }], [400, { error_code: 'validation_failed' }], [400, {}], [503, {}], [200, {}], [200, { refresh_token: REFRESH }]]) {
+      reset()
+      expect((await err(() => sessionCheck({ dir, deps: at(status, body) }))).exitCode, `${status}`).toBe(3)
+      expect(existsSync(marker), `${status}`).toBe(true)
+    }
+    reset()
     expect((await err(() => sessionCheck({ dir, deps: { fetchImpl: async () => { throw new Error('net') }, pub: 'p' } }))).exitCode).toBe(3)
+    // A prior unknown rotation: a gone-answer alone proves nothing; it needs the attestation.
+    const e = await err(() => sessionCheck({ dir, deps: at(400, { error_code: 'refresh_token_not_found' }) }))
+    expect([e.label, e.exitCode]).toEqual(['session_rotation_unresolved:attest_signed_out_everywhere', 3])
+    expect(await sessionCheck({ dir, deps: at(400, { error_code: 'refresh_token_not_found' }), attest: 'signed-out-everywhere' }))
+      .toEqual({ ok: true, session: 'contained', attested: 'signed-out-everywhere' })
+    expect(existsSync(marker)).toBe(false)
+    // Still live: the verified rotation is saved and the check refuses.
+    reset()
     expect((await err(() => sessionCheck({ dir, deps: at(200, { refresh_token: 'rotatedToken_1234567890' }) }))).label).toBe('session_still_live')
     expect(JSON.parse(readFileSync(path.join(dir, KEY_FILE), 'utf8')).refresh_token).toBe('rotatedToken_1234567890')
+    expect(existsSync(marker)).toBe(false)
     expect(existsSync(path.join(dir, LOCK_FILE))).toBe(false)
   })
+
 
 
   it('the R13/E2E tools are unchanged by this module (still E2E-pinned)', () => {

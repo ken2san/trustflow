@@ -68,6 +68,15 @@ export const DEAL_FILE = 'deal.json'
 export const PUB_FILE = 'pub.json'
 export const STATE_FILE = 'smoke-state.json'
 export const LOCK_FILE = '.session.lock'
+/**
+ * Written before every refresh, removed only when its outcome is fully known
+ * (a verified rotation saved, or the session confirmed gone). While it exists,
+ * the key file may name a consumed token: stages refuse, and session-check can
+ * conclude containment only with Kenji's sign-out-everywhere attestation.
+ */
+export const REFRESH_MARKER = '.refresh-unresolved'
+export const ATTEST_SIGNED_OUT_EVERYWHERE = 'signed-out-everywhere'
+const REFRESH_TOKEN = /^[A-Za-z0-9_-]{8,512}$/
 /** GoTrue's answers that prove a refresh token's session is gone (anything else is unresolved). */
 export const SESSION_GONE_CODES = Object.freeze(['refresh_token_not_found', 'session_not_found'])
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -182,18 +191,36 @@ function readDeal(dir) {
 
 /**
  * The counterpart session from the handed-over refresh token (a refresh, not a
- * sign-in), rotation written back 0600. Returns { token, userId, email }.
+ * sign-in). A durable marker brackets the request: it is removed only after a
+ * verified rotation has been saved, or the token was refused as gone. Any other
+ * outcome leaves it, because the token may have been consumed. Returns
+ * { token, userId, email }.
  */
 export async function refreshSession({ fetchImpl, pub, keyFile }) {
+  const marker = path.join(path.dirname(keyFile), REFRESH_MARKER)
+  if (existsSync(marker)) fail('session_rotation_unresolved')
   const refreshToken = await loadOwnerKey(keyFile)
-  const r = await fetchImpl(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`, {
-    method: 'POST', headers: { apikey: pub, 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: refreshToken }),
-  })
-  const s = await r.json().catch(() => null)
-  if (r.status !== 200 || !s?.access_token) fail(`counterpart_refresh_failed:${r.status}`)
-  if (s.refresh_token && s.refresh_token !== refreshToken) {
-    await writeCredentialFile(keyFile, { refresh_token: s.refresh_token, rotated_at: new Date().toISOString() })
+  writeNew(marker, { at: new Date().toISOString() }, REFRESH_MARKER)
+  let r
+  let s
+  try {
+    r = await fetchImpl(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`, {
+      method: 'POST', headers: { apikey: pub, 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: refreshToken }),
+    })
+    s = await r.json().catch(() => null)
+  } catch { return ambiguous('session_refresh_outcome_unknown') }
+  if (r.status === 400 && SESSION_GONE_CODES.includes(s?.error_code)) {
+    rmSync(marker)
+    return fail('counterpart_session_gone')
   }
+  if (r.status !== 200) return ambiguous(`session_refresh_outcome_unknown:${r.status}`)
+  if (!s?.access_token || typeof s.refresh_token !== 'string' || !REFRESH_TOKEN.test(s.refresh_token) || s.refresh_token === refreshToken) {
+    return ambiguous('session_rotation_unknown')
+  }
+  try {
+    await writeCredentialFile(keyFile, { refresh_token: s.refresh_token, rotated_at: new Date().toISOString() })
+  } catch { return ambiguous('session_rotation_not_saved') }
+  rmSync(marker)
   return { token: s.access_token, userId: s.user?.id ?? null, email: normEmail(s.user?.email) }
 }
 
@@ -219,7 +246,8 @@ export function makeApi({ fetchImpl, pub }) {
     const r = await fetchImpl(`${PROD_ORIGIN}/functions/v1/${fn}`, { method: 'POST', headers, body: JSON.stringify(body) })
     let json = null
     try { json = JSON.parse(await r.text()) } catch { /* status only */ }
-    return { status: r.status, json, cacheControl: r.headers?.get?.('cache-control') ?? null }
+    const date = Date.parse(r.headers?.get?.('date') ?? '')
+    return { status: r.status, json, cacheControl: r.headers?.get?.('cache-control') ?? null, serverNow: Number.isFinite(date) ? date : null }
   }
   return {
     issue: (token, contractId, scopes, expiresAt, invite) => call('manage-entry-agent-credential', { bearer: token,
@@ -404,14 +432,13 @@ export async function revokeAll({ dir, deps }) {
     const ls = await api.list(session.token, deal.contract_id)
     if (ls.status !== 200 || !Array.isArray(ls.json?.grants)) return ambiguous(`list_failed:${ls.status}`)
     const known = stages.map(r => r.grant_id).filter(Boolean)
-    // An issue whose outcome is unknown is resolved only by evidence: a grant
-    // matching its scopes created at or after it (then revoked below), or its
-    // own requested expiry having passed (any grant it made is expired, inert).
-    const matches = r => ls.json.grants.filter(g => g && JSON.stringify(g.scopes) === JSON.stringify(r.scopes)
-      && Date.parse(g.created_at) >= Date.parse(r.started_at) - 5_000)
+    // An issue whose outcome is unknown cannot be bound to any listed row (the
+    // id is server-generated). It is resolved only when the SERVER's clock (the
+    // API's Date header) is past the request's own requested expiry, which the
+    // issue RPC enforces: anything it made is then expired and inert.
+    if (!Number.isFinite(ls.serverNow)) return ambiguous('server_time_unavailable')
     const pending = stages.filter(r => PENDING.has(r.status))
-    const unresolved = pending.filter(r => !matches(r).length && !(deps.now() > Date.parse(r.requested_expires_at)))
-    const pendingIds = pending.flatMap(r => matches(r).map(g => g.id))
+    const unresolved = pending.filter(r => !(ls.serverNow > Date.parse(r.requested_expires_at)))
     const targets = ls.json.grants.filter(g => g && !g.revoked_at).map(g => g.id)
     for (const id of targets) {
       try { await api.revoke(session.token, deal.contract_id, id) } catch { /* the readback decides */ }
@@ -419,7 +446,7 @@ export async function revokeAll({ dir, deps }) {
     const after = await api.list(session.token, deal.contract_id)
     const rows = after.status === 200 && Array.isArray(after.json?.grants) ? after.json.grants : null
     const isRevoked = id => Boolean(rows?.find(g => g?.id === id)?.revoked_at)
-    const unrevoked = [...new Set([...targets, ...known, ...pendingIds])].filter(id => !isRevoked(id))
+    const unrevoked = [...new Set([...targets, ...known])].filter(id => !isRevoked(id))
     const contained = rows !== null && after.json?.live_count === 0 && unrevoked.length === 0 && unresolved.length === 0
     try {
       save({ ...state, recovery_required: !contained, recovery: { at: new Date(deps.now()).toISOString(), targets, known, unrevoked,
@@ -427,7 +454,7 @@ export async function revokeAll({ dir, deps }) {
     } catch { return ambiguous('state_write_failed') }
     if (unresolved.length) return ambiguous(`issue_outcome_unresolved:${unresolved.map(r => r.stage).join(',')}`)
     if (!contained) return ambiguous(`grants_not_confirmed_revoked:${unrevoked.join(',') || 'live_count'}`)
-    return { ok: true, revoked: targets, confirmed_revoked: [...new Set([...targets, ...known, ...pendingIds])], live_count: 0 }
+    return { ok: true, revoked: targets, confirmed_revoked: [...new Set([...targets, ...known])], live_count: 0 }
   } catch (e) {
     throw asAmbiguous(e, 'revoke_all_outcome_unknown')
   } finally {
@@ -437,26 +464,40 @@ export async function revokeAll({ dir, deps }) {
 
 /**
  * After sign-out: the handed-over refresh token must be refused with GoTrue's
- * session-gone answer (SESSION_GONE_CODES). Any other refusal (an API-key or
- * gateway error) is unresolved, not containment. Serialized with the stages.
+ * session-gone answer (SESSION_GONE_CODES). Any other refusal is unresolved.
+ * If an earlier refresh left its outcome unknown (REFRESH_MARKER), the file may
+ * hold a consumed token whose successor is live, so a gone-answer proves
+ * nothing alone: containment then also needs Kenji's attestation that he signed
+ * the account out of ALL sessions (`--attest signed-out-everywhere`).
  */
-export async function sessionCheck({ dir, deps }) {
+export async function sessionCheck({ dir, deps, attest }) {
   assertRunDir(dir)
   const release = acquireLock(dir)
   try {
+    const marker = path.join(dir, REFRESH_MARKER)
+    const priorUnknown = existsSync(marker)
+    if (priorUnknown && attest !== ATTEST_SIGNED_OUT_EVERYWHERE) return ambiguous('session_rotation_unresolved:attest_signed_out_everywhere')
     const token = await loadOwnerKey(path.join(dir, KEY_FILE)).catch(() => fail(`missing:${KEY_FILE}`))
+    if (!priorUnknown) writeNew(marker, { at: new Date().toISOString() }, REFRESH_MARKER)
     let r
+    let body
     try {
       r = await deps.fetchImpl(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`, {
         method: 'POST', headers: { apikey: deps.pub, 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: token }),
       })
+      body = await r.json().catch(() => null)
     } catch { return ambiguous('session_check_outcome_unknown') }
-    const body = await r.json().catch(() => null)
-    if (r.status === 400 && SESSION_GONE_CODES.includes(body?.error_code)) return { ok: true, session: 'contained' }
+    if (r.status === 400 && SESSION_GONE_CODES.includes(body?.error_code)) {
+      rmSync(marker)
+      return { ok: true, session: 'contained', ...(priorUnknown ? { attested: ATTEST_SIGNED_OUT_EVERYWHERE } : {}) }
+    }
     if (r.status === 200) {
-      // Still live, and this refresh consumed the stored token: keep the rotated
-      // one so the file names the live credential, then refuse.
-      if (body?.refresh_token) await writeCredentialFile(path.join(dir, KEY_FILE), { refresh_token: body.refresh_token, rotated_at: new Date().toISOString() })
+      // Still live, and this refresh consumed the stored token: the rotation must be saved and verified.
+      if (typeof body?.refresh_token !== 'string' || !REFRESH_TOKEN.test(body.refresh_token) || body.refresh_token === token) return ambiguous('session_rotation_unknown')
+      try {
+        await writeCredentialFile(path.join(dir, KEY_FILE), { refresh_token: body.refresh_token, rotated_at: new Date().toISOString() })
+      } catch { return ambiguous('session_rotation_not_saved') }
+      rmSync(marker)
       return fail('session_still_live')
     }
     return ambiguous(`session_check_unresolved:${r.status}`)
@@ -471,7 +512,7 @@ function parseArgs(argv) {
   const opts = {}
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]
-    if (!['--run-dir', '--project-ref', '--contract', '--counterpart-email'].includes(k) || rest[i + 1] === undefined) fail(`bad_argument:${k ?? ''}`)
+    if (!['--run-dir', '--project-ref', '--contract', '--counterpart-email', '--attest'].includes(k) || rest[i + 1] === undefined) fail(`bad_argument:${k ?? ''}`)
     opts[k.slice(2)] = rest[i + 1]
   }
   return { op, opts }
@@ -492,7 +533,7 @@ export async function main({ argv = process.argv.slice(2), env = process.env, de
     else if (op === 'stage-pub') result = await stagePub({ dir, fetchImpl: appFetch ?? pinFetch(globalThis.fetch, APPROVED_APP) })
     else if (STAGES.includes(op)) result = await runStage({ dir, stage: op, deps: await deps(dir) })
     else if (op === 'revoke-all') result = await revokeAll({ dir, deps: await deps(dir) })
-    else if (op === 'session-check') result = await sessionCheck({ dir, deps: await deps(dir) })
+    else if (op === 'session-check') result = await sessionCheck({ dir, deps: await deps(dir), attest: opts.attest })
     else fail(`unknown_operation:${op ?? ''}`)
     out(JSON.stringify({ target: 'production', op, ...result }))
     exit(0)
