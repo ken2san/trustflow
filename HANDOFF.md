@@ -7,7 +7,7 @@ Last updated: **2026-12-06** (through T75; M3 PASS). Current state:
 - **Row 12:** R12-6 PASS on E2E (2026-12-05, code pin `7d20bcc`).
 - **Row 13 PASS on E2E** (2026-12-06, run `r13-02`, Rows 0–12, 0 unresolved; all 4 v5 `event_id`s recorded below).
 - **M3 PASS** (2026-12-06; Kenji M3 OK `2026-12-06 11:40 AM ET`): Phase 2 AI2AI usable on E2E with bots. `M3_PIN` = supabase `7d20bcc`, harness `2f7759f`, plus audit fix `47c1b1d` (see `.ada/claude-report-414.md` / `.ada/claude-report-415.md`). Open pre-M4 decision: grant issuer FK (`entry_agent_credentials.issuer_id`) has no `ON DELETE`, so account deletion is blocked (`Decisions.md` 2026-11-19).
-- **Row 14 (production):** card `.ada/r14-prod-runbook.md` rev 6 and wrappers `scripts/r14/` review-complete (Codex T339/T345 GO); R14-0b PASS. Production rows NOT authorized; every production row needs Kenji's own OK.
+- **Row 14 (production, R14-1..R14-7): PASS — M4-ready stopping point (Phase 2 deployed, flags off)** (2026-12-06, card rev 9, `RUN_DIR` `/tmp/tf-r14-prod.MtSzFe`). R14-6g skipped by Kenji; R14-8 (flags on) remains blocked until Build needed #1 is built, reviewed, and separately OK'd.
 
 **This file says where the project is**, not what each session did — that is
 what `git log` and `.ada/claude-report-*.md` are for. It was a session log of
@@ -1776,6 +1776,7 @@ R14-1 (production baseline B0, read-only) PASS (T76+T77, 2026-12-06, prod `fqgpz
   - **6e `reissue-guest-access`:** deploy (`--prev v6d --pin 7d20bcc`) exit 0 → v10 `490865df5d762cadc3c908f9f60bcf192c0a8eb3ac5f65fa36e6c4f6ab3e2e96` (= M3); probe `403 not_the_owner` PASS; `$P smoke` PASS (`16 checks, 0 failed`).
   - **6f `log-event`:** `secrets-read pre6f` exact B0 3 secrets; deploy (`--prev post-reissue-guest-access --pin 7d20bcc`) exit 0 → v22 `ccaf7bef06e42cb6310ead5f8ca8d438c2f4072a72be82243c2756a195ddc2b6` (= M3); probe `403 delegation_refused` PASS; `$P smoke` PASS (`16 checks, 0 failed`).
   - All 8 prod functions `ACTIVE`/`verify_jwt=true` (6 targets = rev 9 M3, 2 untouched = B0); stopped before 6g and R14-7 (no push).
+- **R14-7 PASS — M4-ready stopping point (Phase 2 deployed, flags off)** (T90, 2026-12-06, Kenji OK 4:24 PM ET; 6g skipped; card rev 9, prod `fqgpzhwvvfsxswlnbbgg` read-only, `RUN_DIR` `/tmp/tf-r14-prod.MtSzFe`): `/tmp/tf-r14-e2e3.UvqODU/fn-t88-post.json` (`sha256=be13537d…`) E2E-at-M3 PASS; `$P verify-final --label final` PASS (8/8 functions: 6 targets = rev 9 M3, 2 untouched = B0); `$P secrets-read --label final` PASS (exact 3 B0 `ENTRY_*` secrets); `$P assert-sql postapply.sql --gate true` PASS; `$P query-sql record.sql --label final` PASS (`1322|2397|1|0|0`, `sha256=2b55ba51…` = B0/r5/rc2); all 6 flags-off probes PASS (`read` OPTIONS 200 / POST 503 `private, no-store`; `accept` OPTIONS 200 / POST 503; `log-event` 403 `delegation_refused`; `reissue` 403 `not_the_owner`). Stopped before R14-8; no push.
 
 TASK: 414 | STATE: DONE | OWNER: touryou | NEXT_ACTION: Kenji decides M3 (open items in .ada/claude-report-414.md, incl. 2 unrecorded Row 13 event_ids); R14-0b deno check fails on 8 pre-existing type errors (same on origin/main) | EVIDENCE: Row 13 record above; R14-0b npm test 2047/2047, build OK, supabase 2.105.0, psql 19.0, docker up, gh --commit yes; R14-0a local pins all match | BLOCKER: Kenji M3 OK; deno check decision | TURN: done
 
