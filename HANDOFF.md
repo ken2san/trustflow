@@ -1,19 +1,13 @@
 Handoff format: see Obsidian ops note "Handoff共通書式 v1" (canonical).
 # HANDOFF
 
-Last updated: **2026-12-05** (through T400/T299). Current state:
+Last updated: **2026-12-06** (through T414). Current state:
 - **M2 is MET** (2026-12-04). **Row 10 is complete on production** (E4 live; 8b PASS). Rollback target (flagless) `dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`, only with Kenji's OK.
-- **Row 11 (counterpart one-shot accept): release NO-GO.**
-  - **Local status:** R11-1..R11-6 done locally, unpushed (local commits ahead of origin; local HEAD at this check: `39a1a9e`).
-  - **Hosted E2E normal acceptance PASS once** (2026-12-05, `r11-6-normal-02`): one ordinary acceptance, offline receipt VERIFIED, then the gate was closed, the flag removed and the grant revoked (readback vs `B2`).
-  - **Positive log audit PASS within the runner window only** (`scope=supplied_window_only`, sources 4/4, `anchor=unverified_window_match`, join verified, findings none).
-  - **Wider fixture-window privacy scan PASS** (Dec 5, 13:04 ET, as recorded below); limited to the supplied window, not hosted R3 or run-bound 201 evidence.
-  - **Local T400/T299 review GO** at `965c971`; hosted evidence remains unverified.
-  - **Remaining for sign-off** (see `.ada/row11-signoff-gaps.md`):
-    - hosted evidence of a run-bound 201;
-    - **formal R3** as defined in `docs/plans/row11-r11-6-e2e.md` §10c, which is not waived and not substituted by the runner-window check;
-    - cleanup of the earlier fixtures (rerun-01, Run 1).
-- **Row 12:** prep note only (`.ada/agy-row12-prep-note.md`); implementation waits for Row 11 sign-off.
+- **Row 11 (counterpart one-shot accept): GO on E2E** — Kenji sign-off 2026-12-05 9:36 PM ET. Formal R3, run-bound 201 and the wide window are CLOSED (`.ada/row11-signoff-gaps.md`). Production has **not** received Row 11; it ships with Row 14.
+- **Row 12:** R12-6 PASS on E2E (2026-12-05, code pin `7d20bcc`).
+- **Row 13 PASS on E2E** (2026-12-06, run `r13-02`, Rows 0–12, 0 unresolved). Details in the Row 13 record below.
+- **M3: awaiting Kenji's OK** (R14-0a). Open record/security items are in `.ada/claude-report-414.md`.
+- **Row 14 (production):** card `.ada/r14-prod-runbook.md` rev 5 and wrappers `scripts/r14/` review-complete (Codex T339 GO). NOT authorized; every production row needs Kenji's own OK.
 
 **This file says where the project is**, not what each session did — that is
 what `git log` and `.ada/claude-report-*.md` are for. It was a session log of
@@ -1743,3 +1737,7 @@ TASK: 343 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped GO in .ada
 TASK: 413 | STATE: DONE | OWNER: touryou | NEXT_ACTION: 棟梁 sends Row 12 to agy; Row 11 PASS evidence at /tmp/tf-r13-02.qcAeDL/admin/r13-log-audit-result.txt | EVIDENCE: Codex T343 GO (after T340-T342 NO-GO rounds); commits ebb774c b81a53a d087988 47c1b1d; offline re-judge of r13-02 capture: logs: PASS (sources=4/4, truncated=false, run_correlated=partial, joins=17/38 (required=17, unverifiable=21), findings=none); capture unchanged; .ada/claude-report-413.md | BLOCKER: none | TURN: done
 Row 13 r13-02 T73 PASS Row 12 final readback (2026-12-06, E2E yqjtawffpesplqyurlpj, HEAD 833b927, RUN_DIR /tmp/tf-r13-02.qcAeDL, contract 465e4fd6-32d9-4a5c-aa44-0df1c62a54de): Row 11 logs PASS (4/4 sources, 17/17 required joins, findings=none); Q1 63/20261211140000; Q2 gate_open=false, ticket_count=0, 4 Row 12 RPCs; Q3 B1+1/+4/+4 with other_contracts/events/grants fps byte-equal to B1; Q4 4/4 grants revoked (0 live), 4 v5 events, guest_cols_null=true; Secrets 7/7 equal to B1, 0 ENTRY_*; Functions 8/8 ACTIVE, verify_jwt=true, exact B1 ezbr_sha256; 0 UNRESOLVED. RUN_DIR preserved for Kenji deletion.
 Row 13 r13-02 COMPLETE (T74, 2026-12-06 11:13 AM ET, E2E yqjtawffpesplqyurlpj, contract 465e4fd6-32d9-4a5c-aa44-0df1c62a54de): Rows 0-12 all PASS (0 UNRESOLVED); RUN_DIR /tmp/tf-r13-02.qcAeDL deleted by agy on 2026-12-06 11:13 AM ET under Kenji's 11:09 AM ET delegation OK and verified absent (r13-01 dir untouched).
+
+Row 13 PASS (2026-12-06, E2E yqjtawffpesplqyurlpj, run_id r13-02, Rows 0–12 PASS, 0 unresolved, RUN_DIR deleted; T74 e3dd2a3). Code pin 7d20bcc (supabase/ unchanged). contract_id 465e4fd6-32d9-4a5c-aa44-0df1c62a54de. grant_ids: cp_accept ee5992d5-826c-47ae-8fcf-946a5ca14b16, owner 7b6c025b-caec-496b-94ff-08e618b5481c, cp_post 8400afde-4b68-4000-a64d-58a9040379b3, cp_short 2570de56-ee43-4689-bb06-fb7c0190a763 (all revoked/expired at containment). event_ids: dod.consent_recorded (counterpart accept, Row 4) 48edfd91-397c-435a-8c37-4d8d9891ec48; performance.asserted (owner, Row 6) 794dfac5-6a80-4314-b770-2a5d8e2bebc6; performance.accepted (Row 7a) and payment.reported (Row 7b): NOT RECORDED in any report or commit (agy T71 recorded only the count, 4 v5 events; RUN_DIR deleted), recoverable read-only from E2E by contract_id + type with an OK. Row 11 audit (offline re-judge of the retained capture, Codex T343 GO, T413): logs: PASS (sources=4/4 [edge_logs,function_edge_logs,function_logs,postgres_logs], truncated=false, window=[2026-12-06T14:41:33.000Z..2026-12-06T15:28:35.000Z], run_correlated=partial, joins=17/38 (required=17, unverifiable=21), findings=none). M3 not yet declared: needs Kenji's OK.
+
+TASK: 414 | STATE: DONE | OWNER: touryou | NEXT_ACTION: Kenji decides M3 (open items in .ada/claude-report-414.md, incl. 2 unrecorded Row 13 event_ids); R14-0b deno check fails on 8 pre-existing type errors (same on origin/main) | EVIDENCE: Row 13 record above; R14-0b npm test 2047/2047, build OK, supabase 2.105.0, psql 19.0, docker up, gh --commit yes; R14-0a local pins all match | BLOCKER: Kenji M3 OK; deno check decision | TURN: done
