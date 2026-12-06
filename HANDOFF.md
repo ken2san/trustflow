@@ -1799,3 +1799,17 @@ TASK: 350 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Bind R14-7 to the appro
 
 TASK: 351 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped GO in .ada/codex-report-351.md | EVIDENCE: Post-T88 SHA-256 and both jq outcomes verified offline | BLOCKER: none for scoped review | TURN: 2/n
 TASK: 421 | STATE: DONE | OWNER: touryou | NEXT_ACTION: R14-6d verification-only re-run on prod (fn-read v6d + predicate + flag-off probes), then 6e/6f, under Kenji's own OK | EVIDENCE: agy T88 PASS; card rev 9 re-pins delegated-counterpart-accept M3 to 229eaeea (pin build verified on E2E, T87/T88), R14-7 bound to fn-t88-post.json (sha256 be13537d...), validate-invite-token identical-closure exception recorded; Codex T350 NO-GO -> T351 GO; .ada/claude-report-421.md | BLOCKER: Kenji OK for 6d verification | TURN: done
+
+TASK: 352 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Address the production smoke containment findings | EVIDENCE: .ada/codex-report-352.md; 56/56 offline | BLOCKER: Write ambiguity, grant reconciliation and session containment | TURN: 1/n
+
+TASK: 353 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Close authoritative containment and session binding gaps | EVIDENCE: .ada/codex-report-353.md; 67/67 offline | BLOCKER: Unknown issuance, stale state under lock and unqualified session refusal | TURN: 2/n
+
+TASK: 354 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Close the remaining issuance and session evidence gaps | EVIDENCE: .ada/codex-report-354.md; 70/70 offline | BLOCKER: Non-authoritative issue attribution and uncertain token rotation | TURN: 3/n
+
+TASK: 355 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Make revocation independent of time evidence and tighten expiry closeout | EVIDENCE: .ada/codex-report-355.md; 70/70 offline | BLOCKER: Missing Date skips revocation; expiry is not independently established | TURN: 4/n
+
+TASK: 356 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Correct append-specific unresolved readback in the card | EVIDENCE: .ada/codex-report-356.md; 70/70 offline | BLOCKER: The card incorrectly promises 503 for the synthetic append probe | TURN: 5/n
+
+TASK: 357 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped verdict in .ada/codex-report-357.md | EVIDENCE: Append-specific readback verified statically | BLOCKER: none for scoped review | TURN: 6/n
+
+TASK: 422 | STATE: DONE | OWNER: Claude | NEXT_ACTION: R14-8 per flag under Kenji's OK (K1–K4, accept → read → append, K5) | EVIDENCE: phase2-smoke.mjs a2b1d90 (sha256 c86acdf0…); 29/29 smoke tests, npm test 2081/2081; Codex T352–T356 NO-GO → T357 GO; card rev 10; .ada/claude-report-422.md | BLOCKER: Kenji OK per flag | TURN: done
