@@ -62,11 +62,14 @@ const MID = { cp_accept: 0.5, owner: 5.5, phase2a: 7.5, phase2b: 10, export: 12.
 const MARK = { cp_accept_canary: UA.canary, cp_accept_accept: UA.accept, owner_agent: UA.ownerAgent, owner: UA.owner, phase2a: UA.p7a, phase2b: UA.p7b, export: UA.export, revoke: UA.revoke, teardown: UA.teardown }
 let seq = 0
 const edge = (route, status, ua, minute, extra = {}) => ({ id: `r${++seq}`, timestamp: T(minute), source: 'function_edge_logs', event_message: `POST | ${status} | /functions/v1/${route}`,
-  log_attributes: { 'request.pathname': `/functions/v1/${route}`, 'response.status_code': String(status), 'request.headers.user_agent': ua, execution_id: `exec-${seq}` }, ...extra })
+  log_attributes: { 'request.pathname': `/functions/v1/${route}`, 'response.status_code': String(status), 'request.headers.user_agent': ua, execution_id: `exec-${seq}`,
+    function_id: `fn-${route}` }, ...extra })
 const labelOf = m => m.step === 'cp_accept' ? `cp_accept_${m.field === 'canary_user_agent' ? 'canary' : 'accept'}`
   : m.field === 'agent_user_agent' ? 'owner_agent' : m.step
 const routeKey = e => `${e.log_attributes['request.pathname'].split('/').pop()} ${e.log_attributes['response.status_code']}`
-const fnLog = (e, text) => ({ id: `f-${e.id}`, timestamp: e.timestamp, event_message: text, log_attributes: { execution_id: e.log_attributes.execution_id } })
+const fnLog = (e, text) => ({ id: `f-${e.id}`, timestamp: e.timestamp, event_message: text,
+  log_attributes: { execution_id: e.log_attributes.execution_id, function_id: e.log_attributes.function_id } })
+const routeOf = e => e.log_attributes['request.pathname'].split('/').pop()
 /**
  * The exact rows each marked step produces. Every 403 refusal (JOIN_REQUIRED)
  * has its handler's refusal line under the same execution id; other rows have
@@ -84,8 +87,8 @@ function cleanRows({ joinAll = false } = {}) {
   const fl = []
   for (const e of fe) {
     const field = JOIN_REQUIRED[routeKey(e)]
-    if (field) fl.push(fnLog(e, `{"fn":"x","${field}":"refused","contract_id":"${CONTRACT}","credential_id":"${G.cp_post}"}`))
-    else if (joinAll) fl.push(fnLog(e, `{"fn":"x","contract_id":"${CONTRACT}"}`))
+    if (field) fl.push(fnLog(e, JSON.stringify({ fn: routeOf(e), [field]: 'refused', contract_id: CONTRACT, credential_id: G.cp_post })))
+    else if (joinAll) fl.push(fnLog(e, JSON.stringify({ fn: routeOf(e), contract_id: CONTRACT })))
   }
   return {
     edge_logs: [{ id: 'e1', timestamp: T(3), event_message: 'POST /functions/v1/log-event' }],
@@ -201,10 +204,55 @@ describe('r13 log audit — scan', () => {
     expect(r2.ok).toBe(false)
     expect(r2.findings).toContain('join_missing:phase2a')
 
+    // The key spelled somewhere is not a record: unstructured text, a nested string, another handler's fn.
+    const textOnly = [
+      ['unstructured text', l => { l.event_message = `refusal: ${l.event_message}` }],
+      ['nested inside a string', l => { l.event_message = JSON.stringify({ msg: l.event_message }) }],
+      ['another handler', l => { const r = JSON.parse(l.event_message); r.fn = 'delegated-owner-read'; l.event_message = JSON.stringify(r) }],
+      ['an empty reason', l => { const r = JSON.parse(l.event_message); for (const k of Object.keys(r)) if (k.endsWith('_refusal')) r[k] = ''; l.event_message = JSON.stringify(r) }],
+      ['a foreign grant', l => { const r = JSON.parse(l.event_message); r.credential_id = 'not-a-run-grant'; l.event_message = JSON.stringify(r) }],
+    ]
+    for (const [name, mutate] of textOnly) {
+      const rows = cleanRows()
+      mutate(refusalLogOf(rows, UA.p7b))
+      const r = run(rows)
+      expect(r.ok, name).toBe(false)
+      expect(r.findings, name).toContain('join_missing:phase2b')
+    }
+
     const noExec = cleanRows()
     const canary = markedRows(noExec, UA.canary)[0]
     noExec.function_logs = noExec.function_logs.filter(l => l.log_attributes.execution_id !== canary.log_attributes.execution_id)
     expect(run(noExec).findings).toContain('join_missing:cp_accept_canary')
+  })
+
+  it('a refusal record must come from the same function, be the only one, and serve only its own request', () => {
+    const { corr, needles } = setup()
+    const run = rows => auditR13Logs({ logs: bundle(rows), corr, needles, nowMs: NOW })
+
+    const foreignFn = cleanRows()
+    refusalLogOf(foreignFn, UA.revoke).log_attributes.function_id = 'fn-other'
+    const r1 = run(foreignFn)
+    expect(r1.ok).toBe(false)
+    expect(r1.findings).toEqual(expect.arrayContaining(['join_conflict:revoke', 'join_missing:revoke']))
+
+    const noEdgeFn = cleanRows()
+    delete markedRows(noEdgeFn, UA.revoke).find(e => e.log_attributes['response.status_code'] === '403').log_attributes.function_id
+    expect(run(noEdgeFn).findings).toContain('join_missing:revoke')
+
+    const twice = cleanRows()
+    twice.function_logs.push({ ...refusalLogOf(twice, UA.revoke), id: 'dup' })
+    expect(run(twice).findings).toContain('join_ambiguous:revoke')
+
+    // Two marked requests sharing one execution id: one record cannot answer both.
+    const reused = cleanRows()
+    const [a, b] = markedRows(reused, UA.revoke).filter(e => routeKey(e) === 'log-event 403')
+    reused.function_logs = reused.function_logs.filter(l => l.log_attributes.execution_id !== b.log_attributes.execution_id)
+    b.log_attributes.execution_id = a.log_attributes.execution_id
+    const r4 = run(reused)
+    expect(r4.ok).toBe(false)
+    expect(r4.findings).toEqual(expect.arrayContaining(['anchor_execution_reused:revoke', 'join_missing:revoke']))
+    expect(r4.anchors.revoke.joined).toBe(3)
   })
 
   it('unrelated unmarked traffic in the owner window does not satisfy the owner agent leg', () => {

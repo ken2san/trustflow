@@ -43,8 +43,11 @@
 //               execution id; function_logs rows joined by execution id must
 //               not name another contract or a grant outside the run. A
 //               (route, status) whose handler always logs (JOIN_REQUIRED:
-//               the 403 refusals) must have an affirmative join, a refusal
-//               line under that execution id, or the audit fails. Any other
+//               the 403 refusals) must have an affirmative join: exactly one
+//               parsed refusal record of that route's handler, from the same
+//               function id, under an execution id no other marked request
+//               uses, naming the run's contract and a run grant (or none),
+//               or the audit fails. Any other
 //               row without a function log is `unverifiable`: reported and
 //               counted, never counted as joined;
 //   privacy     no captured row in any source holds any of the four grant
@@ -315,13 +318,16 @@ const UUID_FIELDS = /\\*"(contract_id|credential_id)\\*"\s*:\s*\\*"([0-9a-f]{8}-
 /**
  * Bind each step to structured request evidence: its marker on exactly the
  * expected (route, status) rows in its own window, each with an execution id;
- * function_logs rows joined by execution id must not name another contract or
- * a grant outside the run; a JOIN_REQUIRED row must join to its refusal line.
+ * function_logs rows joined by execution id must come from the same function and
+ * not name another contract or a grant outside the run; a JOIN_REQUIRED row
+ * must join to exactly one structured refusal record of its handler; an
+ * execution id shared by two marked requests binds neither.
  * Rows carrying no run marker bind nothing. Returns per leg
  * { rows, joined, required, unverifiable, bound }.
  */
 function bindAnchors({ rows, sourcesChecked, corr, add }) {
   const edge = sourcesChecked.includes('function_edge_logs') ? rows.function_edge_logs : []
+  const allMarkers = new Set(corr.markers.map(m => m.marker))
   const fnLogs = sourcesChecked.includes('function_logs') ? rows.function_logs : []
   const parsed = []
   for (const e of edge) {
@@ -331,16 +337,29 @@ function bindAnchors({ rows, sourcesChecked, corr, add }) {
     const route = f.pathname.present && !f.pathname.conflict ? ROUTE_RE.exec(f.pathname.value)?.[1] ?? null : null
     const status = f.status.present && !f.status.conflict ? f.status.value : null
     const exec = f.exec.present && !f.exec.conflict && EXEC_ID_RE.test(f.exec.value) ? f.exec.value : null
-    parsed.push({ t: tsMs(e), ua, route, status, exec, conflict: ua.conflict || f.pathname.conflict || f.status.conflict || f.exec.conflict })
+    const fnId = f.fnId.present && !f.fnId.conflict ? f.fnId.value : null
+    parsed.push({ t: tsMs(e), ua, route, status, exec, fnId,
+      conflict: ua.conflict || f.pathname.conflict || f.status.conflict || f.exec.conflict || f.fnId.conflict })
   }
   const runGrants = new Set([...Object.values(corr.grants), '00000000-0000-4000-8000-000000000000'])
+  // function_logs by execution id: the row's function id and, when its message
+  // is one JSON object (what the handlers log), that parsed record.
   const execIndex = new Map()
   for (const e of fnLogs) {
-    const exec = e && typeof e === 'object' ? rowFields(e).exec : null
-    if (!exec?.present || exec.conflict) continue
-    if (!execIndex.has(exec.value)) execIndex.set(exec.value, [])
-    execIndex.get(exec.value).push(JSON.stringify(e))
+    if (!e || typeof e !== 'object') continue
+    const f = rowFields(e)
+    if (!f.exec.present || f.exec.conflict) continue
+    let record = null
+    try {
+      const v = typeof e.event_message === 'string' ? JSON.parse(e.event_message.trim()) : null
+      if (v && typeof v === 'object' && !Array.isArray(v)) record = v
+    } catch { /* not a structured record */ }
+    if (!execIndex.has(f.exec.value)) execIndex.set(f.exec.value, [])
+    execIndex.get(f.exec.value).push({ fnId: f.fnId.present && !f.fnId.conflict ? f.fnId.value : null, fnIdConflict: f.fnId.conflict, record, raw: JSON.stringify(e) })
   }
+  // One execution id serves one marked request: reuse binds nothing.
+  const execUse = new Map()
+  for (const p of parsed) if (p.exec && allMarkers.has(p.ua.value)) execUse.set(p.exec, (execUse.get(p.exec) ?? 0) + 1)
   const result = {}
   for (const m of corr.markers) {
     const label = m.field === 'accept_user_agent' ? `${m.step}_accept` : m.field === 'canary_user_agent' && m.step === 'cp_accept' ? `${m.step}_canary`
@@ -349,6 +368,7 @@ function bindAnchors({ rows, sourcesChecked, corr, add }) {
     if (hits.some(p => p.conflict || p.route === null || p.status === null)) add(`anchor_conflict:${label}`)
     if (hits.some(p => !Number.isFinite(p.t) || p.t < m.fromMs || p.t > m.toMs)) add(`anchor_outside_step:${label}`)
     if (hits.some(p => p.exec === null)) add(`anchor_without_execution:${label}`)
+    if (hits.some(p => p.exec && execUse.get(p.exec) > 1)) add(`anchor_execution_reused:${label}`)
     const got = {}
     for (const p of hits) { const k = `${p.route} ${p.status}`; got[k] = (got[k] ?? 0) + 1 }
     const want = m.expect
@@ -358,17 +378,24 @@ function bindAnchors({ rows, sourcesChecked, corr, add }) {
     let required = 0
     let unverifiable = 0
     for (const p of hits) {
-      const lines = p.exec ? execIndex.get(p.exec) ?? [] : []
+      const lines = p.exec && execUse.get(p.exec) === 1 ? execIndex.get(p.exec) ?? [] : []
+      // A function log under this execution id from another function is foreign evidence.
+      if (lines.some(l => l.fnIdConflict || (l.fnId !== null && l.fnId !== p.fnId))) add(`join_conflict:${label}`)
+      const own = p.fnId === null ? [] : lines.filter(l => l.fnId === p.fnId)
       const needField = JOIN_REQUIRED[`${p.route} ${p.status}`]
       if (needField) {
         required += 1
-        const key = new RegExp(`\\\\*"${needField}\\\\*"\\s*:`)
-        if (lines.some(line => key.test(line))) joined += 1
-        else add(`join_missing:${label}`)
-      } else if (lines.length) joined += 1
+        // Exactly one structured refusal record of this route's handler, from the same function.
+        const refusals = own.filter(l => l.record?.fn === p.route && typeof l.record[needField] === 'string' && l.record[needField] !== '')
+        const r = refusals.length === 1 ? refusals[0].record : null
+        const contractOk = r && (r.contract_id === corr.contractId || (r.contract_id === null && p.route === 'delegated-counterpart-accept'))
+        const credentialOk = r && (r.credential_id === null || (typeof r.credential_id === 'string' && runGrants.has(r.credential_id.toLowerCase())))
+        if (contractOk && credentialOk) joined += 1
+        else add(refusals.length > 1 ? `join_ambiguous:${label}` : `join_missing:${label}`)
+      } else if (own.length) joined += 1
       else unverifiable += 1
       for (const line of lines) {
-        for (const [, field, id] of line.matchAll(UUID_FIELDS)) {
+        for (const [, field, id] of line.raw.matchAll(UUID_FIELDS)) {
           const v = id.toLowerCase()
           if ((field.toLowerCase() === 'contract_id' && v !== corr.contractId && m.step !== 'teardown')
             || (field.toLowerCase() === 'credential_id' && !runGrants.has(v))) add(`join_conflict:${label}`)
