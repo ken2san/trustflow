@@ -37,7 +37,10 @@ function delegatedSource(routeFile) {
   expect(start, 'delegatedAppend').toBeGreaterThan(-1)
   expect(end, 'legacy path marker').toBeGreaterThan(start)
   // The guest RPC helper sits in that span but is only called on the guest path.
+  // Since Row 12 the grant checks (e.g. authority_is_server_derived) live in the
+  // shared dispatch that span calls, so that dispatch counts as the route too.
   return src.slice(start, end).replace(/const guestRpcUnavailable = [\s\S]*?\n {2}\}\n/, '')
+    + read('supabase/functions/_shared/delegatedCounterpartAppendHandler.ts')
 }
 
 // The (error, status) pairs a route's own source can answer: literal
