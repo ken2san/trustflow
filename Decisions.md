@@ -1,6 +1,6 @@
 # TrustFlow — Architecture Decisions
 
-_Last updated: 2026-12-05_
+_Last updated: 2026-12-06_
 
 > This file records significant design decisions and the reasoning behind them.
 > AI agents must read this before proposing changes to established patterns.
@@ -14,6 +14,14 @@ _Last updated: 2026-12-05_
 ---
 
 ## Current scope
+
+### [2026-12-06] — Grant issuer FK: account deletion stays blocked while the account has issued a grant (kept as is)
+
+**Decision, by the owner** (Kenji, 2026-12-06, quote: 「削除の件はこのままでええ」; relayed via 棟梁 in `.ada/claude-task422-prompt.md`). This closes the open risk recorded on 2026-11-19 ("Account deletion blocked by the grant issuer FK"). That risk was raised again as an open pre-M4 decision in `.ada/claude-report-414.md` item 5 and HANDOFF's M3 record.
+
+- **Kept as is:** `entry_agent_credentials.issuer_id` keeps its reference to `auth.users` with **no `ON DELETE`**. So an account that has issued any grant (owner or counterpart, revoked or expired included) cannot be deleted while that grant row exists.
+- **Why it is consistent:** it follows from the 2026-11-19 decision (b), "grant evidence survives": a grant's issuer account, kind, deal, scopes and times are never rewritten or deleted. No migration, no code change.
+- **Consequence, stated rather than softened:** Phase 2 adds counterpart-issued grants on production, so more accounts fall under this. An account-deletion request for such an account cannot be served by a plain delete; it would need a separate, reviewed procedure if one is ever required. That is not built and not planned now.
 
 ### [2026-12-05] — Row 12: counterpart delegated read/append/revoke & guest evidence decisions (OD-1..OD-6)
 
@@ -161,7 +169,7 @@ _Last updated: 2026-12-05_
 **Decision, by the owner** (Kenji, 2026-11-19 09:59 ET, "全体のOKは出す"; Task 146). `docs/minimum-usable-design.md`, with C1–C3, C5 and (a)–(c), is **confirmed**. `docs/schedule.md` baseline rev 3 (M1 2026-12-04) is the baseline for measuring delay. **Execution is authorized in schedule order.** Row 0 (design/security cross-review) starts 2026-11-19. The held step-2 code is reworked per the design in row 1, not before. Each production release still needs Kenji's separate OK. Payment stays parked. The first deal runs as a bot simulation.
 
 **Still OPEN, not decided by this sign-off** (from `.ada/claude-report-145.md`):
-- **Account deletion blocked by the grant issuer FK.** `entry_agent_credentials.issuer_id` references `auth.users` with no `ON DELETE`, so an issuer's account cannot be deleted while a grant exists. The (b) delete rule covers drafts only.
+- **Account deletion blocked by the grant issuer FK.** `entry_agent_credentials.issuer_id` references `auth.users` with no `ON DELETE`, so an issuer's account cannot be deleted while a grant exists. The (b) delete rule covers drafts only. **Decided 2026-12-06: kept as is** (Kenji; see the 2026-12-06 entry).
 - **Pre-acceptance delegated events have no accepted snapshot.** A delegated v5 event written on a draft before acceptance binds who wrote it, but not the terms at that moment. (a) = later leaves this gap open.
 
 ### [2026-11-19] — Grant evidence is kept and blocks draft deletion; v5 preimage is fixed; creation snapshot deferred
