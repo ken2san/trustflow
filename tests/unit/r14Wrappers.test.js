@@ -1,0 +1,418 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import {
+  AMBIGUOUS, E2E, MIGRATIONS, PROD, R14Error, ROLLBACK_SOURCE, assertSql, deploy, dryRunList, fnRead, guardCommand,
+  main, makeContext, migrate, push, querySql, refuseForeignTarget, rollback, secretsRead, smoke,
+} from '../../scripts/r14/lib.mjs'
+import { operations as prodOps } from '../../scripts/r14/prod-release.mjs'
+import { operations as e2eOps } from '../../scripts/r14/e2e-rehearsal.mjs'
+
+const PW = 'pw-must-never-leak-0123'
+const PIN = 'a'.repeat(40)
+const SHA = 'b'.repeat(40)
+const BASE = 'c'.repeat(40)
+const H = n => String(n).repeat(64).slice(0, 64)
+const FUNCS = ['delegated-owner-read', 'guest-contract-events', 'log-event', 'manage-entry-agent-credential', 'reissue-guest-access', 'validate-invite-token']
+const fnRows = (over = {}) => FUNCS.map((slug, i) => ({ slug, version: 10 + i, status: 'ACTIVE', verify_jwt: true, ezbr_sha256: H(i + 1), ...(over[slug] ?? {}) }))
+
+let root, runDir, home, ca
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(path.join(tmpdir(), 'tf-r14-')))
+  runDir = path.join(root, 'run'); mkdirSync(runDir, { mode: 0o700 }); chmodSync(runDir, 0o700)
+  home = path.join(root, 'home'); mkdirSync(path.join(home, '.b5'), { recursive: true })
+  writeFileSync(path.join(home, '.b5', 'supabase-prod-ca.crt'), 'fake ca')
+  ca = createHash('sha256').update('fake ca').digest('hex')
+})
+afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+/**
+ * A stub runner: the first rule whose `when(cmd, args)` matches answers; each
+ * rule may be a list consumed in order. Unmatched commands fail the test.
+ */
+function stub(rules) {
+  const calls = []
+  const queues = rules.map(r => ({ ...r, answers: Array.isArray(r.res) ? [...r.res] : null }))
+  const run = (cmd, args, opts) => {
+    calls.push({ cmd, args, env: opts?.env ?? {}, stdio: opts?.stdio })
+    const r = queues.find(q => q.when(cmd, args))
+    if (!r) throw new Error(`unexpected command: ${cmd} ${args.join(' ')}`)
+    const a = r.answers ? r.answers.shift() : r.res
+    const v = typeof a === 'function' ? a(cmd, args) : a
+    return { status: 0, stdout: '', stderr: '', ...v }
+  }
+  return { run, calls }
+}
+const is = (cmd, ...prefix) => (c, a) => c === cmd && prefix.every((p, i) => a[i] === p)
+const opOk = { when: is('op', 'read'), res: { stdout: `${PW}\n` } }
+const ctxFor = (target, run, over = {}) => makeContext({ target, run, runDir, env: { HOME: home, PATH: '/usr/bin' }, caSha256: ca, ...over })
+const err = fn => { try { fn(); return null } catch (e) { return e } }
+const snapshot = (label, rows) => writeFileSync(path.join(runDir, `fn-${label}.json`), `${JSON.stringify(rows, null, 1)}\n`, { mode: 0o600 })
+const norm = rows => rows.map(({ slug, version, status, verify_jwt, ezbr_sha256 }) => ({ slug, version, status, verify_jwt, ezbr_sha256 }))
+  .sort((a, b) => a.slug.localeCompare(b.slug))
+
+describe('target binding: refused before anything runs', () => {
+  it('each entry refuses the other ref in argv or env, --linked, and credentials in the environment', () => {
+    for (const [target, foreign] of [[PROD, E2E.ref], [E2E, PROD.ref]]) {
+      expect(err(() => refuseForeignTarget(target, ['fn-read', '--label', foreign], {})).label).toMatch(/_ref_in_arguments$/)
+      expect(err(() => refuseForeignTarget(target, ['fn-read'], { X: `https://${foreign}.supabase.co` })).label).toMatch(/_ref_in_environment$/)
+      expect(err(() => refuseForeignTarget(target, ['fn-read', '--linked'], {})).label).toBe('refused:linked')
+      expect(err(() => refuseForeignTarget(target, ['fn-read'], { PGPASSWORD: 'x' })).label).toBe('refused:credential_in_environment:PGPASSWORD')
+    }
+  })
+
+  it('main() runs nothing when the entry is pointed at the other target', () => {
+    for (const [target, ops, foreign] of [[PROD, prodOps, E2E.ref], [E2E, e2eOps, PROD.ref]]) {
+      const s = stub([])
+      const lines = []
+      let code
+      main({ target, operations: ops, argv: ['fn-read', '--run-dir', runDir, '--label', foreign], env: {}, run: s.run, exit: c => { code = c }, out: l => lines.push(l) })
+      expect(code).toBe(1)
+      expect(s.calls).toEqual([])
+      expect(JSON.parse(lines[0])).toMatchObject({ ok: false, ambiguous: false })
+    }
+  })
+
+  it('the E2E entry has no push, migrate, apply or smoke', () => {
+    for (const op of ['push', 'migrate', 'apply', 'smoke']) expect(e2eOps[op]).toBeUndefined()
+    expect(err(() => push(ctxFor(E2E, stub([]).run), { sha: SHA })).label).toBe('push_is_production_only')
+    expect(err(() => migrate(ctxFor(E2E, stub([]).run), { pin: PIN })).label).toBe('migrate_is_production_only')
+  })
+
+  it('every command is checked against the one target', () => {
+    expect(err(() => guardCommand(PROD, 'supabase', ['functions', 'list', '-o', 'json'])).label).toMatch(/^guard:project_ref/)
+    expect(err(() => guardCommand(PROD, 'supabase', ['functions', 'deploy', 'x', '--project-ref', E2E.ref])).label).toMatch(/^guard:foreign_ref/)
+    expect(err(() => guardCommand(PROD, 'supabase', ['functions', 'deploy', 'x', '--linked', '--project-ref', PROD.ref])).label).toBe('guard:linked')
+    expect(err(() => guardCommand(PROD, 'supabase', ['db', 'push', '--db-url', 'postgresql://postgres@db.example.com/x'])).label).toBe('guard:db_url')
+    expect(err(() => guardCommand(PROD, 'supabase', ['secrets', 'set', 'A=on', '--project-ref', PROD.ref])).label).toMatch(/^guard:supabase_subcommand/)
+    expect(err(() => guardCommand(E2E, 'psql', ['-At', `host=db.${PROD.ref}.supabase.co port=5432`])).label).toMatch(/^guard:foreign_ref/)
+    expect(err(() => guardCommand(PROD, 'git', ['push', '--force', 'origin', 'x'])).label).toBe('guard:force')
+    expect(err(() => guardCommand(PROD, 'git', ['push', 'origin', `+${SHA}:refs/heads/main`])).label).toBe('guard:force')
+    expect(err(() => guardCommand(PROD, 'curl', [])).label).toBe('guard:command:curl')
+    expect(guardCommand(PROD, 'supabase', ['functions', 'list', '--project-ref', PROD.ref, '-o', 'json'])).toBeUndefined()
+  })
+})
+
+describe('producers fail closed', () => {
+  it('functions list: a failing producer, non-JSON, malformed rows or an inactive function are failures', () => {
+    const cases = [
+      [{ status: 1, stdout: JSON.stringify(fnRows()) }, /^command_failed:supabase functions list/],
+      [{ stdout: 'not json' }, /^functions_list_not_json$/],
+      [{ stdout: JSON.stringify([{ slug: 'x' }]) }, /^functions_list_malformed$/],
+      [{ stdout: JSON.stringify(fnRows({ 'log-event': { verify_jwt: false } })) }, /^function_not_active_or_jwt_off$/],
+    ]
+    cases.forEach(([res, re], i) => {
+      const s = stub([{ when: is('supabase', 'functions', 'list'), res }])
+      expect(err(() => fnRead(ctxFor(PROD, s.run), `case${i}`)).label).toMatch(re)
+    })
+  })
+
+  it('secrets: failing producer or a different ENTRY_* set fails; names only are saved', () => {
+    const list = names => ({ stdout: JSON.stringify(names.map(name => ({ name, value: 'digest' }))) })
+    const ok = stub([{ when: is('supabase', 'secrets', 'list'), res: list(['ENTRY_DELEGATED_READ', 'OTHER', 'ENTRY_CREDENTIAL_ISSUANCE']) }])
+    expect(secretsRead(ctxFor(PROD, ok.run), 'b0', ['ENTRY_CREDENTIAL_ISSUANCE', 'ENTRY_DELEGATED_READ'])).toMatchObject({ ok: true })
+    expect(readFileSync(path.join(runDir, 'entry-b0.txt'), 'utf8')).toBe('ENTRY_CREDENTIAL_ISSUANCE\nENTRY_DELEGATED_READ\n')
+    const extra = stub([{ when: is('supabase', 'secrets', 'list'), res: list(['ENTRY_DELEGATED_ACCEPT']) }])
+    expect(err(() => secretsRead(ctxFor(PROD, extra.run), 'x', [])).label).toBe('entry_secrets_mismatch')
+    const broken = stub([{ when: is('supabase', 'secrets', 'list'), res: { status: 2 } }])
+    expect(err(() => secretsRead(ctxFor(PROD, broken.run), 'y', [])).label).toMatch(/^command_failed/)
+  })
+
+  it('a reused snapshot label is refused, never overwritten', () => {
+    const s = stub([{ when: is('supabase', 'functions', 'list'), res: { stdout: JSON.stringify(fnRows()) } }])
+    fnRead(ctxFor(PROD, s.run), 'b0')
+    expect(err(() => fnRead(ctxFor(PROD, s.run), 'b0')).label).toBe('already_recorded:fn-b0.json')
+  })
+
+  it('the run dir must be private, absolute and outside the repo', () => {
+    chmodSync(runDir, 0o755)
+    const s = stub([{ when: is('supabase', 'functions', 'list'), res: { stdout: JSON.stringify(fnRows()) } }])
+    expect(err(() => fnRead(ctxFor(PROD, s.run), 'b0')).label).toBe('run_dir_not_private_0700')
+  })
+})
+
+describe('credential scope', () => {
+  it('the password is read inside the one command and reaches only that child as PGPASSWORD', () => {
+    const s = stub([opOk, { when: is('psql'), res: { stdout: 'PASS\n' } }])
+    expect(assertSql(ctxFor(PROD, s.run), 'baseline.sql', 'true')).toEqual({ ok: true, sql: 'baseline.sql' })
+    const [op, psql] = s.calls
+    expect(op.args).toEqual(['read', PROD.passwordRef])
+    expect(op.env.PGPASSWORD).toBeUndefined()
+    expect(psql.env.PGPASSWORD).toBe(PW)
+    expect(psql.env.PGOPTIONS).toBe('-c default_transaction_read_only=on')
+    expect(psql.args.join(' ')).not.toContain(PW)
+    expect(psql.args).toContain(`host=db.${PROD.ref}.supabase.co port=5432 dbname=postgres user=postgres sslmode=verify-full sslrootcert=${path.join(home, '.b5', 'supabase-prod-ca.crt')} connect_timeout=10`)
+  })
+
+  it('a failed or empty credential read stops before psql', () => {
+    for (const res of [{ status: 1 }, { stdout: '\n' }]) {
+      const s = stub([{ when: is('op', 'read'), res }])
+      expect(err(() => assertSql(ctxFor(PROD, s.run), 'quiet.sql', 'true')).label).toBe('credential_unavailable')
+      expect(s.calls.map(c => c.cmd)).toEqual(['op'])
+    }
+  })
+
+  it('assertions: only exactly PASS passes; FAIL labels, errors and odd output fail without echoing output', () => {
+    const cases = [[{ stdout: 'FAIL:gate,tickets\n' }, 'assert_failed:baseline.sql:gate,tickets'],
+      [{ stdout: 'PASS\nPASS\n' }, 'assert_failed:baseline.sql:unexpected_output'],
+      [{ stdout: `oops ${PW}` }, 'assert_failed:baseline.sql:unexpected_output'],
+      [{ status: 3, stdout: '' }, 'sql_error:baseline.sql']]
+    for (const [res, label] of cases) {
+      const s = stub([opOk, { when: is('psql'), res }])
+      expect(err(() => assertSql(ctxFor(PROD, s.run), 'baseline.sql', 'true')).label).toBe(label)
+    }
+    expect(err(() => assertSql(ctxFor(PROD, stub([]).run), 'baseline.sql', 'yes')).label).toBe('gate_must_be_true_or_false')
+    expect(err(() => assertSql(ctxFor(PROD, stub([]).run), 'privs.sql', 'true')).label).toBe('not_an_assertion:privs.sql')
+  })
+
+  it('a CA that is missing or not the pinned one stops before any credential read', () => {
+    const s = stub([])
+    expect(err(() => assertSql(ctxFor(PROD, s.run, { caSha256: H(9) }), 'quiet.sql', 'true')).label).toBe('ca_sha256_mismatch')
+    expect(s.calls).toEqual([])
+  })
+})
+
+describe('deploy and rollback', () => {
+  const pinOk = [
+    { when: is('git', 'status', '--porcelain'), res: { stdout: '' } },
+    { when: is('git', 'diff', '--quiet'), res: { status: 0 } },
+  ]
+  const list = rows => ({ stdout: JSON.stringify(rows) })
+
+  it('deploys only on a clean pin and an unmoved snapshot, then requires the target ezbr', () => {
+    snapshot('b0', norm(fnRows()))
+    const after = fnRows({ 'log-event': { version: 99, ezbr_sha256: H(7) } })
+    const s = stub([...pinOk, { when: is('supabase', 'functions', 'list'), res: [list(fnRows()), list(after)] },
+      { when: is('supabase', 'functions', 'deploy'), res: { status: 0 } }])
+    expect(deploy(ctxFor(PROD, s.run), 'log-event', { expectEzbr: H(7), prevLabel: 'b0', pin: PIN })).toEqual({ ok: true, fn: 'log-event', version: 99, ezbr: H(7) })
+    expect(s.calls.find(c => c.args[1] === 'deploy').args).toEqual(['functions', 'deploy', 'log-event', '--project-ref', PROD.ref])
+  })
+
+  it('refuses before deploying: dirty supabase/, drift from the pin, a git error, or a moved snapshot', () => {
+    snapshot('b0', norm(fnRows()))
+    const cases = [
+      [[{ when: is('git', 'status'), res: { stdout: ' M supabase/x' } }], 'supabase_not_clean'],
+      [[{ when: is('git', 'status'), res: { stdout: '' } }, { when: is('git', 'diff'), res: { status: 1 } }], 'supabase_differs_from_pin'],
+      [[{ when: is('git', 'status'), res: { stdout: '' } }, { when: is('git', 'diff'), res: { status: 128 } }], 'git_diff_error'],
+      [[...pinOk, { when: is('supabase', 'functions', 'list'), res: list(fnRows({ 'log-event': { version: 1 } })) }], 'moved_since:b0'],
+    ]
+    cases.forEach(([rules, label], i) => {
+      rmSync(path.join(runDir, 'fn-pre-log-event.json'), { force: true })
+      const s = stub(rules)
+      expect(err(() => deploy(ctxFor(PROD, s.run), 'log-event', { expectEzbr: H(7), prevLabel: 'b0', pin: PIN })).label, String(i)).toBe(label)
+      expect(s.calls.some(c => c.args[1] === 'deploy')).toBe(false)
+    })
+  })
+
+  it('classifies outcomes: failed-unchanged is known; wrong ezbr, other drift or a lost readback is ambiguous', () => {
+    const run = (deployRes, postRes) => {
+      rmSync(runDir, { recursive: true }); mkdirSync(runDir, { mode: 0o700 }); chmodSync(runDir, 0o700)
+      snapshot('b0', norm(fnRows()))
+      const s = stub([...pinOk, { when: is('supabase', 'functions', 'list'), res: [list(fnRows()), postRes] },
+        { when: is('supabase', 'functions', 'deploy'), res: deployRes }])
+      return err(() => deploy(ctxFor(PROD, s.run), 'log-event', { expectEzbr: H(7), prevLabel: 'b0', pin: PIN }))
+    }
+    const unchanged = run({ status: 1 }, list(fnRows()))
+    expect([unchanged.label, unchanged.exitCode]).toEqual(['deploy_failed_unchanged:log-event', 1])
+    const wrong = run({ status: 0 }, list(fnRows({ 'log-event': { ezbr_sha256: H(8) } })))
+    expect(wrong.exitCode).toBe(AMBIGUOUS)
+    const failedButChanged = run({ status: 1 }, list(fnRows({ 'log-event': { ezbr_sha256: H(7) } })))
+    expect(failedButChanged.exitCode).toBe(AMBIGUOUS)
+    const drift = run({ status: 0 }, list(fnRows({ 'log-event': { ezbr_sha256: H(7) }, 'guest-contract-events': { version: 50 } })))
+    expect([drift.label, drift.exitCode]).toEqual(['deploy_outcome_unknown:log-event:other_functions_changed', AMBIGUOUS])
+    const lost = run({ status: null }, { status: 1 })
+    expect(lost.exitCode).toBe(AMBIGUOUS)
+    expect(lost.label).toMatch(/^deploy_outcome_unknown:log-event:readback_/)
+  })
+
+  it('rollback restores the old source, deploys, requires the B0 ezbr and always restores HEAD', () => {
+    snapshot('cur', norm(fnRows({ 'log-event': { ezbr_sha256: H(7) } })))
+    const s = stub([{ when: is('git', 'status'), res: { stdout: '' } }, { when: is('git', 'restore'), res: { status: 0 } },
+      { when: is('supabase', 'functions', 'list'), res: [list(fnRows({ 'log-event': { ezbr_sha256: H(7) } })), list(fnRows())] },
+      { when: is('supabase', 'functions', 'deploy'), res: { status: 0 } }])
+    expect(rollback(ctxFor(PROD, s.run), 'log-event', { expectEzbr: H(3), prevLabel: 'cur' })).toMatchObject({ ok: true, ezbr: H(3), restored: true })
+    const restores = s.calls.filter(c => c.args[0] === 'restore').map(c => c.args.slice(1))
+    expect(restores).toEqual([[`--source=${ROLLBACK_SOURCE}`, '--', 'supabase/functions/log-event/', 'supabase/functions/_shared/'], ['--source=HEAD', '--', 'supabase/functions/']])
+  })
+
+  it('rollback restores HEAD even when the deploy or readback fails, and an unrestorable checkout is ambiguous', () => {
+    snapshot('cur', norm(fnRows()))
+    const s = stub([{ when: is('git', 'status'), res: [{ stdout: '' }, { stdout: '' }] }, { when: is('git', 'restore'), res: { status: 0 } },
+      { when: is('supabase', 'functions', 'list'), res: [list(fnRows()), { status: 1 }] },
+      { when: is('supabase', 'functions', 'deploy'), res: { status: 1 } }])
+    const e = err(() => rollback(ctxFor(PROD, s.run), 'log-event', { expectEzbr: H(3), prevLabel: 'cur' }))
+    expect(e.exitCode).toBe(AMBIGUOUS)
+    expect(s.calls.filter(c => c.args[0] === 'restore').at(-1).args[1]).toBe('--source=HEAD')
+
+    rmSync(runDir, { recursive: true }); mkdirSync(runDir, { mode: 0o700 }); chmodSync(runDir, 0o700)
+    snapshot('cur', norm(fnRows()))
+    const stuck = stub([{ when: is('git', 'status'), res: [{ stdout: '' }, { stdout: ' M supabase/functions/log-event/index.ts' }] },
+      { when: is('git', 'restore'), res: [{ status: 0 }, { status: 1 }] },
+      { when: is('supabase', 'functions', 'list'), res: [list(fnRows()), list(fnRows({ 'log-event': { ezbr_sha256: H(3) } }))] },
+      { when: is('supabase', 'functions', 'deploy'), res: { status: 0 } }])
+    const e2 = err(() => rollback(ctxFor(PROD, stuck.run), 'log-event', { expectEzbr: H(3), prevLabel: 'cur' }))
+    expect([e2.label, e2.exitCode]).toEqual(['checkout_not_restored', AMBIGUOUS])
+  })
+
+  it('rollback refuses a dirty checkout, a new route, and a missing previous snapshot before touching anything', () => {
+    const dirty = stub([{ when: is('git', 'status'), res: { stdout: '?? x' } }])
+    expect(err(() => rollback(ctxFor(PROD, dirty.run), 'log-event', { expectEzbr: H(3), prevLabel: 'cur' })).label).toBe('checkout_not_clean')
+    expect(err(() => rollback(ctxFor(PROD, stub([]).run), 'delegated-counterpart-read', { expectEzbr: H(3), prevLabel: 'cur' })).label)
+      .toBe('not_a_rollback_function:delegated-counterpart-read')
+    const clean = stub([{ when: is('git', 'status'), res: { stdout: '' } }])
+    expect(err(() => rollback(ctxFor(PROD, clean.run), 'log-event', { expectEzbr: H(3), prevLabel: 'none' })).label).toBe('snapshot_missing:none')
+    expect(clean.calls.some(c => c.args[0] === 'restore')).toBe(false)
+  })
+})
+
+describe('migrate', () => {
+  const pinOk = [{ when: is('git', 'status'), res: { stdout: '' } }, { when: is('git', 'diff', '--quiet'), res: { status: 0 } }]
+  const proof = res => ({ when: (c, a) => c === 'psql' && a.some(x => x.endsWith('url-proof.sql')), res })
+  const quiet = res => ({ when: (c, a) => c === 'psql' && a.some(x => x.endsWith('quiet.sql')), res })
+  const dry = res => ({ when: (c, a) => c === 'supabase' && a.includes('--dry-run'), res })
+  const dryOut = { stdout: `Would push these migrations:\n${MIGRATIONS.map(m => ` • ${m}`).join('\n')}\n` }
+
+  it('dry run: URL proof, quiet check, exact 5-file list; never pushes', () => {
+    const s = stub([...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry(dryOut)])
+    expect(migrate(ctxFor(PROD, s.run), { pin: PIN })).toEqual({ ok: true, mode: 'dry-run', files: 5 })
+    const pushes = s.calls.filter(c => c.cmd === 'supabase' && c.args[1] === 'push')
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0].args).toContain('--dry-run')
+    const url = new URL(pushes[0].args[pushes[0].args.indexOf('--db-url') + 1])
+    expect(url.hostname).toBe(`db.${PROD.ref}.supabase.co`)
+    expect(url.searchParams.get('sslmode')).toBe('verify-full')
+    expect(url.searchParams.get('options')).toBe('-c lock_timeout=5s -c statement_timeout=120s')
+    expect(url.password).toBe('')
+    expect(pushes[0].env.PGPASSWORD).toBe(PW)
+    for (const c of s.calls) expect(c.args.join(' ')).not.toContain(PW)
+  })
+
+  it('stops at the first failed gate', () => {
+    const cases = [
+      [[...pinOk, opOk, proof({ stdout: 'FAIL:lock_timeout' })], 'url_proof_failed'],
+      [[...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'FAIL:idle_in_tx' })], 'assert_failed:quiet.sql:idle_in_tx'],
+      [[...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry({ status: 1 })], 'dry_run_failed'],
+      [[...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry({ stdout: MIGRATIONS.slice(2).join('\n') })], 'dry_run_list_mismatch'],
+    ]
+    cases.forEach(([rules, label], i) => {
+      rmSync(runDir, { recursive: true }); mkdirSync(runDir, { mode: 0o700 }); chmodSync(runDir, 0o700)
+      const s = stub(rules)
+      expect(err(() => migrate(ctxFor(PROD, s.run), { pin: PIN, apply: true, e2ePrivs: '/x' })).label, String(i)).toBe(label)
+      expect(s.calls.some(c => c.cmd === 'supabase' && c.args.includes('--yes'))).toBe(false)
+    })
+  })
+
+  it('apply: a failed push or a failed post-apply check is ambiguous; privileges must equal E2E', () => {
+    const e2ePrivs = path.join(root, 'e2e-privs.txt')
+    writeFileSync(e2ePrivs, 'row|t\n')
+    const post = res => ({ when: (c, a) => c === 'psql' && a.some(x => x.endsWith('postapply.sql')), res })
+    const privs = res => ({ when: (c, a) => c === 'psql' && a.some(x => x.endsWith('privs.sql')), res })
+    const apply = res => ({ when: (c, a) => c === 'supabase' && a.includes('--yes'), res })
+    const go = extra => {
+      rmSync(runDir, { recursive: true }); mkdirSync(runDir, { mode: 0o700 }); chmodSync(runDir, 0o700)
+      const s = stub([...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry(dryOut), ...extra])
+      return { s, r: (() => { try { return migrate(ctxFor(PROD, s.run), { pin: PIN, apply: true, e2ePrivs }) } catch (e) { return e } })() }
+    }
+    expect(go([apply({ status: 0 }), post({ stdout: 'PASS' }), privs({ stdout: 'row|t' })]).r).toEqual({ ok: true, mode: 'apply', files: 5 })
+    const failed = go([apply({ status: 1 })]).r
+    expect([failed.label, failed.exitCode]).toEqual(['apply_failed_reconcile_history', AMBIGUOUS])
+    const badPost = go([apply({ status: 0 }), post({ stdout: 'FAIL:history_count' })]).r
+    expect([badPost.label, badPost.exitCode]).toEqual(['postapply_assert_failed:postapply.sql:history_count', AMBIGUOUS])
+    expect(go([apply({ status: 0 }), post({ stdout: 'PASS' }), privs({ stdout: 'row|f' })]).r.label).toBe('privileges_differ_from_e2e')
+  })
+
+  it('dryRunList keeps order and ignores repeats', () => {
+    expect(dryRunList(`a ${MIGRATIONS[0]} b ${MIGRATIONS[1]} ${MIGRATIONS[0]}`)).toEqual(MIGRATIONS.slice(0, 2))
+  })
+})
+
+describe('push: the scanned commit is the pushed commit', () => {
+  const rules = (over = {}) => [
+    { when: is('git', 'rev-parse', '--verify', `${SHA}^{commit}`), res: { stdout: `${SHA}\n` } },
+    { when: is('git', 'fetch', 'origin'), res: over.fetch ?? { status: 0 } },
+    { when: is('git', 'rev-parse', '--verify', 'origin/main^{commit}'), res: { stdout: `${BASE}\n` } },
+    { when: is('git', 'merge-base'), res: over.anc ?? { status: 0 } },
+    { when: is('git', 'diff', BASE, SHA), res: over.diff ?? { stdout: '+ harmless change\n' } },
+    { when: is('git', 'push'), res: over.push ?? { status: 0 } },
+    { when: is('git', 'ls-remote'), res: over.remote ?? { stdout: `${BASE}\trefs/heads/main\n` } },
+  ]
+  it('pushes exactly <sha>:refs/heads/main after a fresh fetch, ancestor check and clean scan', () => {
+    const s = stub(rules())
+    expect(push(ctxFor(PROD, s.run), { sha: SHA })).toEqual({ ok: true, pushed: SHA, from: BASE })
+    expect(s.calls.find(c => c.args[0] === 'push').args).toEqual(['push', 'origin', `${SHA}:refs/heads/main`])
+  })
+  it('refuses: not fast-forward, merge-base error, diff error (not "no matches"), secret-like text, fetch failure', () => {
+    const cases = [[{ anc: { status: 1 } }, 'not_fast_forward'], [{ anc: { status: 128 } }, 'merge_base_error'],
+      [{ diff: { status: 128, stdout: '' } }, /^command_failed:git diff/], [{ diff: { stdout: '+ key sb_secret_abcdef\n' } }, 'secret_like_strings:1'],
+      [{ fetch: { status: 1 } }, /^command_failed:git fetch/]]
+    for (const [over, want] of cases) {
+      const s = stub(rules(over))
+      const e = err(() => push(ctxFor(PROD, s.run), { sha: SHA }))
+      if (want instanceof RegExp) expect(e.label).toMatch(want); else expect(e.label).toBe(want)
+      expect(s.calls.some(c => c.args[0] === 'push')).toBe(false)
+      expect(e.message).not.toContain('sb_secret_abcdef')
+    }
+    expect(err(() => push(ctxFor(PROD, stub([]).run), { sha: 'HEAD' })).label).toBe('full_sha_required')
+  })
+  it('a failed push is reconciled against the remote', () => {
+    expect(err(() => push(ctxFor(PROD, stub(rules({ push: { status: 1 } })).run), { sha: SHA })).label).toBe('push_failed_remote_unchanged')
+    const now = err(() => push(ctxFor(PROD, stub(rules({ push: { status: 1 }, remote: { stdout: `${SHA}\trefs/heads/main` } })).run), { sha: SHA }))
+    expect(now.exitCode).toBe(AMBIGUOUS)
+    const lost = err(() => push(ctxFor(PROD, stub(rules({ push: { status: 1 }, remote: { status: 2 } })).run), { sha: SHA }))
+    expect([lost.label, lost.exitCode]).toEqual(['push_outcome_unknown', AMBIGUOUS])
+  })
+})
+
+describe('smoke target preflight (offline, before any request)', () => {
+  let repo
+  beforeEach(() => { repo = path.join(root, 'repo'); mkdirSync(repo) })
+  const envFile = text => writeFileSync(path.join(repo, '.env'), text)
+  const nodeRule = { when: is('node'), res: { status: 0 } }
+
+  it('runs smoke-production.mjs only when both origins are the approved targets, without TF_PROD_URL', () => {
+    envFile(`VITE_SUPABASE_URL=https://${PROD.ref}.supabase.co\nVITE_SUPABASE_ANON_KEY=secret-anon\n`)
+    const s = stub([nodeRule])
+    const ctx = makeContext({ target: PROD, run: s.run, runDir, repo, env: { HOME: home, TF_PROD_URL: 'https://project-trustflow.vercel.app' } })
+    expect(smoke(ctx)).toEqual({ ok: true, app: 'https://project-trustflow.vercel.app', supabase: `${PROD.ref}.supabase.co` })
+    expect(s.calls).toHaveLength(1)
+    expect(s.calls[0].env.TF_PROD_URL).toBeUndefined()
+    expect(s.calls[0].stdio).toBe('inherit')
+  })
+
+  it('refuses with no child started, never echoing the configured value', () => {
+    const cases = [
+      [`VITE_SUPABASE_URL=https://${E2E.ref}.supabase.co\n`, {}, 'smoke_supabase_origin_not_approved'],
+      [`VITE_SUPABASE_URL=https://${PROD.ref}.supabase.co\nVITE_SUPABASE_URL=https://evil.example\n`, {}, 'smoke_supabase_origin_not_approved'],
+      [`VITE_SUPABASE_URL=http://${PROD.ref}.supabase.co\n`, {}, 'smoke_supabase_origin_not_approved'],
+      ['OTHER=1\n', {}, 'smoke_supabase_origin_not_approved'],
+      [`VITE_SUPABASE_URL=https://${PROD.ref}.supabase.co\n`, { TF_PROD_URL: 'https://preview.example' }, 'smoke_app_origin_not_approved'],
+      [null, {}, 'smoke_env_file_missing'],
+    ]
+    for (const [text, env, label] of cases) {
+      rmSync(path.join(repo, '.env'), { force: true })
+      if (text !== null) envFile(text)
+      const s = stub([nodeRule])
+      const e = err(() => smoke(makeContext({ target: PROD, run: s.run, runDir, repo, env: { HOME: home, ...env } })))
+      expect(e.label).toBe(label)
+      expect(e.message).not.toMatch(/evil|yqjtaw|preview/)
+      expect(s.calls).toEqual([])
+    }
+  })
+})
+
+describe('query-sql saves catalog output privately', () => {
+  it('writes the output 0600 under the label', () => {
+    const s = stub([opOk, { when: is('psql'), res: { stdout: 'public.x()|t|search_path=""|postgres|f|f|f|t\n' } }])
+    const r = querySql(ctxFor(E2E, s.run), 'privs.sql', 'e2e')
+    expect(path.basename(r.file)).toBe('e2e-privs.txt')
+    expect(statSync(r.file).mode & 0o777).toBe(0o600)
+    expect(s.calls[0].args).toEqual(['read', E2E.passwordRef])
+    expect(s.calls[1].args.join(' ')).toContain(`host=db.${E2E.ref}.supabase.co`)
+  })
+})
+
+it('R14Error carries the ambiguous exit code', () => {
+  expect(new R14Error('x', AMBIGUOUS).exitCode).toBe(3)
+})
