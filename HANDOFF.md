@@ -1,3 +1,4 @@
+Handoff format: see Obsidian ops note "Handoff共通書式 v1" (canonical).
 # HANDOFF
 
 Last updated: **2026-12-05** (through T400/T299). Current state:
@@ -1740,3 +1741,4 @@ TASK: 342 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Preserve identity paths
 
 TASK: 343 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped GO in .ada/codex-report-343.md | EVIDENCE: 47c1b1d; both pins matched; 85/85 offline | BLOCKER: none for scoped review | TURN: 2/n
 TASK: 413 | STATE: DONE | OWNER: touryou | NEXT_ACTION: 棟梁 sends Row 12 to agy; Row 11 PASS evidence at /tmp/tf-r13-02.qcAeDL/admin/r13-log-audit-result.txt | EVIDENCE: Codex T343 GO (after T340-T342 NO-GO rounds); commits ebb774c b81a53a d087988 47c1b1d; offline re-judge of r13-02 capture: logs: PASS (sources=4/4, truncated=false, run_correlated=partial, joins=17/38 (required=17, unverifiable=21), findings=none); capture unchanged; .ada/claude-report-413.md | BLOCKER: none | TURN: done
+Row 13 r13-02 T73 PASS Row 12 final readback (2026-12-06, E2E yqjtawffpesplqyurlpj, HEAD 833b927, RUN_DIR /tmp/tf-r13-02.qcAeDL, contract 465e4fd6-32d9-4a5c-aa44-0df1c62a54de): Row 11 logs PASS (4/4 sources, 17/17 required joins, findings=none); Q1 63/20261211140000; Q2 gate_open=false, ticket_count=0, 4 Row 12 RPCs; Q3 B1+1/+4/+4 with other_contracts/events/grants fps byte-equal to B1; Q4 4/4 grants revoked (0 live), 4 v5 events, guest_cols_null=true; Secrets 7/7 equal to B1, 0 ENTRY_*; Functions 8/8 ACTIVE, verify_jwt=true, exact B1 ezbr_sha256; 0 UNRESOLVED. RUN_DIR preserved for Kenji deletion.
