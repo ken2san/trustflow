@@ -41,11 +41,12 @@
 //               EXACTLY the step's expected (route, status) rows, all inside
 //               that step's own window (+/- STEP_SKEW_MS), each with an
 //               execution id; function_logs rows joined by execution id must
-//               not name another contract or a grant outside the run. The
-//               reused owner agent sends no marker, so its read, append and
-//               replay are bound by route, status and the owner window only
-//               (OWNER_AGENT_UNMARKED); that weaker binding is reported as
-//               `window_only`;
+//               not name another contract or a grant outside the run. A
+//               (route, status) whose handler always logs (JOIN_REQUIRED:
+//               the 403 refusals) must have an affirmative join, a refusal
+//               line under that execution id, or the audit fails. Any other
+//               row without a function log is `unverifiable`: reported and
+//               counted, never counted as joined;
 //   privacy     no captured row in any source holds any of the four grant
 //               tokens, an 8-hex window of any grant secret, sha256 of any
 //               secret (= its secret_hash), the Row 4 canary secret, the
@@ -82,6 +83,8 @@ export const CORRELATIONS = Object.freeze([
 export const MARKED_STEPS = Object.freeze([
   { step: 'cp_accept', field: 'canary_user_agent', re: /^trustflow-r116-canary\/[0-9a-f]{32}$/, expect: { 'delegated-counterpart-accept 403': 1 } },
   { step: 'cp_accept', field: 'accept_user_agent', re: /^trustflow-r116-accept\/[0-9a-f]{32}$/, expect: { 'delegated-counterpart-accept 201': 1 } },
+  { step: 'owner', field: 'agent_user_agent', re: /^trustflow-r13-owner-agent\/[0-9a-f]{32}$/, expect: {
+    'delegated-owner-read 200': 1, 'log-event 201': 1, 'log-event 200': 1 } },
   { step: 'owner', field: 'user_agent', re: /^trustflow-r13-owner\/[0-9a-f]{32}$/, expect: { 'delegated-owner-read 200': 1 } },
   { step: 'phase2a', field: 'canary_user_agent', re: /^trustflow-r13-7a\/[0-9a-f]{32}$/, expect: {
     'delegated-counterpart-read 403': 2, 'delegated-counterpart-read 200': 1, 'log-event 403': 3, 'log-event 201': 1, 'log-event 200': 1, 'log-event 409': 1 } },
@@ -94,11 +97,21 @@ export const MARKED_STEPS = Object.freeze([
     'delegated-counterpart-read 503': 1, 'log-event 503': 1, 'delegated-owner-read 503': 1, 'delegated-counterpart-accept 503': 1 } },
 ])
 /**
- * owner-delegate-agent.mjs (reused, pinned) sends no marker, so its read,
- * append and replay are bound only by route, status and the owner step's
- * window, among rows that carry no run marker: at least these counts.
+ * (route, status) pairs whose handler always writes a function log line under
+ * the request's execution id, keyed by the field that line carries: every 403
+ * delegation_refused answer goes through the route's refuse(), which logs
+ * contract_id and credential_id (delegated-counterpart-read via
+ * _shared/delegatedCounterpartReadHandler.ts, log-event via log-event/index.ts
+ * and _shared/delegatedCounterpartAppendHandler.ts, delegated-owner-read and
+ * delegated-counterpart-accept in their index.ts). A marked row of one of these
+ * without that line fails the audit. 2xx/409/503 answers log nothing by design.
  */
-export const OWNER_AGENT_UNMARKED = Object.freeze({ 'delegated-owner-read 200': 1, 'log-event 201': 1, 'log-event 200': 1 })
+export const JOIN_REQUIRED = Object.freeze({
+  'delegated-counterpart-read 403': 'delegated_counterpart_read_refusal',
+  'log-event 403': 'delegated_refusal',
+  'delegated-owner-read 403': 'delegated_read_refusal',
+  'delegated-counterpart-accept 403': 'delegated_accept_refusal',
+})
 /** Clock skew allowed between this machine and the platform when placing a row in its step window. */
 export const STEP_SKEW_MS = 5_000
 const ZONED = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/
@@ -191,14 +204,13 @@ export function readCorrelations(dirs) {
   const markers = MARKED_STEPS.map(m => ({ ...m, marker: c[m.step][m.field],
     fromMs: zonedMs(c[m.step].started_at) - STEP_SKEW_MS, toMs: zonedMs(c[m.step].finished_at) + STEP_SKEW_MS }))
   if (new Set(markers.map(m => m.marker)).size !== markers.length) throw new ClientError('correlation_invalid:duplicate_markers')
-  const ownerWindow = { fromMs: zonedMs(c.owner.started_at) - STEP_SKEW_MS, toMs: zonedMs(c.owner.finished_at) + STEP_SKEW_MS }
   const starts = CORRELATIONS.map(([k]) => zonedMs(c[k].started_at))
   if (starts.some((s, i) => i > 0 && s < starts[i - 1])) throw new ClientError('correlation_out_of_order')
   const fromMs = Math.floor(Math.min(...starts) / 1000) * 1000
   const toMs = Math.ceil(Math.max(...CORRELATIONS.map(([k]) => zonedMs(c[k].finished_at))) / 1000) * 1000
   if (toMs - fromMs > MAX_WINDOW_MS) throw new ClientError('window_longer_than_24h')
   return {
-    run, contractId, grants, eventIds, markers, ownerWindow,
+    run, contractId, grants, eventIds, markers,
     window: { fromMs, toMs, earliestFetchMs: toMs + INGEST_LAG_MS },
   }
 }
@@ -238,13 +250,16 @@ const tsMs = e => (e && typeof e === 'object' ? zonedMs(e.timestamp) : NaN)
 
 /**
  * Audit a parsed bundle against the run's correlation and needles. Returns
- * { ok, sourcesChecked, runCorrelated, anchors, findings }; labels only.
+ * { ok, sourcesChecked, runCorrelated, joins, anchors, findings }; labels and
+ * counts only. runCorrelated: 'none' (any anchor or join finding), 'partial'
+ * (every marker bound, but some rows have no function log: unverifiable),
+ * 'full' (every marked row joined to its function log).
  */
 export function auditR13Logs({ logs, corr, needles, nowMs = Date.now() }) {
   const findings = []
   const add = l => { if (!findings.includes(l)) findings.push(l) }
   const { valid, sourcesChecked, rows } = checkProvenance({ logs, winFrom: corr.window.fromMs, winTo: corr.window.toMs, nowMs, add })
-  if (!valid) return { ok: false, sourcesChecked, runCorrelated: false, anchors: {}, findings }
+  if (!valid) return { ok: false, sourcesChecked, runCorrelated: 'none', joins: null, anchors: {}, findings }
 
   const scan = raw => {
     const lower = raw.toLowerCase()
@@ -262,8 +277,15 @@ export function auditR13Logs({ logs, corr, needles, nowMs = Date.now() }) {
   }
 
   const anchors = bindAnchors({ rows, sourcesChecked, corr, add })
-  const runCorrelated = !findings.some(f => /^(anchor_|join_|owner_agent_)/.test(f))
-  return { ok: findings.length === 0 && sourcesChecked.length === REQUIRED_LOG_SOURCES.length, sourcesChecked, runCorrelated, anchors, findings }
+  const legs = Object.values(anchors)
+  const joins = {
+    rows: legs.reduce((n, a) => n + a.rows, 0),
+    joined: legs.reduce((n, a) => n + a.joined, 0),
+    required: legs.reduce((n, a) => n + a.required, 0),
+    unverifiable: legs.reduce((n, a) => n + a.unverifiable, 0),
+  }
+  const runCorrelated = findings.some(f => /^(anchor_|join_)/.test(f)) ? 'none' : joins.unverifiable ? 'partial' : 'full'
+  return { ok: findings.length === 0 && sourcesChecked.length === REQUIRED_LOG_SOURCES.length, sourcesChecked, runCorrelated, joins, anchors, findings }
 }
 
 /** Every populated alias of one field must agree; else the field is a conflict. */
@@ -294,13 +316,13 @@ const UUID_FIELDS = /\\*"(contract_id|credential_id)\\*"\s*:\s*\\*"([0-9a-f]{8}-
  * Bind each step to structured request evidence: its marker on exactly the
  * expected (route, status) rows in its own window, each with an execution id;
  * function_logs rows joined by execution id must not name another contract or
- * a grant outside the run. The owner agent's unmarked requests are counted in
- * the owner window. Returns per-step labels: bound / mismatch / ...
+ * a grant outside the run; a JOIN_REQUIRED row must join to its refusal line.
+ * Rows carrying no run marker bind nothing. Returns per leg
+ * { rows, joined, required, unverifiable, bound }.
  */
 function bindAnchors({ rows, sourcesChecked, corr, add }) {
   const edge = sourcesChecked.includes('function_edge_logs') ? rows.function_edge_logs : []
   const fnLogs = sourcesChecked.includes('function_logs') ? rows.function_logs : []
-  const allMarkers = new Set(corr.markers.map(m => m.marker))
   const parsed = []
   for (const e of edge) {
     if (!e || typeof e !== 'object') continue
@@ -321,7 +343,8 @@ function bindAnchors({ rows, sourcesChecked, corr, add }) {
   }
   const result = {}
   for (const m of corr.markers) {
-    const label = m.field === 'accept_user_agent' ? `${m.step}_accept` : m.field === 'canary_user_agent' && m.step === 'cp_accept' ? `${m.step}_canary` : m.step
+    const label = m.field === 'accept_user_agent' ? `${m.step}_accept` : m.field === 'canary_user_agent' && m.step === 'cp_accept' ? `${m.step}_canary`
+      : m.field === 'agent_user_agent' ? `${m.step}_agent` : m.step
     const hits = parsed.filter(p => p.ua.value === m.marker)
     if (hits.some(p => p.conflict || p.route === null || p.status === null)) add(`anchor_conflict:${label}`)
     if (hits.some(p => !Number.isFinite(p.t) || p.t < m.fromMs || p.t > m.toMs)) add(`anchor_outside_step:${label}`)
@@ -332,9 +355,18 @@ function bindAnchors({ rows, sourcesChecked, corr, add }) {
     const same = Object.keys({ ...got, ...want }).every(k => got[k] === want[k])
     if (!same) add(`anchor_mismatch:${label}`)
     let joined = 0
+    let required = 0
+    let unverifiable = 0
     for (const p of hits) {
       const lines = p.exec ? execIndex.get(p.exec) ?? [] : []
-      if (lines.length) joined += 1
+      const needField = JOIN_REQUIRED[`${p.route} ${p.status}`]
+      if (needField) {
+        required += 1
+        const key = new RegExp(`\\\\*"${needField}\\\\*"\\s*:`)
+        if (lines.some(line => key.test(line))) joined += 1
+        else add(`join_missing:${label}`)
+      } else if (lines.length) joined += 1
+      else unverifiable += 1
       for (const line of lines) {
         for (const [, field, id] of line.matchAll(UUID_FIELDS)) {
           const v = id.toLowerCase()
@@ -343,13 +375,8 @@ function bindAnchors({ rows, sourcesChecked, corr, add }) {
         }
       }
     }
-    result[label] = { rows: hits.length, joined, bound: same }
+    result[label] = { rows: hits.length, joined, required, unverifiable, bound: same }
   }
-  const ownerRows = parsed.filter(p => p.ua.value === null || !allMarkers.has(p.ua.value))
-    .filter(p => Number.isFinite(p.t) && p.t >= corr.ownerWindow.fromMs && p.t <= corr.ownerWindow.toMs)
-  const ownerOk = Object.entries(OWNER_AGENT_UNMARKED).every(([k, n]) => ownerRows.filter(p => `${p.route} ${p.status}` === k).length >= n)
-  if (!ownerOk) add('owner_agent_requests_missing')
-  result.owner_agent = { binding: 'window_only', bound: ownerOk }
   return result
 }
 
@@ -383,7 +410,9 @@ export function summary(r) {
   if (r.stage !== 'audit') return `logs: FAIL (stage=${r.stage}, labels=${r.labels.join(',') || 'none'})`
   const w = `${new Date(r.corr.window.fromMs).toISOString()}..${new Date(r.corr.window.toMs).toISOString()}`
   return `logs: ${r.ok ? 'PASS' : 'FAIL'} (sources=${r.sourcesChecked.length}/${REQUIRED_LOG_SOURCES.length} [${r.sourcesChecked.join(',')}], `
-    + `truncated=false, window=[${w}], run_correlated=${r.runCorrelated}, findings=${r.findings.length ? r.findings.join(',') : 'none'})`
+    + `truncated=false, window=[${w}], run_correlated=${r.runCorrelated}`
+    + (r.joins ? `, joins=${r.joins.joined}/${r.joins.rows} (required=${r.joins.required}, unverifiable=${r.joins.unverifiable})` : '')
+    + `, findings=${r.findings.length ? r.findings.join(',') : 'none'})`
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {

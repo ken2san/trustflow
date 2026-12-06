@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathS
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { MARKED_STEPS, auditR13Logs, readCorrelations, readNeedles, runDirs, runR13Audit, summary } from '../../scripts/agents/r13-log-audit.mjs'
+import { JOIN_REQUIRED, MARKED_STEPS, auditR13Logs, readCorrelations, readNeedles, runDirs, runR13Audit, summary } from '../../scripts/agents/r13-log-audit.mjs'
 import { INGEST_LAG_MS, REQUIRED_LOG_SOURCES } from '../../scripts/agents/accept-log-audit.mjs'
 
 const RUN = 'r13-01'
@@ -16,7 +16,7 @@ const S = { cp_accept: 'a1'.repeat(32), owner: 'b2'.repeat(32), cp_post: 'c3'.re
 const CANARY = 'e5'.repeat(32)
 const INVITE = '44444444-4444-4444-8444-444444444444'
 const ADDRESS = 'Counterpart-R13@Example.Invalid'
-const UA = { canary: `trustflow-r116-canary/${'0'.repeat(32)}`, accept: `trustflow-r116-accept/${'1'.repeat(32)}`, owner: `trustflow-r13-owner/${'3'.repeat(32)}`,
+const UA = { canary: `trustflow-r116-canary/${'0'.repeat(32)}`, accept: `trustflow-r116-accept/${'1'.repeat(32)}`, owner: `trustflow-r13-owner/${'3'.repeat(32)}`, ownerAgent: `trustflow-r13-owner-agent/${'8'.repeat(32)}`,
   p7a: `trustflow-r13-7a/${'2'.repeat(32)}`, p7b: `trustflow-r13-7b/${'4'.repeat(32)}`, export: `trustflow-r13-export/${'5'.repeat(32)}`,
   revoke: `trustflow-r13-revoke/${'6'.repeat(32)}`, teardown: `trustflow-r13-teardown/${'7'.repeat(32)}` }
 const T = n => new Date(Date.parse('2026-12-06T16:00:00.000Z') + n * 60_000).toISOString()
@@ -32,7 +32,7 @@ function correlations(over = {}) {
   return {
     'cp-accept/correlation.json': { run: RUN, grant_id: G.cp_accept, contract_id: CONTRACT, event_id: EV[0], path: '/functions/v1/delegated-counterpart-accept',
       started_at: T(0), canary_user_agent: UA.canary, accept_user_agent: UA.accept, accept_status: 201, finished_at: T(1) },
-    'owner/owner-correlation.json': { run: RUN, contract_id: CONTRACT, grant_id: G.owner, started_at: T(5), finished_at: T(6), event_id: EV[1], user_agent: UA.owner, routes: ['delegated-owner-read', 'log-event'] },
+    'owner/owner-correlation.json': { run: RUN, contract_id: CONTRACT, grant_id: G.owner, started_at: T(5), finished_at: T(6), event_id: EV[1], user_agent: UA.owner, agent_user_agent: UA.ownerAgent, routes: ['delegated-owner-read', 'log-event'] },
     'cp-post/r13-7a-correlation.json': { run: RUN, contract_id: CONTRACT, grant_ids: [G.cp_accept, G.cp_post], started_at: T(7), finished_at: T(8),
       canary_user_agent: UA.p7a, event_id: EV[2], routes: ['delegated-counterpart-read', 'log-event'] },
     'cp-post/r13-7b-correlation.json': { run: RUN, contract_id: CONTRACT, grant_ids: [G.cp_post, G.cp_short], started_at: T(9), finished_at: T(11), event_id: EV[3], user_agent: UA.p7b,
@@ -59,31 +59,52 @@ function writeRun(over = {}) {
 const FROM = Date.parse(T(0))
 const TO = Date.parse(T(18))
 const MID = { cp_accept: 0.5, owner: 5.5, phase2a: 7.5, phase2b: 10, export: 12.5, revoke: 14.5, teardown: 17 }
-const MARK = { cp_accept_canary: UA.canary, cp_accept_accept: UA.accept, owner: UA.owner, phase2a: UA.p7a, phase2b: UA.p7b, export: UA.export, revoke: UA.revoke, teardown: UA.teardown }
+const MARK = { cp_accept_canary: UA.canary, cp_accept_accept: UA.accept, owner_agent: UA.ownerAgent, owner: UA.owner, phase2a: UA.p7a, phase2b: UA.p7b, export: UA.export, revoke: UA.revoke, teardown: UA.teardown }
 let seq = 0
 const edge = (route, status, ua, minute, extra = {}) => ({ id: `r${++seq}`, timestamp: T(minute), source: 'function_edge_logs', event_message: `POST | ${status} | /functions/v1/${route}`,
   log_attributes: { 'request.pathname': `/functions/v1/${route}`, 'response.status_code': String(status), 'request.headers.user_agent': ua, execution_id: `exec-${seq}` }, ...extra })
-/** The exact rows each marked step produces, plus the owner agent's unmarked read/append/replay. */
-function cleanRows() {
+const labelOf = m => m.step === 'cp_accept' ? `cp_accept_${m.field === 'canary_user_agent' ? 'canary' : 'accept'}`
+  : m.field === 'agent_user_agent' ? 'owner_agent' : m.step
+const routeKey = e => `${e.log_attributes['request.pathname'].split('/').pop()} ${e.log_attributes['response.status_code']}`
+const fnLog = (e, text) => ({ id: `f-${e.id}`, timestamp: e.timestamp, event_message: text, log_attributes: { execution_id: e.log_attributes.execution_id } })
+/**
+ * The exact rows each marked step produces. Every 403 refusal (JOIN_REQUIRED)
+ * has its handler's refusal line under the same execution id; other rows have
+ * no function log (unverifiable), unless `joinAll`.
+ */
+function cleanRows({ joinAll = false } = {}) {
   seq = 0
   const fe = []
   for (const m of MARKED_STEPS) {
-    const key = m.step === 'cp_accept' ? `cp_accept_${m.field === 'canary_user_agent' ? 'canary' : 'accept'}` : m.step
     for (const [k, n] of Object.entries(m.expect)) {
       const [route, status] = k.split(' ')
-      for (let i = 0; i < n; i += 1) fe.push(edge(route, Number(status), MARK[key], MID[m.step]))
+      for (let i = 0; i < n; i += 1) fe.push(edge(route, Number(status), MARK[labelOf(m)], MID[m.step]))
     }
   }
-  fe.push(edge('delegated-owner-read', 200, 'node', 5.2), edge('log-event', 201, 'node', 5.3), edge('log-event', 200, 'node', 5.4))
-  const joinRow = fe.find(e => e.log_attributes['request.headers.user_agent'] === UA.p7b && e.log_attributes['response.status_code'] === '403')
+  const fl = []
+  for (const e of fe) {
+    const field = JOIN_REQUIRED[routeKey(e)]
+    if (field) fl.push(fnLog(e, `{"fn":"x","${field}":"refused","contract_id":"${CONTRACT}","credential_id":"${G.cp_post}"}`))
+    else if (joinAll) fl.push(fnLog(e, `{"fn":"x","contract_id":"${CONTRACT}"}`))
+  }
   return {
     edge_logs: [{ id: 'e1', timestamp: T(3), event_message: 'POST /functions/v1/log-event' }],
     function_edge_logs: fe,
-    function_logs: [{ id: 'f1', timestamp: T(10), event_message: `{"delegated_counterpart_read_refusal":"expired","contract_id":"${CONTRACT}","credential_id":"${G.cp_short}"}`,
-      log_attributes: { execution_id: joinRow.log_attributes.execution_id } }],
+    function_logs: fl,
     postgres_logs: [{ id: 'p1', timestamp: T(4), event_message: 'statement: select 1' }],
   }
 }
+const markedRows = (rows, ua) => rows.function_edge_logs.filter(e => e.log_attributes['request.headers.user_agent'] === ua)
+/** The function log joined to the first 403 row of the step marked `ua`. */
+const refusalLogOf = (rows, ua) => {
+  const e = markedRows(rows, ua).find(x => x.log_attributes['response.status_code'] === '403')
+  return rows.function_logs.find(l => l.log_attributes.execution_id === e.log_attributes.execution_id)
+}
+const EXPECTED_JOINS = (() => {
+  const all = cleanRows().function_edge_logs
+  const required = all.filter(e => JOIN_REQUIRED[routeKey(e)]).length
+  return { rows: all.length, required, joined: required, unverifiable: all.length - required }
+})()
 function bundle(rows = cleanRows(), over = {}) {
   const sources = {}
   for (const s of REQUIRED_LOG_SOURCES) {
@@ -107,7 +128,7 @@ describe('r13 log audit — correlation', () => {
     writeRun()
     const corr = readCorrelations(runDirs(root))
     expect(corr).toMatchObject({ run: RUN, contractId: CONTRACT, grants: G, eventIds: EV })
-    expect(corr.markers.map(m => m.marker)).toEqual([UA.canary, UA.accept, UA.owner, UA.p7a, UA.p7b, UA.export, UA.revoke, UA.teardown])
+    expect(corr.markers.map(m => m.marker)).toEqual([UA.canary, UA.accept, UA.ownerAgent, UA.owner, UA.p7a, UA.p7b, UA.export, UA.revoke, UA.teardown])
     expect(corr.window).toEqual({ fromMs: FROM, toMs: TO, earliestFetchMs: TO + INGEST_LAG_MS })
   })
 
@@ -123,6 +144,7 @@ describe('r13 log audit — correlation', () => {
       [{ 'admin/teardown-correlation.json': { started_at: T(16), finished_at: T(18), probe_statuses: 503, user_agent: UA.teardown } }, /teardown.run.*teardown.contract_id/],
       [{ 'admin/export-correlation.json': { ...correlations()['admin/export-correlation.json'], user_agent: UA.revoke } }, /export.user_agent/],
       [{ 'owner/owner-correlation.json': { ...correlations()['owner/owner-correlation.json'], user_agent: undefined } }, /owner.user_agent/],
+      [{ 'owner/owner-correlation.json': { ...correlations()['owner/owner-correlation.json'], agent_user_agent: undefined } }, /owner.agent_user_agent/],
       [{ 'owner/owner-correlation.json': { ...correlations()['owner/owner-correlation.json'], started_at: T(13), finished_at: T(13) } }, /out_of_order/],
     ]
     for (const [over, re] of cases) {
@@ -150,11 +172,51 @@ describe('r13 log audit — scan', () => {
     return { corr, needles: readNeedles(dirs, corr) }
   }
 
-  it('passes a clean, complete, run-correlated bundle', () => {
+  it('passes a clean bundle: every refusal joined, rows without a function log reported as unverifiable (partial), not as joined', () => {
     const { corr, needles } = setup()
     const r = auditR13Logs({ logs: bundle(), corr, needles, nowMs: NOW })
-    expect(r).toMatchObject({ ok: true, runCorrelated: true, findings: [] })
+    expect(r).toMatchObject({ ok: true, runCorrelated: 'partial', joins: EXPECTED_JOINS, findings: [] })
+    expect(EXPECTED_JOINS.unverifiable).toBeGreaterThan(0)
     expect(r.sourcesChecked).toEqual(REQUIRED_LOG_SOURCES)
+    expect(r.anchors.phase2b).toEqual({ rows: 6, joined: 3, required: 3, unverifiable: 3, bound: true })
+    expect(r.anchors.owner_agent).toEqual({ rows: 3, joined: 0, required: 0, unverifiable: 3, bound: true })
+    const full = auditR13Logs({ logs: bundle(cleanRows({ joinAll: true })), corr, needles, nowMs: NOW })
+    expect(full).toMatchObject({ ok: true, runCorrelated: 'full',
+      joins: { rows: EXPECTED_JOINS.rows, joined: EXPECTED_JOINS.rows, required: EXPECTED_JOINS.required, unverifiable: 0 } })
+  })
+
+  it('a required refusal join that is missing, or of the wrong kind, is a FAIL', () => {
+    const { corr, needles } = setup()
+    const run = rows => auditR13Logs({ logs: bundle(rows), corr, needles, nowMs: NOW })
+    const missing = cleanRows()
+    missing.function_logs = missing.function_logs.filter(l => l !== refusalLogOf(missing, UA.revoke))
+    const r1 = run(missing)
+    expect(r1).toMatchObject({ ok: false, runCorrelated: 'none' })
+    expect(r1.findings).toContain('join_missing:revoke')
+    expect(r1.anchors.revoke).toMatchObject({ rows: 5, required: 5, joined: 4 })
+
+    const wrongKind = cleanRows()
+    refusalLogOf(wrongKind, UA.p7a).event_message = `{"fn":"log-event","delegated_fault":"x","contract_id":"${CONTRACT}"}`
+    const r2 = run(wrongKind)
+    expect(r2.ok).toBe(false)
+    expect(r2.findings).toContain('join_missing:phase2a')
+
+    const noExec = cleanRows()
+    const canary = markedRows(noExec, UA.canary)[0]
+    noExec.function_logs = noExec.function_logs.filter(l => l.log_attributes.execution_id !== canary.log_attributes.execution_id)
+    expect(run(noExec).findings).toContain('join_missing:cp_accept_canary')
+  })
+
+  it('unrelated unmarked traffic in the owner window does not satisfy the owner agent leg', () => {
+    const { corr, needles } = setup()
+    const rows = cleanRows()
+    rows.function_edge_logs = rows.function_edge_logs.filter(e => e.log_attributes['request.headers.user_agent'] !== UA.ownerAgent)
+    rows.function_edge_logs.push(edge('delegated-owner-read', 200, 'node', 5.2), edge('log-event', 201, 'node', 5.3), edge('log-event', 200, 'node', 5.4),
+      edge('delegated-owner-read', 200, null, 5.2), edge('log-event', 201, null, 5.3), edge('log-event', 200, null, 5.4))
+    const r = auditR13Logs({ logs: bundle(rows), corr, needles, nowMs: NOW })
+    expect(r).toMatchObject({ ok: false, runCorrelated: 'none' })
+    expect(r.findings).toContain('anchor_mismatch:owner_agent')
+    expect(r.anchors.owner_agent).toMatchObject({ rows: 0, bound: false })
   })
 
   it('finds every kind of leak, raw or URL-encoded, in any source', () => {
@@ -186,16 +248,12 @@ describe('r13 log audit — scan', () => {
   it('binds each step to exactly its marked (route, status) rows and rejects unrelated observations', () => {
     const { corr, needles } = setup()
     const run = rows => auditR13Logs({ logs: bundle(rows), corr, needles, nowMs: NOW })
-    const clean = run(cleanRows())
-    expect(clean.anchors.phase2b).toEqual({ rows: 6, joined: 1, bound: true })
-    expect(clean.anchors.owner_agent).toEqual({ binding: 'window_only', bound: true })
-
     // Route paths alone, with no marker, bind nothing (the old weakness).
     const unmarked = cleanRows()
     unmarked.function_edge_logs = unmarked.function_edge_logs.map(e => ({ ...e, log_attributes: { ...e.log_attributes, 'request.headers.user_agent': 'curl/8' } }))
     const r0 = run(unmarked)
-    expect(r0.runCorrelated).toBe(false)
-    for (const step of ['cp_accept_canary', 'owner', 'phase2a', 'export', 'teardown']) expect(r0.findings).toContain(`anchor_mismatch:${step}`)
+    expect(r0.runCorrelated).toBe('none')
+    for (const step of ['cp_accept_canary', 'owner_agent', 'owner', 'phase2a', 'export', 'teardown']) expect(r0.findings).toContain(`anchor_mismatch:${step}`)
 
     const cases = [
       ['a missing request', rows => { rows.function_edge_logs = rows.function_edge_logs.filter(e => !(e.log_attributes['request.headers.user_agent'] === UA.export)) }, 'anchor_mismatch:export'],
@@ -204,16 +262,17 @@ describe('r13 log audit — scan', () => {
       ['a marker outside its step', rows => { rows.function_edge_logs.find(x => x.log_attributes['request.headers.user_agent'] === UA.owner).timestamp = T(9) }, 'anchor_outside_step:owner'],
       ['no execution id', rows => { delete rows.function_edge_logs.find(x => x.log_attributes['request.headers.user_agent'] === UA.p7a).log_attributes.execution_id }, 'anchor_without_execution:phase2a'],
       ['conflicting UA aliases', rows => { const e = rows.function_edge_logs.find(x => x.log_attributes['request.headers.user_agent'] === UA.accept); e.request = { headers: { user_agent: 'other' } } }, 'anchor_mismatch:cp_accept_accept'],
-      ['a join naming another contract', rows => { rows.function_logs[0].event_message = rows.function_logs[0].event_message.replace(CONTRACT, '99999999-9999-4999-8999-999999999999') }, 'join_conflict:phase2b'],
-      ['a join naming a foreign grant', rows => { rows.function_logs[0].event_message = rows.function_logs[0].event_message.replace(G.cp_short, '99999999-9999-4999-8999-999999999999') }, 'join_conflict:phase2b'],
-      ['owner agent requests absent', rows => { rows.function_edge_logs = rows.function_edge_logs.filter(e => e.log_attributes['request.headers.user_agent'] !== 'node') }, 'owner_agent_requests_missing'],
+      ['a join naming another contract', rows => { const l = refusalLogOf(rows, UA.p7b); l.event_message = l.event_message.replace(CONTRACT, '99999999-9999-4999-8999-999999999999') }, 'join_conflict:phase2b'],
+      ['a join naming a foreign grant', rows => { const l = refusalLogOf(rows, UA.p7b); l.event_message = l.event_message.replace(G.cp_post, '99999999-9999-4999-8999-999999999999') }, 'join_conflict:phase2b'],
+      ['owner agent marked rows absent', rows => { rows.function_edge_logs = rows.function_edge_logs.filter(e => e.log_attributes['request.headers.user_agent'] !== UA.ownerAgent) }, 'anchor_mismatch:owner_agent'],
+      ['an owner agent append outside the owner step', rows => { markedRows(rows, UA.ownerAgent)[1].timestamp = T(9) }, 'anchor_outside_step:owner_agent'],
     ]
     for (const [name, mutate, label] of cases) {
       const rows = cleanRows()
       mutate(rows)
       const r = run(rows)
       expect(r.ok, name).toBe(false)
-      expect(r.runCorrelated, name).toBe(false)
+      expect(r.runCorrelated, name).toBe('none')
       expect(r.findings, name).toContain(label)
     }
   })
@@ -247,7 +306,8 @@ describe('r13 log audit — fetch, intake and audit end to end (fake Management 
     writeRun()
     const api = fakeApi()
     const r = await runR13Audit({ dir: root, token: TOKEN, fetchImpl: api.fetchImpl, now: () => NOW })
-    expect(summary(r)).toBe(`logs: PASS (sources=4/4 [${REQUIRED_LOG_SOURCES.join(',')}], truncated=false, window=[${new Date(FROM).toISOString()}..${new Date(TO).toISOString()}], run_correlated=true, findings=none)`)
+    expect(summary(r)).toBe(`logs: PASS (sources=4/4 [${REQUIRED_LOG_SOURCES.join(',')}], truncated=false, window=[${new Date(FROM).toISOString()}..${new Date(TO).toISOString()}], run_correlated=partial, `
+      + `joins=${EXPECTED_JOINS.joined}/${EXPECTED_JOINS.rows} (required=${EXPECTED_JOINS.required}, unverifiable=${EXPECTED_JOINS.unverifiable}), findings=none)`)
     expect(api.urls).toHaveLength(8)
     for (const { url, auth } of api.urls) {
       const u = new URL(url)
