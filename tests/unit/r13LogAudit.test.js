@@ -338,6 +338,45 @@ describe('r13 log audit — scan', () => {
     }
   })
 
+  it('identity is found in every field shape: dotted keys, digit keys, nested objects, decoded strings, URL-encoded text', () => {
+    const { corr, needles } = setup()
+    const run = rows => auditR13Logs({ logs: bundle(rows), corr, needles, nowMs: NOW })
+    const FOREIGN = '99999999-9999-4999-8999-999999999999'
+    const anchor = rows => rows.function_edge_logs.find(e => routeOf(e) === 'log-event')
+    const withLine = (rows, mutate) => { const l = fnLog(anchor(rows), 'note', 'b'); mutate(l); rows.function_logs.push(l) }
+    const foreign = [
+      ['a dotted structured key', l => { l.log_attributes['request.sb.contract_id'] = FOREIGN }],
+      ['a dotted key holding a grant', l => { l.log_attributes['request.sb.jwt.credential.id'] = FOREIGN }],
+      ['a key with digits', l => { l.log_attributes.contract2_id = FOREIGN }],
+      ['a numeric segment', l => { l.log_attributes['v5.issuer.0'] = FOREIGN }],
+      ['a nested object', l => { l.metadata = [{ user: { id: FOREIGN } }] }],
+      ['an array of identities', l => { l.log_attributes.accounts = ['x', FOREIGN] }],
+      ['JSON decoded from a string value', l => { l.event_message = JSON.stringify({ meta: JSON.stringify({ owner: { id: FOREIGN } }) }) }],
+      ['a dotted key inside decoded JSON', l => { l.event_message = JSON.stringify({ 'actor.uid': FOREIGN }) }],
+      ['URL-encoded text', l => { l.event_message = `q=%7B%22counterpart_account_id%22%3A%22${FOREIGN}%22%7D` }],
+      ['the run contract under a non-contract identity name', l => { l.log_attributes['issuer.id'] = CONTRACT }],
+      ['a run grant under a contract name', l => { l.log_attributes['request.contract'] = G.owner }],
+    ]
+    for (const [name, mutate] of foreign) {
+      const rows = cleanRows()
+      withLine(rows, mutate)
+      const r = run(rows)
+      expect(r.ok, name).toBe(false)
+      expect(r.findings, name).toContain('join_conflict:phase2a')
+    }
+    // Run values under matching names in the same shapes stay clean.
+    const clean = [
+      ['the run contract under a dotted contract key', l => { l.log_attributes['request.sb.contract_id'] = CONTRACT }],
+      ['a run grant nested in decoded JSON', l => { l.event_message = JSON.stringify({ meta: JSON.stringify({ credential: { id: G.cp_post } }) }) }],
+      ['non-identity UUIDs (function, deployment, execution)', l => { l.log_attributes.deployment_id = FOREIGN; l.log_attributes['boot.function_id'] = FOREIGN }],
+    ]
+    for (const [name, mutate] of clean) {
+      const rows = cleanRows()
+      withLine(rows, mutate)
+      expect(run(rows), name).toMatchObject({ ok: true, findings: [] })
+    }
+  })
+
   it('unmarked rows must match the exact Row 4 profile: method, Authorization presence, User-Agent node, distinct request ids', () => {
     const { corr, needles } = setup()
     const run = rows => auditR13Logs({ logs: bundle(rows), corr, needles, nowMs: NOW })

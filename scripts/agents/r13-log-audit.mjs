@@ -353,12 +353,54 @@ function userAgentOf(e) {
 }
 
 const ROUTE_RE = /^\/functions\/v1\/([a-z][a-z-]{0,62})$/
-// Any identity-bearing key (contract, credential, grant, issuer, account, user,
-// counterpart; snake or camel case) with a UUID value, in a row's own JSON and
-// in JSON nested inside a string (escaped quotes).
-const IDENTITY_FIELDS = /\\*"([A-Za-z_]*(?:contract|credential|grant|issuer|account|user|counterpart)[A-Za-z_]*)\\*"\s*:\s*\\*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi
-/** contract keys may name only the run contract; credential/grant keys only a run grant; any other identity key is foreign. */
-const identityClass = key => (/contract/i.test(key) ? 'contract' : /credential|grant/i.test(key) ? 'grant' : 'other')
+// Identity-bearing names: any key (or key path) naming one of these words.
+const IDENTITY_WORD = /contract|credential|grant|issuer|account|user|counterpart|actor|owner|earner|hirer|subject/i
+const UUID_ONLY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+// Any quoted key (dots, digits, dashes included) with a UUID value, in text
+// and in JSON nested inside a string (escaped quotes).
+const KEYED_UUID = /\\*"([^"\\]{1,256})\\*"\s*:\s*\\*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi
+const MAX_IDENTITY_DEPTH = 16
+
+/**
+ * Every (key path, UUID) pair under an identity-bearing name in one row, found
+ * three ways, so no field shape escapes: (1) a walk of the parsed row at any
+ * depth, keyed by the full dotted path, so dotted keys (`request.sb.…`), keys
+ * with digits and `{ user: { id } }` nesting are all named; (2) the same walk
+ * over every JSON object or array decoded from a string value; (3) a text scan
+ * of the serialized row and of every decoded/URL-decoded form readableStrings
+ * yields, for any quoted key name.
+ */
+function identityHits(row, add) {
+  const hits = []
+  const walk = (v, path, depth) => {
+    if (depth > MAX_IDENTITY_DEPTH) { add('unsupported_row_structure'); return }
+    if (typeof v === 'string') {
+      const t = v.trim()
+      if (UUID_ONLY.test(t) && IDENTITY_WORD.test(path)) hits.push([path, t.toLowerCase()])
+      if (t.startsWith('{') || t.startsWith('[')) {
+        try { walk(JSON.parse(t), path, depth + 1) } catch { /* text: covered by the scan below */ }
+      }
+    } else if (Array.isArray(v)) {
+      v.forEach((x, i) => walk(x, `${path}[${i}]`, depth + 1))
+    } else if (v && typeof v === 'object') {
+      for (const [k, x] of Object.entries(v)) walk(x, path ? `${path}.${k}` : k, depth + 1)
+    }
+  }
+  walk(row, '', 0)
+  for (const text of [JSON.stringify(row), ...readableStrings(row, add)]) {
+    for (const [, key, id] of text.matchAll(KEYED_UUID)) if (IDENTITY_WORD.test(key)) hits.push([key, id.toLowerCase()])
+  }
+  return hits
+}
+/**
+ * Classified by the last path segment that names an identity (else the whole
+ * path): contract names may hold only the run contract, credential/grant names
+ * only a run grant; any other identity name is foreign.
+ */
+const identityClass = path => {
+  const seg = path.split(/[.[\]]+/).reverse().find(x => IDENTITY_WORD.test(x)) ?? path
+  return /contract/i.test(seg) ? 'contract' : /credential|grant/i.test(seg) ? 'grant' : 'other'
+}
 
 /** One parsed function_logs line: its isolate, function and structured record (if any). */
 function parseFnLog(e) {
@@ -372,7 +414,7 @@ function parseFnLog(e) {
   return {
     exec: f.exec.present && !f.exec.conflict ? f.exec.value : null,
     fnId: f.fnId.present && !f.fnId.conflict ? f.fnId.value : null,
-    conflict: f.exec.conflict || f.fnId.conflict, record, kinds, raw: JSON.stringify(e),
+    conflict: f.exec.conflict || f.fnId.conflict, record, kinds, raw: JSON.stringify(e), row: e,
   }
 }
 
@@ -447,9 +489,8 @@ function bindAnchors({ rows, sourcesChecked, corr, add }) {
   // grant, and any other identity key is foreign. No synthetic exception: the
   // teardown probes hit flag-off routes, which answer 503 before logging.
   for (const l of fnLogs) {
-    for (const [, key, id] of l.raw.matchAll(IDENTITY_FIELDS)) {
-      const v = id.toLowerCase()
-      const cls = identityClass(key)
+    for (const [path, v] of identityHits(l.row, add)) {
+      const cls = identityClass(path)
       if ((cls === 'contract' && v !== corr.contractId) || (cls === 'grant' && !runGrants.has(v)) || cls === 'other') conflictIn(l.exec)
     }
     // A refusal record that cannot be placed in an isolate is evidence nobody can balance.
