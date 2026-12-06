@@ -37,6 +37,15 @@ const other = target => (target.ref === PROD.ref ? E2E : PROD)
 export const ROLLBACK_SOURCE = '724d75abde5a53eb60e4193422d03d783ea1b5cc'
 export const CA_SHA256 = '700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7'
 export const APPROVED_APP = 'https://project-trustflow.vercel.app'
+/** The release repository; fetch and push go to this URL literally, never via a remote name. */
+export const APPROVED_REMOTE = 'https://github.com/ken2san/trustflow.git'
+export const SMOKE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'smoke-production.mjs')
+export const SMOKE_PRELOAD = path.join(REPO_ROOT, 'scripts', 'r14', 'smokePinPreload.mjs')
+/** Production's Edge Functions before Row 14 (R14-1 asserts exactly these). */
+export const B0_SLUGS = Object.freeze(['delegated-owner-read', 'guest-contract-events', 'log-event',
+  'manage-entry-agent-credential', 'reissue-guest-access', 'validate-invite-token'])
+/** The only environment a database child (psql, supabase db push) receives besides PGPASSWORD/PGOPTIONS. */
+const DB_CHILD_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR'])
 export const MIGRATIONS = Object.freeze([
   '20261209120000_counterpart_accept_canonical.sql',
   '20261209130000_counterpart_delegated_accept.sql',
@@ -115,7 +124,10 @@ export function guardCommand(target, cmd, args) {
     if (host !== dbHost(target)) fail('guard:psql_host')
   } else if (cmd === 'git') {
     if (args.includes('--force') || args.includes('-f') || args.some(a => a.startsWith('+') || a.startsWith('--force'))) fail('guard:force')
-  } else if (!['op', 'node'].includes(cmd)) fail(`guard:command:${cmd}`)
+    if (['fetch', 'push', 'ls-remote'].includes(args[0]) && args[1] !== APPROVED_REMOTE) fail(`guard:git_destination:${args[0]}`)
+  } else if (cmd === 'node') {
+    if (!same(args, ['--import', SMOKE_PRELOAD, SMOKE_SCRIPT])) fail('guard:node_invocation')
+  } else if (cmd !== 'op') fail(`guard:command:${cmd}`)
 }
 
 /**
@@ -128,9 +140,10 @@ export function makeContext({ target, run = defaultRun, runDir, env = process.en
 }
 
 /** Run one guarded command; a non-zero exit is a failure unless the caller handles it. */
-function exec(ctx, cmd, args, { env = {}, allowFail = false, stdio } = {}) {
+function exec(ctx, cmd, args, { env = {}, allowFail = false, stdio, minimalEnv = false } = {}) {
   guardCommand(ctx.target, cmd, args)
-  const childEnv = { ...ctx.env, ...env }
+  const base = minimalEnv ? Object.fromEntries(DB_CHILD_ENV.filter(k => ctx.env[k] !== undefined).map(k => [k, ctx.env[k]])) : { ...ctx.env }
+  const childEnv = { ...base, ...env }
   for (const k of CREDENTIAL_ENV) if (!(k in env)) delete childEnv[k]
   const r = ctx.run(cmd, args, { env: childEnv, cwd: ctx.repo, stdio })
   if (!allowFail && r.status !== 0) fail(`command_failed:${cmd} ${args.slice(0, 2).join(' ')}`)
@@ -196,18 +209,20 @@ function psqlReadOnly(ctx, name, gate) {
   const ca = checkCa(ctx)
   const vars = gate === undefined ? [] : ['-v', `gate=${gate}`]
   const r = withPassword(ctx, pw => exec(ctx, 'psql', ['-X', '-w', '-v', 'ON_ERROR_STOP=1', ...vars, '-At', connInfo(ctx, ca), '-f', file],
-    { env: { ...pw, PGOPTIONS: '-c default_transaction_read_only=on' }, allowFail: true }))
+    { env: { ...pw, PGOPTIONS: '-c default_transaction_read_only=on' }, allowFail: true, minimalEnv: true }))
   if (r.status !== 0) fail(`sql_error:${name}`)
   return r.stdout.trim()
 }
 
 /** An assertion file must print exactly PASS. */
-export function assertSql(ctx, name, gate) {
+export function assertSql(ctx, name, gate, { expectFail } = {}) {
   if (!ASSERTIONS.has(name)) fail(`not_an_assertion:${name}`)
   if (gate !== 'true' && gate !== 'false') fail('gate_must_be_true_or_false')
+  if (expectFail !== undefined && !/^[a-z0-9_]+(,[a-z0-9_]+)*$/.test(expectFail)) fail('expect_fail_labels_malformed')
   const outText = psqlReadOnly(ctx, name, gate)
-  if (outText !== 'PASS') fail(`assert_failed:${name}:${/^FAIL:[a-z0-9_,]*$/.test(outText) ? outText.slice(5) : 'unexpected_output'}`)
-  return { ok: true, sql: name }
+  const want = expectFail === undefined ? 'PASS' : `FAIL:${expectFail}`
+  if (outText !== want) fail(`assert_failed:${name}:${/^FAIL:[a-z0-9_,]*$/.test(outText) ? outText.slice(5) : outText === 'PASS' ? 'pass' : 'unexpected_output'}`)
+  return { ok: true, sql: name, ...(expectFail === undefined ? {} : { expected_fail: expectFail }) }
 }
 
 /** A recorded query: output saved to the run dir (non-secret counts/catalog rows). */
@@ -341,28 +356,41 @@ export function dryRunList(text) {
  */
 export function migrate(ctx, { apply = false, pin, e2ePrivs }) {
   if (ctx.target !== PROD) fail('migrate_is_production_only')
-  if (apply && !e2ePrivs) fail('e2e_privs_required')
+  let want = null
+  if (apply) {
+    // Everything the post-apply verdict needs is checked before any write.
+    if (!e2ePrivs) fail('e2e_privs_required')
+    try { want = readFileSync(e2ePrivs, 'utf8') } catch { fail('e2e_privs_unreadable') }
+    if (!want.trim()) fail('e2e_privs_empty')
+    for (const f of ['dryrun-apply.txt', 'apply.txt', 'prod-privs.txt']) if (existsSync(path.join(assertRunDir(ctx), f))) fail(`already_recorded:${f}`)
+  }
   checkoutAtPin(ctx, pin)
   const ca = checkCa(ctx)
   const url = pushUrl(ctx.target, ca)
   const proof = withPassword(ctx, pw => exec(ctx, 'psql', ['-X', '-w', '-v', 'ON_ERROR_STOP=1', '-At', url, '-f', sqlFile('url-proof.sql')],
-    { env: pw, allowFail: true }))
+    { env: pw, allowFail: true, minimalEnv: true }))
   if (proof.status !== 0 || proof.stdout.trim() !== 'PASS') fail('url_proof_failed')
   assertSql(ctx, 'quiet.sql', 'true')
-  const dry = withPassword(ctx, pw => exec(ctx, 'supabase', ['db', 'push', '--db-url', url, '--dry-run'], { env: pw, allowFail: true }))
+  const dry = withPassword(ctx, pw => exec(ctx, 'supabase', ['db', 'push', '--db-url', url, '--dry-run'], { env: pw, allowFail: true, minimalEnv: true }))
   if (dry.status !== 0) fail('dry_run_failed')
   save(ctx, `dryrun${apply ? '-apply' : ''}.txt`, dry.stdout)
   if (!same(dryRunList(dry.stdout), MIGRATIONS)) fail('dry_run_list_mismatch')
   if (!apply) return { ok: true, mode: 'dry-run', files: MIGRATIONS.length }
 
-  const push = withPassword(ctx, pw => exec(ctx, 'supabase', ['db', 'push', '--db-url', url, '--yes'], { env: pw, allowFail: true }))
-  save(ctx, 'apply.txt', push.stdout)
-  if (push.status !== 0) ambiguous('apply_failed_reconcile_history')
-  try { assertSql(ctx, 'postapply.sql', 'true') } catch (e) { ambiguous(`postapply_${e.label}`) }
-  const privs = querySql(ctx, 'privs.sql', 'prod')
-  let want
-  try { want = readFileSync(e2ePrivs, 'utf8') } catch { fail('e2e_privs_unreadable') }
-  if (readFileSync(privs.file, 'utf8') !== want) fail('privileges_differ_from_e2e')
+  // From here on a write may have happened: every failure is exit 3 unless
+  // the readback below establishes the state.
+  let push
+  try {
+    push = withPassword(ctx, pw => exec(ctx, 'supabase', ['db', 'push', '--db-url', url, '--yes'], { env: pw, allowFail: true, minimalEnv: true }))
+  } catch (e) { return ambiguous(`apply_outcome_unknown:${e.label ?? 'error'}`) }
+  try { save(ctx, 'apply.txt', push.stdout) } catch { /* evidence only; the readback below decides */ }
+  try { assertSql(ctx, 'postapply.sql', 'true') } catch (e) {
+    return ambiguous(`${push.status === 0 ? 'postapply' : 'apply_failed'}_unverified:${e.label ?? 'error'}`)
+  }
+  let got
+  try { got = readFileSync(querySql(ctx, 'privs.sql', 'prod').file, 'utf8') } catch (e) { return ambiguous(`privileges_unverified:${e.label ?? 'error'}`) }
+  if (got !== want) return ambiguous('privileges_differ_from_e2e')
+  if (push.status !== 0) return ambiguous('apply_reported_failure_but_postapply_passes')
   return { ok: true, mode: 'apply', files: MIGRATIONS.length }
 }
 
@@ -376,18 +404,25 @@ export function push(ctx, { sha }) {
   if (!/^[0-9a-f]{40}$/.test(sha ?? '')) fail('full_sha_required')
   const v = exec(ctx, 'git', ['rev-parse', '--verify', `${sha}^{commit}`])
   if (v.stdout.trim() !== sha) fail('sha_not_a_local_commit')
-  exec(ctx, 'git', ['fetch', 'origin'])
-  const base = exec(ctx, 'git', ['rev-parse', '--verify', 'origin/main^{commit}']).stdout.trim()
-  if (!/^[0-9a-f]{40}$/.test(base)) fail('origin_main_unresolved')
+  // No URL rewriting may redirect the literal destination (git exit 1 = none set).
+  const rw = exec(ctx, 'git', ['config', '--get-regexp', '^url\\..*\\.(insteadof|pushinsteadof)$'], { allowFail: true })
+  if (rw.status === 0) fail('git_url_rewrite_configured')
+  if (rw.status !== 1) fail('git_config_error')
+  for (const args of [['remote', 'get-url', 'origin'], ['remote', 'get-url', '--push', 'origin']]) {
+    if (exec(ctx, 'git', args).stdout.trim() !== APPROVED_REMOTE) fail('origin_is_not_the_release_repository')
+  }
+  exec(ctx, 'git', ['fetch', APPROVED_REMOTE, 'refs/heads/main'])
+  const base = exec(ctx, 'git', ['rev-parse', '--verify', 'FETCH_HEAD^{commit}']).stdout.trim()
+  if (!/^[0-9a-f]{40}$/.test(base)) fail('remote_main_unresolved')
   const anc = exec(ctx, 'git', ['merge-base', '--is-ancestor', base, sha], { allowFail: true })
   if (anc.status === 1) fail('not_fast_forward')
   if (anc.status !== 0) fail('merge_base_error')
   const diff = exec(ctx, 'git', ['diff', base, sha])
   const hits = SECRET_LIKE.reduce((n, re) => n + (diff.stdout.match(re)?.length ?? 0), 0)
   if (hits) fail(`secret_like_strings:${hits}`)
-  const p = exec(ctx, 'git', ['push', 'origin', `${sha}:refs/heads/main`], { allowFail: true })
-  if (p.status === 0) return { ok: true, pushed: sha, from: base }
-  const remote = exec(ctx, 'git', ['ls-remote', 'origin', 'refs/heads/main'], { allowFail: true })
+  const p = exec(ctx, 'git', ['push', APPROVED_REMOTE, `${sha}:refs/heads/main`], { allowFail: true })
+  if (p.status === 0) return { ok: true, pushed: sha, from: base, remote: APPROVED_REMOTE }
+  const remote = exec(ctx, 'git', ['ls-remote', APPROVED_REMOTE, 'refs/heads/main'], { allowFail: true })
   const now = remote.status === 0 ? remote.stdout.trim().split(/\s+/)[0] : null
   if (now === base) fail('push_failed_remote_unchanged')
   if (now === sha) return ambiguous('push_reported_failure_but_remote_is_sha')
@@ -425,9 +460,41 @@ export function smoke(ctx) {
   }
   const env = { ...ctx.env }
   delete env.TF_PROD_URL
-  const r = exec({ ...ctx, env }, 'node', [path.join(ctx.repo, 'scripts', 'smoke-production.mjs')], { stdio: 'inherit', allowFail: true })
+  // The preload pins every request of the child to the approved origins and
+  // makes redirects errors, so the boundary holds at request time too.
+  const r = exec({ ...ctx, env }, 'node', ['--import', SMOKE_PRELOAD, SMOKE_SCRIPT], { stdio: 'inherit', allowFail: true })
   if (r.status !== 0) fail('smoke_failed')
   return { ok: true, app: APPROVED_APP, supabase: `${PROD.ref}.supabase.co` }
+}
+
+/** R14-1: the functions snapshot holds exactly production's pre-Row 14 set. */
+export function baselineFunctions(ctx, label) {
+  const rows = fnRead(ctx, label)
+  if (!same(rows.map(f => f.slug), [...B0_SLUGS])) fail('baseline_function_set_mismatch')
+  return { ok: true, functions: rows.length }
+}
+
+/**
+ * R14-7: a fresh snapshot equal to B0 plus the 2 new routes; the 6 targets
+ * carry the E2E (M3) ezbr from `e2eFile`; every untouched function is
+ * byte-equal to snapshot `b0Label`.
+ */
+export function verifyFinal(ctx, { label, b0Label, e2eFile }) {
+  let e2e
+  try { e2e = JSON.parse(readFileSync(e2eFile, 'utf8')) } catch { fail('e2e_snapshot_unreadable') }
+  const b0 = readSnapshot(ctx, b0Label)
+  const rows = fnRead(ctx, label)
+  const wantSlugs = [...new Set([...b0.map(f => f.slug), ...TARGET_FUNCTIONS])].sort()
+  if (!same(rows.map(f => f.slug), wantSlugs)) fail('final_function_set_mismatch')
+  for (const fn of TARGET_FUNCTIONS) {
+    const target = Array.isArray(e2e) ? e2e.find(f => f?.slug === fn)?.ezbr_sha256 : undefined
+    if (!/^[0-9a-f]{64}$/.test(target ?? '')) fail(`e2e_target_missing:${fn}`)
+    if (rows.find(f => f.slug === fn).ezbr_sha256 !== target) fail(`final_ezbr_mismatch:${fn}`)
+  }
+  for (const f of b0.filter(x => !TARGET_FUNCTIONS.includes(x.slug))) {
+    if (!same(rows.find(r => r.slug === f.slug), f)) fail(`untouched_function_changed:${f.slug}`)
+  }
+  return { ok: true, functions: rows.length }
 }
 
 /** --key value pairs after the operation name; unknown keys refused. */
@@ -446,7 +513,7 @@ export function parseArgs(argv, allowed) {
 export function main({ target, operations, argv = process.argv.slice(2), env = process.env, run = defaultRun, exit = c => process.exit(c), out = s => console.log(s) }) {
   try {
     refuseForeignTarget(target, argv, env)
-    const { op, opts } = parseArgs(argv, ['run-dir', 'label', 'fn', 'expect', 'ezbr', 'prev', 'pin', 'gate', 'e2e-privs', 'sha', 'sql'])
+    const { op, opts } = parseArgs(argv, ['run-dir', 'label', 'fn', 'expect', 'ezbr', 'prev', 'pin', 'gate', 'e2e-privs', 'sha', 'sql', 'expect-fail', 'e2e', 'b0'])
     const handler = operations[op]
     if (!handler) fail(`unknown_operation:${op ?? ''}`)
     const ctx = makeContext({ target, run, runDir: opts['run-dir'], env, out })
@@ -467,6 +534,6 @@ export const sharedOperations = {
   'secrets-read': (ctx, o) => secretsRead(ctx, o.label ?? fail('label_required'), (o.expect ?? '').split(',').filter(Boolean)),
   deploy: (ctx, o) => deploy(ctx, o.fn, { expectEzbr: o.ezbr, prevLabel: o.prev ?? fail('prev_required'), pin: o.pin }),
   rollback: (ctx, o) => rollback(ctx, o.fn, { expectEzbr: o.ezbr, prevLabel: o.prev ?? fail('prev_required') }),
-  'assert-sql': (ctx, o) => assertSql(ctx, o.sql, o.gate),
+  'assert-sql': (ctx, o) => assertSql(ctx, o.sql, o.gate, { expectFail: o['expect-fail'] }),
   'query-sql': (ctx, o) => querySql(ctx, o.sql, o.label ?? fail('label_required')),
 }
