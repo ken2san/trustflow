@@ -72,7 +72,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { ClientError, RUN_ID, UUID, assertPrivateDir, readGrantFile } from '../lib/delegatedClient.mjs'
-import { INGEST_LAG_MS, REQUIRED_LOG_SOURCES, checkProvenance, hasHexWindow, readableStrings, rowFields } from './accept-log-audit.mjs'
+import { INGEST_LAG_MS, REQUIRED_LOG_SOURCES, checkProvenance, decodedForms, hasHexWindow, readableStrings, rowFields } from './accept-log-audit.mjs'
 import { assertQuietRuntime, fetchSources, readCredential, readKeychainCredential } from './accept-log-fetch.mjs'
 import { BUNDLE_FILE, MAX_TOTAL_BYTES, MAX_WINDOW_MS, assembleBundle } from './accept-log-intake.mjs'
 
@@ -365,8 +365,10 @@ const MAX_IDENTITY_DEPTH = 16
  * Every (key path, UUID) pair under an identity-bearing name in one row, found
  * three ways, so no field shape escapes: (1) a walk of the parsed row at any
  * depth, keyed by the full dotted path, so dotted keys (`request.sb.…`), keys
- * with digits and `{ user: { id } }` nesting are all named; (2) the same walk
- * over every JSON object or array decoded from a string value; (3) a text scan
+ * with digits and `{ user: { id } }` nesting are all named; (2) the same walk,
+ * at the same path, over every JSON object or array in a string value or in
+ * any of its decoded forms (the privacy scan's decodedForms: URL-decoded,
+ * '+' as space, nested rounds), whole or embedded; (3) a text scan
  * of the serialized row and of every decoded/URL-decoded form readableStrings
  * yields, for any quoted key name.
  */
@@ -375,10 +377,20 @@ function identityHits(row, add) {
   const walk = (v, path, depth) => {
     if (depth > MAX_IDENTITY_DEPTH) { add('unsupported_row_structure'); return }
     if (typeof v === 'string') {
-      const t = v.trim()
-      if (UUID_ONLY.test(t) && IDENTITY_WORD.test(path)) hits.push([path, t.toLowerCase()])
-      if (t.startsWith('{') || t.startsWith('[')) {
-        try { walk(JSON.parse(t), path, depth + 1) } catch { /* text: covered by the scan below */ }
+      // The original string and every form the privacy scan's decoder yields
+      // (URL-decoded, '+' as space, nested rounds), each walked at THIS field's
+      // path, so a generic child (`id`) keeps its identity-bearing parent.
+      const seen = new Set()
+      for (const form of decodedForms(v, add)) {
+        const t = form.trim()
+        if (UUID_ONLY.test(t) && IDENTITY_WORD.test(path)) hits.push([path, t.toLowerCase()])
+        const open = t.search(/[{[]/)
+        const candidates = [t, open > 0 ? t.slice(open, Math.max(t.lastIndexOf('}'), t.lastIndexOf(']')) + 1) : '']
+        for (const c of candidates) {
+          if (!c || seen.has(c) || !(c.startsWith('{') || c.startsWith('['))) continue
+          seen.add(c)
+          try { walk(JSON.parse(c), path, depth + 1) } catch { /* text: covered by the scan below */ }
+        }
       }
     } else if (Array.isArray(v)) {
       v.forEach((x, i) => walk(x, `${path}[${i}]`, depth + 1))

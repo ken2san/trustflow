@@ -209,7 +209,7 @@ export function readableStrings(row, add) {
 }
 
 /** The string, its `+`-as-space variant, and each decoding round of both, bounded. */
-function decodedForms(text, add) {
+export function decodedForms(text, add) {
   const forms = new Set([text])
   let frontier = [text]
   for (let round = 0; round < MAX_DECODE_ROUNDS && frontier.length; round += 1) {

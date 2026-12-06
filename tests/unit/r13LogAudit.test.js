@@ -354,6 +354,10 @@ describe('r13 log audit — scan', () => {
       ['JSON decoded from a string value', l => { l.event_message = JSON.stringify({ meta: JSON.stringify({ owner: { id: FOREIGN } }) }) }],
       ['a dotted key inside decoded JSON', l => { l.event_message = JSON.stringify({ 'actor.uid': FOREIGN }) }],
       ['URL-encoded text', l => { l.event_message = `q=%7B%22counterpart_account_id%22%3A%22${FOREIGN}%22%7D` }],
+      ['URL-encoded JSON whose identity is the parent of a generic id', l => { l.event_message = encodeURIComponent(JSON.stringify({ owner: { id: FOREIGN } })) }],
+      ['URL-encoded JSON embedded in a query, parent identity', l => { l.event_message = `GET /x?state=${encodeURIComponent(JSON.stringify({ user: { id: FOREIGN } }))}` }],
+      ['doubly URL-encoded JSON, parent identity', l => { l.event_message = encodeURIComponent(encodeURIComponent(JSON.stringify({ issuer: { value: FOREIGN } }))) }],
+      ['form-encoded (+) JSON under an identity field', l => { l.log_attributes.contract = encodeURIComponent(JSON.stringify({ id: FOREIGN, note: 'a b' })).replace(/%20/g, '+') }],
       ['the run contract under a non-contract identity name', l => { l.log_attributes['issuer.id'] = CONTRACT }],
       ['a run grant under a contract name', l => { l.log_attributes['request.contract'] = G.owner }],
     ]
@@ -368,6 +372,7 @@ describe('r13 log audit — scan', () => {
     const clean = [
       ['the run contract under a dotted contract key', l => { l.log_attributes['request.sb.contract_id'] = CONTRACT }],
       ['a run grant nested in decoded JSON', l => { l.event_message = JSON.stringify({ meta: JSON.stringify({ credential: { id: G.cp_post } }) }) }],
+      ['the run contract in URL-encoded JSON under a contract parent', l => { l.event_message = encodeURIComponent(JSON.stringify({ contract: { id: CONTRACT } })) }],
       ['non-identity UUIDs (function, deployment, execution)', l => { l.log_attributes.deployment_id = FOREIGN; l.log_attributes['boot.function_id'] = FOREIGN }],
     ]
     for (const [name, mutate] of clean) {
