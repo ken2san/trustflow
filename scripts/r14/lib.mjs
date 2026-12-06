@@ -41,11 +41,23 @@ export const APPROVED_APP = 'https://project-trustflow.vercel.app'
 export const APPROVED_REMOTE = 'https://github.com/ken2san/trustflow.git'
 export const SMOKE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'smoke-production.mjs')
 export const SMOKE_PRELOAD = path.join(REPO_ROOT, 'scripts', 'r14', 'smokePinPreload.mjs')
+/** The reviewed request-time pin; a changed preload is refused before smoke starts. */
+export const SMOKE_PRELOAD_SHA256 = '426dd6659010f295c513f596e729494c6f2fcf45f198a1666785cf2f8b251094'
+/** What `privs.sql` must list (schema.name), each exactly once: 7 public, 14 private. */
+export const PRIVS_FUNCTIONS = Object.freeze([
+  ...['accept_invitation_delegated', 'append_delegated_counterpart_event', 'authorize_delegated_counterpart_append', 'counterpart_accept_receipt',
+    'lookup_guest_contract_by_token', 'read_delegated_counterpart_deal', 'reissue_guest_access'].map(n => `public.${n}`),
+  ...['agreement_snapshot_v1', 'counterpart_accept_precheck', 'counterpart_read_payload', 'normalized_email', 'resolve_counterpart_accept_grant',
+    'resolve_counterpart_append_grant', 'resolve_counterpart_read_grant', 'sha256_stable', 'shown_terms_v2', 'shown_terms_v2_from_snapshot',
+    'stable_stringify', 'v5_counterpart_reserved_fields_status', 'v5_counterpart_role_permits', 'valid_counterparty_name'].map(n => `private.${n}`),
+].sort())
 /** Production's Edge Functions before Row 14 (R14-1 asserts exactly these). */
 export const B0_SLUGS = Object.freeze(['delegated-owner-read', 'guest-contract-events', 'log-event',
   'manage-entry-agent-credential', 'reissue-guest-access', 'validate-invite-token'])
 /** The only environment a database child (psql, supabase db push) receives besides PGPASSWORD/PGOPTIONS. */
 const DB_CHILD_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR'])
+// The smoke child gets the same minimal set: no NODE_OPTIONS or other NODE_*
+// startup input can load another module or displace the pinned preload.
 export const MIGRATIONS = Object.freeze([
   '20261209120000_counterpart_accept_canonical.sql',
   '20261209130000_counterpart_delegated_accept.sql',
@@ -134,9 +146,10 @@ export function guardCommand(target, cmd, args) {
  * A context binds one target, the runner, the run dir and the environment.
  * `run` is injectable so every path is testable offline.
  */
-export function makeContext({ target, run = defaultRun, runDir, env = process.env, repo = REPO_ROOT, out = s => console.log(s), caSha256 = CA_SHA256 }) {
+export function makeContext({ target, run = defaultRun, runDir, env = process.env, repo = REPO_ROOT, out = s => console.log(s), caSha256 = CA_SHA256,
+  smokePreloadSha256 = SMOKE_PRELOAD_SHA256 }) {
   if (target !== PROD && target !== E2E) fail('no_target')
-  return { target, run, runDir, env, repo, out, caSha256 }
+  return { target, run, runDir, env, repo, out, caSha256, smokePreloadSha256 }
 }
 
 /** Run one guarded command; a non-zero exit is a failure unless the caller handles it. */
@@ -230,7 +243,8 @@ export function querySql(ctx, name, label) {
   if (!QUERIES.has(name)) fail(`not_a_query:${name}`)
   const outText = psqlReadOnly(ctx, name)
   if (!outText) fail(`empty_output:${name}`)
-  return { ok: true, sql: name, file: save(ctx, `${label}-${name.replace('.sql', '')}.txt`, `${outText}\n`) }
+  const text = `${outText}\n`
+  return { ok: true, sql: name, file: save(ctx, `${label}-${name.replace('.sql', '')}.txt`, text), sha256: sha256(text) }
 }
 
 /** Functions snapshot: every row ACTIVE with verify_jwt; normalized and saved. */
@@ -354,14 +368,40 @@ export function dryRunList(text) {
  * quiet check, dry run listing exactly MIGRATIONS; with apply, the push and
  * the post-apply assertion plus a privilege diff against E2E.
  */
-export function migrate(ctx, { apply = false, pin, e2ePrivs }) {
+/**
+ * The R14-0c E2E privilege evidence, bound by the digest recorded then and
+ * checked for the catalog shape privs.sql produces: one line per expected
+ * function (PRIVS_FUNCTIONS, each once), 8 `|` fields, booleans where
+ * booleans belong. Returns the exact text compared after the apply.
+ */
+export function readE2ePrivs(file, expectSha256) {
+  if (!/^[0-9a-f]{64}$/.test(expectSha256 ?? '')) fail('e2e_privs_sha256_required')
+  let buf
+  try { buf = readFileSync(file) } catch { fail('e2e_privs_unreadable') }
+  if (sha256(buf) !== expectSha256) fail('e2e_privs_sha256_mismatch')
+  const text = buf.toString('utf8')
+  const lines = text.endsWith('\n') ? text.slice(0, -1).split('\n') : null
+  if (!lines || lines.some(l => !l)) fail('e2e_privs_malformed')
+  const names = []
+  for (const l of lines) {
+    const f = l.split('|')
+    if (f.length !== 8 || !/^(public|private)\.[a-z0-9_]+\(.*\)$/.test(f[0]) || ![f[1], ...f.slice(4)].every(x => x === 't' || x === 'f')) {
+      fail('e2e_privs_malformed')
+    }
+    names.push(f[0].slice(0, f[0].indexOf('(')))
+  }
+  if (!same([...names].sort(), [...PRIVS_FUNCTIONS])) fail('e2e_privs_function_set_mismatch')
+  return text
+}
+
+export function migrate(ctx, { apply = false, pin, e2ePrivs, e2ePrivsSha256 }) {
   if (ctx.target !== PROD) fail('migrate_is_production_only')
   let want = null
   if (apply) {
-    // Everything the post-apply verdict needs is checked before any write.
+    // Everything the post-apply verdict needs is checked before any credential
+    // read or write: the E2E evidence by its recorded digest and shape.
     if (!e2ePrivs) fail('e2e_privs_required')
-    try { want = readFileSync(e2ePrivs, 'utf8') } catch { fail('e2e_privs_unreadable') }
-    if (!want.trim()) fail('e2e_privs_empty')
+    want = readE2ePrivs(e2ePrivs, e2ePrivsSha256)
     for (const f of ['dryrun-apply.txt', 'apply.txt', 'prod-privs.txt']) if (existsSync(path.join(assertRunDir(ctx), f))) fail(`already_recorded:${f}`)
   }
   checkoutAtPin(ctx, pin)
@@ -458,11 +498,13 @@ export function smoke(ctx) {
   if (!u || u.protocol !== 'https:' || u.hostname !== `${PROD.ref}.supabase.co` || u.port || u.pathname.replace(/\/$/, '') !== '') {
     fail('smoke_supabase_origin_not_approved')
   }
-  const env = { ...ctx.env }
-  delete env.TF_PROD_URL
+  let preload
+  try { preload = readFileSync(SMOKE_PRELOAD) } catch { fail('smoke_preload_missing') }
+  if (sha256(preload) !== ctx.smokePreloadSha256) fail('smoke_preload_changed')
   // The preload pins every request of the child to the approved origins and
-  // makes redirects errors, so the boundary holds at request time too.
-  const r = exec({ ...ctx, env }, 'node', ['--import', SMOKE_PRELOAD, SMOKE_SCRIPT], { stdio: 'inherit', allowFail: true })
+  // makes redirects errors, so the boundary holds at request time too. The
+  // child's environment is minimal (no TF_PROD_URL, no NODE_*).
+  const r = exec(ctx, 'node', ['--import', SMOKE_PRELOAD, SMOKE_SCRIPT], { stdio: 'inherit', allowFail: true, minimalEnv: true })
   if (r.status !== 0) fail('smoke_failed')
   return { ok: true, app: APPROVED_APP, supabase: `${PROD.ref}.supabase.co` }
 }
@@ -513,7 +555,7 @@ export function parseArgs(argv, allowed) {
 export function main({ target, operations, argv = process.argv.slice(2), env = process.env, run = defaultRun, exit = c => process.exit(c), out = s => console.log(s) }) {
   try {
     refuseForeignTarget(target, argv, env)
-    const { op, opts } = parseArgs(argv, ['run-dir', 'label', 'fn', 'expect', 'ezbr', 'prev', 'pin', 'gate', 'e2e-privs', 'sha', 'sql', 'expect-fail', 'e2e', 'b0'])
+    const { op, opts } = parseArgs(argv, ['run-dir', 'label', 'fn', 'expect', 'ezbr', 'prev', 'pin', 'gate', 'e2e-privs', 'e2e-privs-sha256', 'sha', 'sql', 'expect-fail', 'e2e', 'b0'])
     const handler = operations[op]
     if (!handler) fail(`unknown_operation:${op ?? ''}`)
     const ctx = makeContext({ target, run, runDir: opts['run-dir'], env, out })

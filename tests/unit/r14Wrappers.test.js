@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
-  AMBIGUOUS, APPROVED_REMOTE, B0_SLUGS, E2E, MIGRATIONS, PROD, R14Error, ROLLBACK_SOURCE, SMOKE_PRELOAD, SMOKE_SCRIPT, TARGET_FUNCTIONS,
+  AMBIGUOUS, APPROVED_REMOTE, B0_SLUGS, PRIVS_FUNCTIONS, SMOKE_PRELOAD_SHA256, readE2ePrivs, E2E, MIGRATIONS, PROD, R14Error, ROLLBACK_SOURCE, SMOKE_PRELOAD, SMOKE_SCRIPT, TARGET_FUNCTIONS,
   assertSql, baselineFunctions, deploy, dryRunList, fnRead, guardCommand, main, makeContext, migrate, push, querySql,
   refuseForeignTarget, rollback, secretsRead, smoke, verifyFinal,
 } from '../../scripts/r14/lib.mjs'
@@ -17,6 +17,9 @@ const PIN = 'a'.repeat(40)
 const SHA = 'b'.repeat(40)
 const BASE = 'c'.repeat(40)
 const H = n => String(n).repeat(64).slice(0, 64)
+/** A privs.sql-shaped evidence text: one line per expected function. */
+const PRIVS_TEXT = `${PRIVS_FUNCTIONS.map(n => `${n}(uuid)|t|search_path=""|postgres|f|f|f|${n.startsWith('public.') ? 't' : 'f'}`).join('\n')}\n`
+const sha = t => createHash('sha256').update(t).digest('hex')
 const FUNCS = ['delegated-owner-read', 'guest-contract-events', 'log-event', 'manage-entry-agent-credential', 'reissue-guest-access', 'validate-invite-token']
 const fnRows = (over = {}) => FUNCS.map((slug, i) => ({ slug, version: 10 + i, status: 'ACTIVE', verify_jwt: true, ezbr_sha256: H(i + 1), ...(over[slug] ?? {}) }))
 
@@ -329,15 +332,15 @@ describe('migrate', () => {
       rmSync(runDir, { recursive: true }); mkdirSync(runDir, { mode: 0o700 }); chmodSync(runDir, 0o700)
       const s = stub(rules)
       const e2ePrivs = path.join(root, 'e2e-privs-gate.txt')
-      writeFileSync(e2ePrivs, 'row|t\n')
-      expect(err(() => migrate(ctxFor(PROD, s.run), { pin: PIN, apply: true, e2ePrivs })).label, String(i)).toBe(label)
+      writeFileSync(e2ePrivs, PRIVS_TEXT)
+      expect(err(() => migrate(ctxFor(PROD, s.run), { pin: PIN, apply: true, e2ePrivs, e2ePrivsSha256: sha(PRIVS_TEXT) })).label, String(i)).toBe(label)
       expect(s.calls.some(c => c.cmd === 'supabase' && c.args.includes('--yes'))).toBe(false)
     })
   })
 
   it('apply: prerequisites are checked before any write; every failure after the push starts is ambiguous', () => {
     const e2ePrivs = path.join(root, 'e2e-privs.txt')
-    writeFileSync(e2ePrivs, 'row|t\n')
+    writeFileSync(e2ePrivs, PRIVS_TEXT)
     const post = res => ({ when: (c, a) => c === 'psql' && a.some(x => x.endsWith('postapply.sql')), res })
     const privs = res => ({ when: (c, a) => c === 'psql' && a.some(x => x.endsWith('privs.sql')), res })
     const apply = res => ({ when: (c, a) => c === 'supabase' && a.includes('--yes'), res })
@@ -346,16 +349,24 @@ describe('migrate', () => {
       fresh()
       if (over.before) over.before()
       const s = stub([...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry(dryOut), ...extra])
-      return { s, r: (() => { try { return migrate(ctxFor(PROD, s.run), { pin: PIN, apply: true, e2ePrivs: over.e2ePrivs ?? e2ePrivs }) } catch (e) { return e } })() }
+      return { s, r: (() => { try { return migrate(ctxFor(PROD, s.run), { pin: PIN, apply: true, e2ePrivs: over.e2ePrivs ?? e2ePrivs,
+        e2ePrivsSha256: 'sha' in over ? over.sha : sha(PRIVS_TEXT) }) } catch (e) { return e } })() }
     }
-    const ok = go([apply({ status: 0 }), post({ stdout: 'PASS' }), privs({ stdout: 'row|t' })])
+    const same = { stdout: PRIVS_TEXT.trimEnd() }
+    const ok = go([apply({ status: 0 }), post({ stdout: 'PASS' }), privs(same)])
     expect(ok.r).toEqual({ ok: true, mode: 'apply', files: 5 })
     const db = ok.s.calls.find(c => c.cmd === 'supabase' && c.args.includes('--yes'))
     expect(Object.keys(db.env).sort()).toEqual(['HOME', 'PATH', 'PGPASSWORD'])
 
     // Before any write: missing/empty E2E evidence or an occupied output path → exit 1, no push.
+    const write = (name, text) => () => writeFileSync(path.join(root, name), text)
+    const wrongShape = PRIVS_TEXT.replace('public.reissue_guest_access(uuid)', 'public.something_else(uuid)')
     for (const [over, label] of [[{ e2ePrivs: path.join(root, 'nope') }, 'e2e_privs_unreadable'],
-      [{ before: () => writeFileSync(path.join(root, 'empty'), ''), e2ePrivs: path.join(root, 'empty') }, 'e2e_privs_empty'],
+      [{ sha: undefined }, 'e2e_privs_sha256_required'],
+      [{ sha: 'f'.repeat(64) }, 'e2e_privs_sha256_mismatch'],
+      [{ before: write('stale', 'row|t\n'), e2ePrivs: path.join(root, 'stale'), sha: sha('row|t\n') }, 'e2e_privs_malformed'],
+      [{ before: write('empty', ''), e2ePrivs: path.join(root, 'empty'), sha: sha('') }, 'e2e_privs_malformed'],
+      [{ before: write('other', wrongShape), e2ePrivs: path.join(root, 'other'), sha: sha(wrongShape) }, 'e2e_privs_function_set_mismatch'],
       [{ before: () => writeFileSync(path.join(runDir, 'apply.txt'), 'old', { mode: 0o600 }) }, 'already_recorded:apply.txt']]) {
       const { s, r } = go([apply({ status: 0 })], over)
       expect([r.label, r.exitCode]).toEqual([label, 1])
@@ -368,8 +379,8 @@ describe('migrate', () => {
       [[apply({ status: 0 }), post({ stdout: 'FAIL:history_count' })], 'postapply_unverified:assert_failed:postapply.sql:history_count'],
       [[apply({ status: 0 }), post({ status: 2 })], 'postapply_unverified:sql_error:postapply.sql'],
       [[apply({ status: 0 }), post({ stdout: 'PASS' }), privs({ status: 2 })], 'privileges_unverified:sql_error:privs.sql'],
-      [[apply({ status: 0 }), post({ stdout: 'PASS' }), privs({ stdout: 'row|f' })], 'privileges_differ_from_e2e'],
-      [[apply({ status: 1 }), post({ stdout: 'PASS' }), privs({ stdout: 'row|t' })], 'apply_reported_failure_but_postapply_passes'],
+      [[apply({ status: 0 }), post({ stdout: 'PASS' }), privs({ stdout: PRIVS_TEXT.trimEnd().replace('|t\n', '|f\n') })], 'privileges_differ_from_e2e'],
+      [[apply({ status: 1 }), post({ stdout: 'PASS' }), privs(same)], 'apply_reported_failure_but_postapply_passes'],
     ]
     for (const [extra, label] of cases) {
       const { r } = go(extra)
@@ -442,7 +453,21 @@ describe('smoke target preflight (offline, before any request)', () => {
     expect(s.calls).toHaveLength(1)
     expect(s.calls[0].args).toEqual(['--import', SMOKE_PRELOAD, SMOKE_SCRIPT])
     expect(s.calls[0].env.TF_PROD_URL).toBeUndefined()
+    expect(Object.keys(s.calls[0].env).sort()).toEqual(['HOME'])
     expect(s.calls[0].stdio).toBe('inherit')
+  })
+
+  it('a changed or missing preload, and NODE_* startup input, never reach a smoke child', () => {
+    envFile(`VITE_SUPABASE_URL=https://${PROD.ref}.supabase.co\n`)
+    const s = stub([nodeRule])
+    const changed = makeContext({ target: PROD, run: s.run, runDir, repo, env: { HOME: home }, smokePreloadSha256: H(4) })
+    expect(err(() => smoke(changed)).label).toBe('smoke_preload_changed')
+    expect(s.calls).toEqual([])
+    const ok = stub([nodeRule])
+    smoke(makeContext({ target: PROD, run: ok.run, runDir, repo, env: { HOME: home, PATH: '/usr/bin', NODE_OPTIONS: '--require /tmp/evil.js',
+      NODE_EXTRA_CA_CERTS: '/tmp/ca', NODE_TLS_REJECT_UNAUTHORIZED: '0', HTTPS_PROXY: 'http://proxy' } }))
+    expect(Object.keys(ok.calls[0].env).sort()).toEqual(['HOME', 'PATH'])
+    expect(SMOKE_PRELOAD_SHA256).toBe(sha(readFileSync(SMOKE_PRELOAD)))
   })
 
   it('refuses with no child started, never echoing the configured value', () => {
@@ -478,6 +503,28 @@ describe('smoke request-time pin (preload in the child)', () => {
       await expect(f(bad)).rejects.toThrow(/refused a destination/)
     }
     expect(seen).toHaveLength(2)
+  })
+})
+
+describe('E2E privilege evidence (R14-0c → R14-5)', () => {
+  it('query-sql reports the digest R14-0c records; readE2ePrivs accepts only that digest and the privs.sql shape', () => {
+    const s = stub([opOk, { when: is('psql'), res: { stdout: PRIVS_TEXT.trimEnd() } }])
+    const r = querySql(ctxFor(E2E, s.run), 'privs.sql', 'e2e')
+    expect(r.sha256).toBe(sha(PRIVS_TEXT))
+    expect(readE2ePrivs(r.file, r.sha256)).toBe(PRIVS_TEXT)
+    const p = path.join(root, 'x.txt')
+    const cases = [
+      [PRIVS_TEXT.replace(/\n$/, ''), 'e2e_privs_malformed'],
+      [PRIVS_TEXT.replace('|postgres|', '|postgres|x|'), 'e2e_privs_malformed'],
+      [PRIVS_TEXT.replace('|t|search_path', '|yes|search_path'), 'e2e_privs_malformed'],
+      [PRIVS_TEXT + PRIVS_TEXT.split('\n')[0] + '\n', 'e2e_privs_function_set_mismatch'],
+      [PRIVS_TEXT.split('\n').slice(1).join('\n'), 'e2e_privs_function_set_mismatch'],
+    ]
+    for (const [text, label] of cases) {
+      writeFileSync(p, text)
+      expect(err(() => readE2ePrivs(p, sha(text))).label, label).toBe(label)
+    }
+    expect(PRIVS_FUNCTIONS).toHaveLength(21)
   })
 })
 

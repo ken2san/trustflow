@@ -13,7 +13,7 @@
 //   query-sql    --sql privs.sql|record.sql --label L
 //   push         --sha <40-hex>           (pushes exactly <sha>:refs/heads/main to the release repo URL)
 //   migrate      --pin <sha>              (gate + dry run only)
-//   apply        --pin <sha> --e2e-privs <file>
+//   apply        --pin <sha> --e2e-privs <file> --e2e-privs-sha256 <digest recorded at R14-0c>
 //   deploy       --fn F --ezbr <target> --prev <label> --pin <sha>
 //   rollback     --fn F --ezbr <B0 ezbr> --prev <label>
 //   smoke                                  (preflight, then smoke-production.mjs)
@@ -25,7 +25,7 @@ export const operations = {
   ...sharedOperations,
   push: (ctx, o) => push(ctx, { sha: o.sha }),
   migrate: (ctx, o) => migrate(ctx, { pin: o.pin }),
-  apply: (ctx, o) => migrate(ctx, { apply: true, pin: o.pin, e2ePrivs: o['e2e-privs'] }),
+  apply: (ctx, o) => migrate(ctx, { apply: true, pin: o.pin, e2ePrivs: o['e2e-privs'], e2ePrivsSha256: o['e2e-privs-sha256'] }),
   smoke: ctx => smoke(ctx),
   'baseline-functions': (ctx, o) => baselineFunctions(ctx, o.label ?? 'b0'),
   'verify-final': (ctx, o) => verifyFinal(ctx, { label: o.label ?? 'final', b0Label: o.b0 ?? 'b0', e2eFile: o.e2e }),
