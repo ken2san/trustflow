@@ -115,6 +115,8 @@ export const JOIN_REQUIRED = Object.freeze({
   'delegated-owner-read 403': 'delegated_read_refusal',
   'delegated-counterpart-accept 403': 'delegated_accept_refusal',
 })
+/** The fake grant id the teardown probes send (r13-fixture-helper FAKE_GRANT); never a run grant. */
+export const SYNTHETIC_TEARDOWN_GRANT = '00000000-0000-4000-8000-000000000000'
 /** Clock skew allowed between this machine and the platform when placing a row in its step window. */
 export const STEP_SKEW_MS = 5_000
 const ZONED = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/
@@ -341,7 +343,11 @@ function bindAnchors({ rows, sourcesChecked, corr, add }) {
     parsed.push({ t: tsMs(e), ua, route, status, exec, fnId,
       conflict: ua.conflict || f.pathname.conflict || f.status.conflict || f.exec.conflict || f.fnId.conflict })
   }
-  const runGrants = new Set([...Object.values(corr.grants), '00000000-0000-4000-8000-000000000000'])
+  // Required refusal joins accept only the four run grants. The synthetic grant
+  // is used by the teardown probes alone (503, no join required), so only the
+  // teardown leg's function logs may name it.
+  const runGrants = new Set(Object.values(corr.grants))
+  const teardownGrants = new Set([...runGrants, SYNTHETIC_TEARDOWN_GRANT])
   // function_logs by execution id: the row's function id and, when its message
   // is one JSON object (what the handlers log), that parsed record.
   const execIndex = new Map()
@@ -398,7 +404,7 @@ function bindAnchors({ rows, sourcesChecked, corr, add }) {
         for (const [, field, id] of line.raw.matchAll(UUID_FIELDS)) {
           const v = id.toLowerCase()
           if ((field.toLowerCase() === 'contract_id' && v !== corr.contractId && m.step !== 'teardown')
-            || (field.toLowerCase() === 'credential_id' && !runGrants.has(v))) add(`join_conflict:${label}`)
+            || (field.toLowerCase() === 'credential_id' && !(m.step === 'teardown' ? teardownGrants : runGrants).has(v))) add(`join_conflict:${label}`)
         }
       }
     }

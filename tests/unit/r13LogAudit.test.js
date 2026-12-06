@@ -3,8 +3,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathS
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { JOIN_REQUIRED, MARKED_STEPS, auditR13Logs, readCorrelations, readNeedles, runDirs, runR13Audit, summary } from '../../scripts/agents/r13-log-audit.mjs'
+import { JOIN_REQUIRED, MARKED_STEPS, SYNTHETIC_TEARDOWN_GRANT, auditR13Logs, readCorrelations, readNeedles, runDirs, runR13Audit, summary } from '../../scripts/agents/r13-log-audit.mjs'
 import { INGEST_LAG_MS, REQUIRED_LOG_SOURCES } from '../../scripts/agents/accept-log-audit.mjs'
+import { FAKE_GRANT } from '../../scripts/agents/r13-fixture-helper.mjs'
 
 const RUN = 'r13-01'
 const CONTRACT = '33333333-3333-4333-8333-333333333333'
@@ -253,6 +254,30 @@ describe('r13 log audit — scan', () => {
     expect(r4.ok).toBe(false)
     expect(r4.findings).toEqual(expect.arrayContaining(['anchor_execution_reused:revoke', 'join_missing:revoke']))
     expect(r4.anchors.revoke.joined).toBe(3)
+  })
+
+  it('the synthetic teardown grant never satisfies a required 403 join, and only the teardown leg may name it', () => {
+    const { corr, needles } = setup()
+    const run = rows => auditR13Logs({ logs: bundle(rows), corr, needles, nowMs: NOW })
+    expect(FAKE_GRANT.split('.')[0]).toBe(SYNTHETIC_TEARDOWN_GRANT)
+    for (const [ua, leg] of [[UA.revoke, 'revoke'], [UA.p7a, 'phase2a'], [UA.p7b, 'phase2b'], [UA.canary, 'cp_accept_canary']]) {
+      const rows = cleanRows()
+      const l = refusalLogOf(rows, ua)
+      const r0 = JSON.parse(l.event_message)
+      r0.credential_id = SYNTHETIC_TEARDOWN_GRANT
+      l.event_message = JSON.stringify(r0)
+      const r = run(rows)
+      expect(r.ok, leg).toBe(false)
+      expect(r.runCorrelated, leg).toBe('none')
+      expect(r.findings, leg).toEqual(expect.arrayContaining([`join_missing:${leg}`, `join_conflict:${leg}`]))
+    }
+    // A teardown 503 whose function log names the synthetic grant stays clean.
+    const td = cleanRows()
+    const probe = markedRows(td, UA.teardown)[0]
+    td.function_logs.push(fnLog(probe, JSON.stringify({ fn: routeOf(probe), delegated_closed: 'off', credential_id: SYNTHETIC_TEARDOWN_GRANT })))
+    const rt = run(td)
+    expect(rt).toMatchObject({ ok: true, findings: [] })
+    expect(rt.anchors.teardown.joined).toBe(1)
   })
 
   it('unrelated unmarked traffic in the owner window does not satisfy the owner agent leg', () => {
