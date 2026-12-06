@@ -35,8 +35,8 @@
 //                 200 (private, no-store; holds the acceptance event) → revoke
 //   append        flag ENTRY_DELEGATED_COUNTERPART_APPEND on: issue
 //                 {payment.reported} → append 201 → replay 200 (same event) → revoke
-//   revoke-all    recovery: resolve unknown issues by evidence, revoke every live
-//                 grant this counterpart holds on the deal, require per-grant REVOKED
+//   revoke-all    recovery: revoke every live grant this counterpart holds on the
+//                 deal, require per-grant REVOKED; an unknown issue stays unresolved
 //   session-check after Kenji signs the counterpart session out: exit 0 only if
 //                 the handed-over refresh token is refused
 // Stages are single-shot and ordered; a stage counts as done only when its
@@ -246,8 +246,7 @@ export function makeApi({ fetchImpl, pub }) {
     const r = await fetchImpl(`${PROD_ORIGIN}/functions/v1/${fn}`, { method: 'POST', headers, body: JSON.stringify(body) })
     let json = null
     try { json = JSON.parse(await r.text()) } catch { /* status only */ }
-    const date = Date.parse(r.headers?.get?.('date') ?? '')
-    return { status: r.status, json, cacheControl: r.headers?.get?.('cache-control') ?? null, serverNow: Number.isFinite(date) ? date : null }
+    return { status: r.status, json, cacheControl: r.headers?.get?.('cache-control') ?? null }
   }
   return {
     issue: (token, contractId, scopes, expiresAt, invite) => call('manage-entry-agent-credential', { bearer: token,
@@ -433,12 +432,11 @@ export async function revokeAll({ dir, deps }) {
     if (ls.status !== 200 || !Array.isArray(ls.json?.grants)) return ambiguous(`list_failed:${ls.status}`)
     const known = stages.map(r => r.grant_id).filter(Boolean)
     // An issue whose outcome is unknown cannot be bound to any listed row (the
-    // id is server-generated). It is resolved only when the SERVER's clock (the
-    // API's Date header) is past the request's own requested expiry, which the
-    // issue RPC enforces: anything it made is then expired and inert.
-    if (!Number.isFinite(ls.serverNow)) return ambiguous('server_time_unavailable')
-    const pending = stages.filter(r => PENDING.has(r.status))
-    const unresolved = pending.filter(r => !(ls.serverNow > Date.parse(r.requested_expires_at)))
+    // id is server-generated), and the product API exposes no database-clock
+    // reading to prove its requested expiry has passed. So the tool never
+    // clears it: every listed grant is still revoked and read back, but the run
+    // stays unresolved (exit 3), contained by the flag being off (card).
+    const unresolved = stages.filter(r => PENDING.has(r.status))
     const targets = ls.json.grants.filter(g => g && !g.revoked_at).map(g => g.id)
     for (const id of targets) {
       try { await api.revoke(session.token, deal.contract_id, id) } catch { /* the readback decides */ }

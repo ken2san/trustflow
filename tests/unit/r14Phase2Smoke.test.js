@@ -292,34 +292,23 @@ describe('revoke-all (recovery)', () => {
     expect(fake.grants.find(g => g.id.endsWith('ee')).revoked_at).not.toBeNull()
   })
 
-  it("an unknown issue is resolved only by the server's clock passing its requested expiry; a look-alike grant never resolves it", async () => {
+  it('an unknown issue is never cleared by the tool: listed grants are still revoked and read back, the run stays unresolved', async () => {
     ready()
     const pending = { stage: 'accept', status: 'issue_outcome_unknown', scopes: ['read', 'accept'],
       requested_expires_at: new Date(NOW + 3_600_000).toISOString(), started_at: new Date(NOW - 10 * 60_000).toISOString() }
     writePrivate(STATE_FILE, { counterpart_user_id: USER, recovery_required: true, accept: pending })
-    // Nothing listed, 10 minutes later: unresolved.
     const e = await err(() => revokeAll({ dir, deps: depsFor(fakeProd()) }))
     expect([e.label, e.exitCode]).toEqual(['issue_outcome_unresolved:accept', 3])
     expect(state().recovery_required).toBe(true)
-    // A same-scope grant created after the request is revoked, but does not resolve the request.
+    // A same-scope grant is revoked and confirmed, yet does not resolve the request; nor does any amount of time.
     const lookalike = fakeProd()
+    lookalike.clock.now = NOW + 7_200_000
     lookalike.grants.push({ id: 'aaaaaaaa-0000-4000-8000-0000000000a1', secret: 'a'.repeat(64), scopes: ['read', 'accept'], revoked_at: null,
       expires_at: pending.requested_expires_at, created_at: new Date(NOW - 9 * 60_000).toISOString() })
-    const e1 = await err(() => revokeAll({ dir, deps: depsFor(lookalike) }))
+    const e1 = await err(() => revokeAll({ dir, deps: depsFor(lookalike, { now: () => NOW + 7_200_000 }) }))
     expect([e1.label, e1.exitCode]).toEqual(['issue_outcome_unresolved:accept', 3])
     expect(lookalike.grants[0].revoked_at).not.toBeNull()
-    // The local clock is not authority: only the server's Date header counts.
-    const e2 = await err(() => revokeAll({ dir, deps: depsFor(fakeProd(), { now: () => NOW + 7_200_000 }) }))
-    expect(e2.label).toBe('issue_outcome_unresolved:accept')
-    const late = fakeProd()
-    late.clock.now = NOW + 3_601_000
-    expect(await revokeAll({ dir, deps: depsFor(late) })).toMatchObject({ ok: true })
-    expect(state().recovery_required).toBe(false)
-    // No server time at all: ambiguous.
-    writePrivate(STATE_FILE, { counterpart_user_id: USER, recovery_required: true, accept: pending })
-    const noDate = fakeProd()
-    const bare = { ...depsFor(noDate), fetchImpl: async (u, i) => { const r = await noDate.fetchImpl(u, i); return new Response(await r.text(), { status: r.status }) } }
-    expect((await err(() => revokeAll({ dir, deps: bare }))).label).toBe('server_time_unavailable')
+    expect(state().recovery).toMatchObject({ targets: ['aaaaaaaa-0000-4000-8000-0000000000a1'], unrevoked: [], unresolved_issues: ['accept'], contained: false })
 
     writePrivate(STATE_FILE, { counterpart_user_id: USER, read: { stage: 'read', status: 'revocation_unconfirmed', grant_id: 'aaaaaaaa-0000-4000-8000-0000000000ff', started_at: new Date(NOW).toISOString() } })
     const e3 = await err(() => revokeAll({ dir, deps: depsFor(fakeProd()) }))
