@@ -40,16 +40,22 @@
 //               the structured user-agent field must carry each marker on
 //               EXACTLY the step's expected (route, status) rows, all inside
 //               that step's own window (+/- STEP_SKEW_MS), each with an
-//               execution id; function_logs rows joined by execution id must
-//               not name another contract or a grant outside the run. A
-//               (route, status) whose handler always logs (JOIN_REQUIRED:
-//               the 403 refusals) must have an affirmative join: exactly one
-//               parsed refusal record of that route's handler, from the same
-//               function id, under an execution id no other marked request
-//               uses, naming the run's contract and a run grant (or none),
-//               or the audit fails. Any other
-//               row without a function log is `unverifiable`: reported and
-//               counted, never counted as joined;
+//               execution id. Hosted function_logs carry no per-request key
+//               (execution_id names an isolate shared by many requests;
+//               their request_id is the isolate's boot request), so refusals
+//               are joined per ISOLATE: for each execution_id and refusal
+//               kind (JOIN_REQUIRED, the 403s), the number of 403 edge rows
+//               must EQUAL the number of structured refusal records of that
+//               route's handler, each naming the run's contract (or none on
+//               accept) and a run grant or none. Every function_logs line
+//               must come from its isolate's function and name no other
+//               contract or grant (the synthetic teardown grant only on a
+//               non-refusal line of a teardown isolate). Unmarked edge rows
+//               must be exactly the reused Row 4 agent's known unmarked
+//               requests (ROW4_UNMARKED) inside the Row 4 window; anything
+//               else fails. No row is joined to a single function log line:
+//               2xx/409/410/503 rows are `unverifiable`, counted, never
+//               counted as joined;
 //   privacy     no captured row in any source holds any of the four grant
 //               tokens, an 8-hex window of any grant secret, sha256 of any
 //               secret (= its secret_hash), the Row 4 canary secret, the
@@ -100,14 +106,15 @@ export const MARKED_STEPS = Object.freeze([
     'delegated-counterpart-read 503': 1, 'log-event 503': 1, 'delegated-owner-read 503': 1, 'delegated-counterpart-accept 503': 1 } },
 ])
 /**
- * (route, status) pairs whose handler always writes a function log line under
- * the request's execution id, keyed by the field that line carries: every 403
+ * (route, status) pairs whose handler always writes a function log line in the
+ * request's isolate, keyed by the field that line carries: every 403
  * delegation_refused answer goes through the route's refuse(), which logs
  * contract_id and credential_id (delegated-counterpart-read via
  * _shared/delegatedCounterpartReadHandler.ts, log-event via log-event/index.ts
  * and _shared/delegatedCounterpartAppendHandler.ts, delegated-owner-read and
- * delegated-counterpart-accept in their index.ts). A marked row of one of these
- * without that line fails the audit. 2xx/409/503 answers log nothing by design.
+ * delegated-counterpart-accept in their index.ts). Joined per isolate (see
+ * bindAnchors): a missing, extra or invalid refusal record fails the audit.
+ * 2xx/409/410/503 answers log nothing by design.
  */
 export const JOIN_REQUIRED = Object.freeze({
   'delegated-counterpart-read 403': 'delegated_counterpart_read_refusal',
@@ -115,7 +122,24 @@ export const JOIN_REQUIRED = Object.freeze({
   'delegated-owner-read 403': 'delegated_read_refusal',
   'delegated-counterpart-accept 403': 'delegated_accept_refusal',
 })
-/** The fake grant id the teardown probes send (r13-fixture-helper FAKE_GRANT); never a run grant. */
+/** The handler route that writes each refusal kind. */
+const REFUSAL_ROUTE = Object.freeze(Object.fromEntries(Object.entries(JOIN_REQUIRED).map(([k, f]) => [f, k.split(' ')[0]])))
+/**
+ * The reused Row 4 agent (counterpart-accept-agent.mjs, pinned) marks only its
+ * canary and its accept. Its other requests carry the default Node User-Agent:
+ * the invitation preview (200), "no grant is refused" (403), "a grant with a
+ * bearer (mixed) is refused" (403), the same-request replay (200), "the real
+ * grant with a bearer (mixed) is refused" (403), "another display name is a
+ * different intent" (409) and the consumed-invite preview (410). Unmarked
+ * function_edge_logs rows must be exactly this multiset, inside the Row 4 step
+ * window; any other unmarked row fails the audit.
+ */
+export const ROW4_UNMARKED = Object.freeze({
+  'validate-invite-token 200': 1, 'delegated-counterpart-accept 403': 3, 'delegated-counterpart-accept 200': 1,
+  'delegated-counterpart-accept 409': 1, 'validate-invite-token 410': 1,
+})
+const ROW4_UNMARKED_LABEL = 'cp_accept_unmarked'
+/** The fake grant id (and contract id) the teardown probes send (r13-fixture-helper FAKE_GRANT); never a run grant. */
 export const SYNTHETIC_TEARDOWN_GRANT = '00000000-0000-4000-8000-000000000000'
 /** Clock skew allowed between this machine and the platform when placing a row in its step window. */
 export const STEP_SKEW_MS = 5_000
@@ -256,9 +280,9 @@ const tsMs = e => (e && typeof e === 'object' ? zonedMs(e.timestamp) : NaN)
 /**
  * Audit a parsed bundle against the run's correlation and needles. Returns
  * { ok, sourcesChecked, runCorrelated, joins, anchors, findings }; labels and
- * counts only. runCorrelated: 'none' (any anchor or join finding), 'partial'
- * (every marker bound, but some rows have no function log: unverifiable),
- * 'full' (every marked row joined to its function log).
+ * counts only. runCorrelated: 'none' (any anchor, join or unmarked finding),
+ * 'partial' (every marker bound and every isolate's refusals balanced, but
+ * some rows can have no function log: unverifiable), 'full' (no such rows).
  */
 export function auditR13Logs({ logs, corr, needles, nowMs = Date.now() }) {
   const findings = []
@@ -289,7 +313,7 @@ export function auditR13Logs({ logs, corr, needles, nowMs = Date.now() }) {
     required: legs.reduce((n, a) => n + a.required, 0),
     unverifiable: legs.reduce((n, a) => n + a.unverifiable, 0),
   }
-  const runCorrelated = findings.some(f => /^(anchor_|join_)/.test(f)) ? 'none' : joins.unverifiable ? 'partial' : 'full'
+  const runCorrelated = findings.some(f => /^(anchor_|join_|unmarked_)/.test(f)) ? 'none' : joins.unverifiable ? 'partial' : 'full'
   return { ok: findings.length === 0 && sourcesChecked.length === REQUIRED_LOG_SOURCES.length, sourcesChecked, runCorrelated, joins, anchors, findings }
 }
 
@@ -317,20 +341,47 @@ const ROUTE_RE = /^\/functions\/v1\/([a-z][a-z-]{0,62})$/
 // Matches the field in a row's own JSON and in JSON nested inside a string (escaped quotes).
 const UUID_FIELDS = /\\*"(contract_id|credential_id)\\*"\s*:\s*\\*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi
 
+/** One parsed function_logs line: its isolate, function and structured record (if any). */
+function parseFnLog(e) {
+  const f = rowFields(e)
+  let record = null
+  try {
+    const v = typeof e.event_message === 'string' ? JSON.parse(e.event_message.trim()) : null
+    if (v && typeof v === 'object' && !Array.isArray(v)) record = v
+  } catch { /* not a structured record (boot/shutdown text) */ }
+  const kinds = record ? Object.keys(record).filter(k => Object.hasOwn(REFUSAL_ROUTE, k)) : []
+  return {
+    exec: f.exec.present && !f.exec.conflict ? f.exec.value : null,
+    fnId: f.fnId.present && !f.fnId.conflict ? f.fnId.value : null,
+    conflict: f.exec.conflict || f.fnId.conflict, record, kinds, raw: JSON.stringify(e),
+  }
+}
+
 /**
- * Bind each step to structured request evidence: its marker on exactly the
- * expected (route, status) rows in its own window, each with an execution id;
- * function_logs rows joined by execution id must come from the same function and
- * not name another contract or a grant outside the run; a JOIN_REQUIRED row
- * must join to exactly one structured refusal record of its handler; an
- * execution id shared by two marked requests binds neither.
- * Rows carrying no run marker bind nothing. Returns per leg
- * { rows, joined, required, unverifiable, bound }.
+ * Bind each step to structured request evidence, per marker: exactly the
+ * expected (route, status) rows inside the step's window, each with an
+ * execution id (isolate). Then, per isolate:
+ *   - its edge rows share one function id, and every function_logs line in it
+ *     carries that function id;
+ *   - for each refusal kind, the 403 edge rows (marked and Row 4 unmarked)
+ *     equal the valid structured refusal records: record.fn is the kind's
+ *     route, a non-empty reason, contract_id the run's (null only on accept),
+ *     credential_id null or one of the four run grants. An invalid record is
+ *     `join_conflict` and does not count; any imbalance is
+ *     `join_count_mismatch:<kind>` plus `join_missing:<leg>` for each leg with
+ *     a 403 of that kind in the isolate;
+ *   - no line names another contract or a grant outside the run (the
+ *     synthetic teardown grant/contract only on a non-refusal line of an
+ *     isolate that served a teardown probe).
+ * Unmarked rows must be exactly ROW4_UNMARKED inside the Row 4 window. Returns
+ * per leg { rows, joined, required, unverifiable, bound }.
  */
 function bindAnchors({ rows, sourcesChecked, corr, add }) {
   const edge = sourcesChecked.includes('function_edge_logs') ? rows.function_edge_logs : []
-  const allMarkers = new Set(corr.markers.map(m => m.marker))
-  const fnLogs = sourcesChecked.includes('function_logs') ? rows.function_logs : []
+  const fnLogs = (sourcesChecked.includes('function_logs') ? rows.function_logs : []).filter(e => e && typeof e === 'object').map(parseFnLog)
+  const labelOf = m => (m.field === 'accept_user_agent' ? `${m.step}_accept` : m.field === 'canary_user_agent' && m.step === 'cp_accept' ? `${m.step}_canary`
+    : m.field === 'agent_user_agent' ? `${m.step}_agent` : m.step)
+  const legByMarker = new Map(corr.markers.map(m => [m.marker, labelOf(m)]))
   const parsed = []
   for (const e of edge) {
     if (!e || typeof e !== 'object') continue
@@ -340,76 +391,88 @@ function bindAnchors({ rows, sourcesChecked, corr, add }) {
     const status = f.status.present && !f.status.conflict ? f.status.value : null
     const exec = f.exec.present && !f.exec.conflict && EXEC_ID_RE.test(f.exec.value) ? f.exec.value : null
     const fnId = f.fnId.present && !f.fnId.conflict ? f.fnId.value : null
-    parsed.push({ t: tsMs(e), ua, route, status, exec, fnId,
+    const leg = legByMarker.get(ua.value) ?? null
+    parsed.push({ t: tsMs(e), ua, route, status, exec, fnId, leg, kind: JOIN_REQUIRED[`${route} ${status}`] ?? null,
       conflict: ua.conflict || f.pathname.conflict || f.status.conflict || f.exec.conflict || f.fnId.conflict })
   }
-  // Required refusal joins accept only the four run grants. The synthetic grant
-  // is used by the teardown probes alone (503, no join required), so only the
-  // teardown leg's function logs may name it.
+
+  // Unmarked rows: exactly the reused Row 4 agent's known requests, in its window.
+  const row4 = corr.markers.find(m => m.step === 'cp_accept')
+  const unmarked = parsed.filter(p => p.leg === null)
+  for (const p of unmarked) p.leg = ROW4_UNMARKED_LABEL
+  let unmarkedOk = true
+  const unmarkedFail = l => { unmarkedOk = false; add(l) }
+  if (unmarked.some(p => p.conflict || p.route === null || p.status === null || p.exec === null)) unmarkedFail('unmarked_unparsed')
+  if (unmarked.some(p => !Number.isFinite(p.t) || p.t < row4.fromMs || p.t > row4.toMs)) unmarkedFail('unmarked_outside_row4_window')
+  const unmarkedGot = {}
+  for (const p of unmarked) { const k = `${p.route} ${p.status}`; unmarkedGot[k] = (unmarkedGot[k] ?? 0) + 1 }
+  if (!Object.keys({ ...unmarkedGot, ...ROW4_UNMARKED }).every(k => unmarkedGot[k] === ROW4_UNMARKED[k])) unmarkedFail('unmarked_unexplained')
+
   const runGrants = new Set(Object.values(corr.grants))
-  const teardownGrants = new Set([...runGrants, SYNTHETIC_TEARDOWN_GRANT])
-  // function_logs by execution id: the row's function id and, when its message
-  // is one JSON object (what the handlers log), that parsed record.
-  const execIndex = new Map()
-  for (const e of fnLogs) {
-    if (!e || typeof e !== 'object') continue
-    const f = rowFields(e)
-    if (!f.exec.present || f.exec.conflict) continue
-    let record = null
-    try {
-      const v = typeof e.event_message === 'string' ? JSON.parse(e.event_message.trim()) : null
-      if (v && typeof v === 'object' && !Array.isArray(v)) record = v
-    } catch { /* not a structured record */ }
-    if (!execIndex.has(f.exec.value)) execIndex.set(f.exec.value, [])
-    execIndex.get(f.exec.value).push({ fnId: f.fnId.present && !f.fnId.conflict ? f.fnId.value : null, fnIdConflict: f.fnId.conflict, record, raw: JSON.stringify(e) })
+  const legsIn = exec => [...new Set(parsed.filter(p => p.exec === exec).map(p => p.leg))]
+  const conflictIn = exec => { for (const l of (exec ? legsIn(exec) : [])) add(`join_conflict:${l}`); if (!exec || !legsIn(exec).length) add('join_conflict:unbound_isolate') }
+
+  // Per isolate: one function; every line from it; refusal records valid and balanced.
+  const isolates = new Set([...parsed.map(p => p.exec), ...fnLogs.map(l => l.exec)].filter(Boolean))
+  const balanced = new Set()
+  for (const exec of isolates) {
+    const rowsIn = parsed.filter(p => p.exec === exec)
+    const fnIds = new Set(rowsIn.map(p => p.fnId))
+    const fnId = fnIds.size === 1 ? [...fnIds][0] : null
+    if (rowsIn.length && (fnId === null)) conflictIn(exec)
+    const lines = fnLogs.filter(l => l.exec === exec)
+    const teardownIsolate = rowsIn.some(p => p.leg === 'teardown')
+    const validCount = {}
+    for (const l of lines) {
+      if (l.conflict || (rowsIn.length && l.fnId !== fnId)) conflictIn(exec)
+      let validRefusal = false
+      if (l.kinds.length) {
+        const k = l.kinds.length === 1 ? l.kinds[0] : null
+        const r = l.record
+        const route = k ? REFUSAL_ROUTE[k] : null
+        validRefusal = Boolean(k) && r.fn === route && typeof r[k] === 'string' && r[k] !== ''
+          && (r.contract_id === corr.contractId || (r.contract_id === null && route === 'delegated-counterpart-accept'))
+          && (r.credential_id === null || (typeof r.credential_id === 'string' && runGrants.has(r.credential_id.toLowerCase())))
+          && !(rowsIn.length && l.fnId !== fnId)
+        if (validRefusal) validCount[k] = (validCount[k] ?? 0) + 1
+        else conflictIn(exec)
+      }
+      for (const [, field, id] of l.raw.matchAll(UUID_FIELDS)) {
+        const v = id.toLowerCase()
+        const synthetic = v === SYNTHETIC_TEARDOWN_GRANT && teardownIsolate && !l.kinds.length
+        if (field.toLowerCase() === 'contract_id' && v !== corr.contractId && !synthetic) conflictIn(exec)
+        if (field.toLowerCase() === 'credential_id' && !runGrants.has(v) && !synthetic) conflictIn(exec)
+      }
+    }
+    const edgeCount = {}
+    for (const p of rowsIn) if (p.kind) edgeCount[p.kind] = (edgeCount[p.kind] ?? 0) + 1
+    for (const k of new Set([...Object.keys(edgeCount), ...Object.keys(validCount)])) {
+      if ((edgeCount[k] ?? 0) === (validCount[k] ?? 0)) { balanced.add(`${exec} ${k}`); continue }
+      add(`join_count_mismatch:${k}`)
+      for (const p of rowsIn) if (p.kind === k) add(`join_missing:${p.leg}`)
+    }
   }
-  // One execution id serves one marked request: reuse binds nothing.
-  const execUse = new Map()
-  for (const p of parsed) if (p.exec && allMarkers.has(p.ua.value)) execUse.set(p.exec, (execUse.get(p.exec) ?? 0) + 1)
+  const joinedRow = p => Boolean(p.kind && p.exec && p.fnId && balanced.has(`${p.exec} ${p.kind}`))
+  for (const p of parsed) if (p.kind && !p.fnId) add(`join_missing:${p.leg}`)
+
+  const leg = (hits, bound) => ({
+    rows: hits.length, required: hits.filter(p => p.kind).length, joined: hits.filter(joinedRow).length,
+    unverifiable: hits.filter(p => !p.kind).length, bound,
+  })
   const result = {}
   for (const m of corr.markers) {
-    const label = m.field === 'accept_user_agent' ? `${m.step}_accept` : m.field === 'canary_user_agent' && m.step === 'cp_accept' ? `${m.step}_canary`
-      : m.field === 'agent_user_agent' ? `${m.step}_agent` : m.step
+    const label = labelOf(m)
     const hits = parsed.filter(p => p.ua.value === m.marker)
     if (hits.some(p => p.conflict || p.route === null || p.status === null)) add(`anchor_conflict:${label}`)
     if (hits.some(p => !Number.isFinite(p.t) || p.t < m.fromMs || p.t > m.toMs)) add(`anchor_outside_step:${label}`)
     if (hits.some(p => p.exec === null)) add(`anchor_without_execution:${label}`)
-    if (hits.some(p => p.exec && execUse.get(p.exec) > 1)) add(`anchor_execution_reused:${label}`)
     const got = {}
     for (const p of hits) { const k = `${p.route} ${p.status}`; got[k] = (got[k] ?? 0) + 1 }
-    const want = m.expect
-    const same = Object.keys({ ...got, ...want }).every(k => got[k] === want[k])
+    const same = Object.keys({ ...got, ...m.expect }).every(k => got[k] === m.expect[k])
     if (!same) add(`anchor_mismatch:${label}`)
-    let joined = 0
-    let required = 0
-    let unverifiable = 0
-    for (const p of hits) {
-      const lines = p.exec && execUse.get(p.exec) === 1 ? execIndex.get(p.exec) ?? [] : []
-      // A function log under this execution id from another function is foreign evidence.
-      if (lines.some(l => l.fnIdConflict || (l.fnId !== null && l.fnId !== p.fnId))) add(`join_conflict:${label}`)
-      const own = p.fnId === null ? [] : lines.filter(l => l.fnId === p.fnId)
-      const needField = JOIN_REQUIRED[`${p.route} ${p.status}`]
-      if (needField) {
-        required += 1
-        // Exactly one structured refusal record of this route's handler, from the same function.
-        const refusals = own.filter(l => l.record?.fn === p.route && typeof l.record[needField] === 'string' && l.record[needField] !== '')
-        const r = refusals.length === 1 ? refusals[0].record : null
-        const contractOk = r && (r.contract_id === corr.contractId || (r.contract_id === null && p.route === 'delegated-counterpart-accept'))
-        const credentialOk = r && (r.credential_id === null || (typeof r.credential_id === 'string' && runGrants.has(r.credential_id.toLowerCase())))
-        if (contractOk && credentialOk) joined += 1
-        else add(refusals.length > 1 ? `join_ambiguous:${label}` : `join_missing:${label}`)
-      } else if (own.length) joined += 1
-      else unverifiable += 1
-      for (const line of lines) {
-        for (const [, field, id] of line.raw.matchAll(UUID_FIELDS)) {
-          const v = id.toLowerCase()
-          if ((field.toLowerCase() === 'contract_id' && v !== corr.contractId && m.step !== 'teardown')
-            || (field.toLowerCase() === 'credential_id' && !(m.step === 'teardown' ? teardownGrants : runGrants).has(v))) add(`join_conflict:${label}`)
-        }
-      }
-    }
-    result[label] = { rows: hits.length, joined, required, unverifiable, bound: same }
+    result[label] = leg(hits, same)
   }
+  result[ROW4_UNMARKED_LABEL] = leg(unmarked, unmarkedOk)
   return result
 }
 
