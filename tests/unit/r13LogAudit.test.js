@@ -69,7 +69,7 @@ let seq = 0
  */
 const edge = (route, status, ua, minute, extra = {}) => ({ id: `r${++seq}`, timestamp: T(minute), source: 'function_edge_logs', event_message: `POST | ${status} | /functions/v1/${route}`,
   log_attributes: { 'request.pathname': `/functions/v1/${route}`, 'response.status_code': String(status), 'request.headers.user_agent': ua, execution_id: `iso-${route}`,
-    request_id: `req-${seq}`, function_id: `fn-${route}` }, ...extra })
+    request_id: `req-${seq}`, function_id: `fn-${route}`, 'request.method': 'POST' }, ...extra })
 const labelOf = m => m.step === 'cp_accept' ? `cp_accept_${m.field === 'canary_user_agent' ? 'canary' : 'accept'}`
   : m.field === 'agent_user_agent' ? 'owner_agent' : m.step
 const routeKey = e => `${e.log_attributes['request.pathname'].split('/').pop()} ${e.log_attributes['response.status_code']}`
@@ -93,7 +93,13 @@ function cleanRows() {
       for (let i = 0; i < n; i += 1) fe.push(edge(route, Number(status), MARK[labelOf(m)], MID[m.step]))
     }
   }
-  for (const [route, status] of ROW4_NODE) fe.push(edge(route, status, 'node', MID.cp_accept))
+  // The two "mixed" checks present a bearer (the publishable key): the capture shows it as request.sb.apikey.authorization.*.
+  let mixed = 0
+  for (const [route, status] of ROW4_NODE) {
+    const e = edge(route, status, 'node', MID.cp_accept)
+    if (route === 'delegated-counterpart-accept' && status === 403 && mixed++ > 0) e.log_attributes['request.sb.apikey.authorization.prefix'] = 'sb_publishable_'
+    fe.push(e)
+  }
   const fl = []
   const boot = new Map()
   for (const e of fe) {
@@ -263,7 +269,7 @@ describe('r13 log audit — scan', () => {
     expect(r.ok).toBe(true)
   })
 
-  it('the synthetic teardown grant never satisfies a refusal, and only a teardown isolate may name it on a non-refusal line', () => {
+  it('the synthetic teardown grant never satisfies a refusal and is foreign on any line', () => {
     const { corr, needles } = setup()
     const run = rows => auditR13Logs({ logs: bundle(rows), corr, needles, nowMs: NOW })
     expect(FAKE_GRANT.split('.')[0]).toBe(SYNTHETIC_TEARDOWN_GRANT)
@@ -278,12 +284,12 @@ describe('r13 log audit — scan', () => {
       expect(r.runCorrelated, leg).toBe('none')
       expect(r.findings, leg).toEqual(expect.arrayContaining([`join_missing:${leg}`, `join_conflict:${leg}`]))
     }
-    // A non-refusal line naming it in an isolate that served a teardown probe stays clean ...
+    // No exception anywhere: flag-off 503s log nothing, so even a teardown isolate's line naming it is foreign ...
     const td = cleanRows()
     const probe = markedRows(td, UA.teardown).find(e => routeOf(e) === 'delegated-owner-read')
     td.function_logs.push(fnLog(probe, JSON.stringify({ fn: routeOf(probe), delegated_closed: 'off', credential_id: SYNTHETIC_TEARDOWN_GRANT }), 'b'))
-    expect(run(td)).toMatchObject({ ok: true, findings: [] })
-    // ... but not in an isolate with no teardown probe.
+    expect(run(td).findings).toContain('join_conflict:teardown')
+    // ... and so is one in an isolate with no teardown probe.
     const other = cleanRows()
     const e = other.function_edge_logs.find(x => routeOf(x) === 'reissue-guest-access')
     other.function_logs.push(fnLog(e, JSON.stringify({ fn: 'reissue-guest-access', note: 'x', credential_id: SYNTHETIC_TEARDOWN_GRANT }), 'b'))
@@ -306,6 +312,49 @@ describe('r13 log audit — scan', () => {
       const r = run(rows)
       expect(r.ok, name).toBe(false)
       expect(r.runCorrelated, name).toBe('none')
+      expect(r.findings, name).toContain(label)
+    }
+  })
+
+  it('identity fields are checked on every line, attached or not, under any identity key', () => {
+    const { corr, needles } = setup()
+    const run = rows => auditR13Logs({ logs: bundle(rows), corr, needles, nowMs: NOW })
+    const FOREIGN = '99999999-9999-4999-8999-999999999999'
+    const cases = [
+      ['a line with no execution id naming another contract', rows => { rows.function_logs.push({ id: 'u1', timestamp: T(7.5), event_message: JSON.stringify({ contract_id: FOREIGN }), log_attributes: { function_id: 'fn-log-event' } }) }, 'join_conflict:unattached_line'],
+      ['a line with a conflicting execution id naming a foreign grant', rows => { rows.function_logs.push({ id: 'u2', timestamp: T(7.5), execution_id: 'iso-a', event_message: JSON.stringify({ credential_id: FOREIGN }), log_attributes: { execution_id: 'iso-b' } }) }, 'join_conflict:unattached_line'],
+      ['an unattached refusal record', rows => { const l = { ...refusalLine(rows, 'log-event'), id: 'u3' }; l.log_attributes = { function_id: 'fn-log-event' }; rows.function_logs.push(l) }, 'join_conflict:unattached_refusal'],
+      ['a camelCase contract key', rows => { rows.function_logs.push(fnLog(rows.function_edge_logs.find(e => routeOf(e) === 'log-event'), JSON.stringify({ contractId: FOREIGN }), 'b')) }, 'join_conflict:phase2a'],
+      ['an issuer id', rows => { rows.function_logs.push(fnLog(rows.function_edge_logs.find(e => routeOf(e) === 'log-event'), JSON.stringify({ issuer_id: G.owner }), 'b')) }, 'join_conflict:phase2a'],
+      ['a grant_id key', rows => { rows.function_logs.push(fnLog(rows.function_edge_logs.find(e => routeOf(e) === 'log-event'), `note {"grant_id":"${FOREIGN}"}`, 'b')) }, 'join_conflict:phase2a'],
+      ['an isolate with no edge rows', rows => { rows.function_logs.push({ id: 'u4', timestamp: T(7.5), event_message: JSON.stringify({ contract_id: FOREIGN }), log_attributes: { execution_id: 'iso-elsewhere', function_id: 'fn-x' } }) }, 'join_conflict:unbound_isolate'],
+    ]
+    for (const [name, mutate, label] of cases) {
+      const rows = cleanRows()
+      mutate(rows)
+      const r = run(rows)
+      expect(r.ok, name).toBe(false)
+      expect(r.findings, name).toContain(label)
+    }
+  })
+
+  it('unmarked rows must match the exact Row 4 profile: method, Authorization presence, User-Agent node, distinct request ids', () => {
+    const { corr, needles } = setup()
+    const run = rows => auditR13Logs({ logs: bundle(rows), corr, needles, nowMs: NOW })
+    const node = rows => rows.function_edge_logs.filter(e => e.log_attributes['request.headers.user_agent'] === 'node')
+    const cases = [
+      ['a bearer on the "no grant" 403', rows => { for (const e of node(rows)) if (routeKey(e) === 'delegated-counterpart-accept 403') e.log_attributes['request.sb.apikey.authorization.prefix'] = 'x' }, 'unmarked_unexplained'],
+      ['no bearer on a "mixed" 403', rows => { for (const e of node(rows)) delete e.log_attributes['request.sb.apikey.authorization.prefix'] }, 'unmarked_unexplained'],
+      ['a GET', rows => { node(rows)[0].log_attributes['request.method'] = 'GET' }, 'unmarked_unexplained'],
+      ['another User-Agent', rows => { node(rows)[0].log_attributes['request.headers.user_agent'] = 'curl/8' }, 'unmarked_unexplained'],
+      ['a missing request id', rows => { delete node(rows)[0].log_attributes.request_id }, 'unmarked_unexplained'],
+      ['a repeated request id', rows => { const [a, b] = node(rows); b.log_attributes.request_id = a.log_attributes.request_id }, 'anchor_duplicate_request'],
+    ]
+    for (const [name, mutate, label] of cases) {
+      const rows = cleanRows()
+      mutate(rows)
+      const r = run(rows)
+      expect(r.ok, name).toBe(false)
       expect(r.findings, name).toContain(label)
     }
   })
