@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { E2E, PROD } from '../../scripts/r14/lib.mjs'
 import {
-  DEAL_FILE, KEY_FILE, PROD_ORIGIN, STATE_FILE, main, pinProdFetch, revokeAll, runStage, stageDeal, stageKey,
+  DEAL_FILE, ISSUE_SETTLE_MS, KEY_FILE, LOCK_FILE, PROD_ORIGIN, PUB_FILE, STATE_FILE, main, pinFetch, pinProdFetch, revokeAll, runStage,
+  sessionCheck, stageDeal, stageKey, stagePub,
 } from '../../scripts/r14/phase2-smoke.mjs'
+import { APPROVED_APP } from '../../scripts/r14/lib.mjs'
 import { digestV2 } from '../../scripts/agents/published-digest.mjs'
 
 const CID = '33333333-3333-4333-8333-333333333333'
@@ -56,7 +58,7 @@ function fakeProd(over = {}) {
         const id = `aaaaaaaa-0000-4000-8000-${String(++seq).padStart(12, '0')}`
         const secret = String(seq).repeat(64).slice(0, 64).replace(/[^0-9a-f]/g, 'a')
         grants.push({ id, secret, scopes: body.scopes, revoked_at: null, expires_at: body.expires_at })
-        return answer(201, { grant: { id, status: 'issued', scopes: body.scopes }, secret })
+        return answer(201, { grant: { id, status: 'issued', contract_id: body.contract_id, issuer_id: USER, issuer_kind: body.issuer_kind, scopes: body.scopes }, secret })
       }
       if (body.action === 'revoke') { const g = grants.find(x => x.id === body.id); if (!g) return answer(403, { error: 'not_authorized' }); g.revoked_at = '2026-12-06T21:01:00Z'; return answer(200, { status: 'revoked' }) }
       if (body.action === 'list') {
@@ -90,6 +92,7 @@ function fakeProd(over = {}) {
 const depsFor = (fake, over = {}) => ({ fetchImpl: fake.fetchImpl, pub: 'sb_publishable_x', now: () => NOW, runId: 'run1',
   session: async () => ({ token: TOKEN, userId: USER }), ...over })
 const state = () => JSON.parse(readFileSync(path.join(dir, STATE_FILE), 'utf8'))
+const fresh = () => { rmSync(dir, { recursive: true }); mkdirSync(dir, { mode: 0o700 }); chmodSync(dir, 0o700); ready() }
 
 describe('bound to production, and only when told so', () => {
   it('refuses before anything runs: E2E ref, missing or wrong --project-ref, credentials in env, --linked, unknown op', async () => {
@@ -105,7 +108,7 @@ describe('bound to production, and only when told so', () => {
       let depsCalled = false
       const lines = []
       let code
-      await main({ argv, env, deps: async () => { depsCalled = true; return {} }, input: async () => '', out: l => lines.push(l), exit: c => { code = c } })
+      await main({ argv, env, deps: async () => { depsCalled = true; return {} }, appFetch: async () => { depsCalled = true }, input: async () => '', out: l => lines.push(l), exit: c => { code = c } })
       expect(code, String(re)).toBe(1)
       expect(JSON.parse(lines[0]).error, String(re)).toMatch(re)
       expect(depsCalled).toBe(false)
@@ -243,7 +246,7 @@ describe('the three flag stages', () => {
       ['read', { 'delegated-counterpart-read': () => ({ status: 200, json: { events: [] }, cacheControl: 'private, no-store' }) }, 'read_lacks_acceptance_event', 1],
       ['read', { 'delegated-counterpart-read': () => ({ status: 200, json: { events: [] }, cacheControl: 'max-age=60' }) }, 'read_failed:200', 1],
       ['append', { 'log-event': () => 'throw' }, 'append_outcome_unknown', 3],
-      ['append', { 'log-event': (b, h, calls) => (calls.filter(c => c.fn === 'log-event').length === 2 ? { status: 201, json: { deduplicated: false, event: { id: 'x' } } } : null) }, 'replay_not_same_event:201', 1],
+      ['append', { 'log-event': (b, h, calls) => (calls.filter(c => c.fn === 'log-event').length === 2 ? { status: 201, json: { deduplicated: false, event: { id: 'x' } } } : null) }, 'replay_not_same_event:201', 3],
     ]) {
       rmSync(dir, { recursive: true }); mkdirSync(dir, { mode: 0o700 }); chmodSync(dir, 0o700); ready()
       const live = {}
@@ -255,21 +258,162 @@ describe('the three flag stages', () => {
       expect([e.label, e.exitCode], label).toEqual([label, code])
       expect(fake.grants.filter(g => !g.revoked_at), label).toEqual([])
       expect(state()[stage], label).toMatchObject({ status: 'failed', revocation: { confirmed: true } })
+      expect(Boolean(state().recovery_required), label).toBe(code === 3)
     }
   })
 })
 
 describe('revoke-all (recovery)', () => {
-  it('revokes every live grant and requires none live; a remaining live grant is ambiguous', async () => {
+  it('revokes every live grant (each independently) and requires a per-grant REVOKED readback; leftovers are ambiguous', async () => {
     ready()
     const fake = fakeProd()
     fake.grants.push({ id: 'aaaaaaaa-0000-4000-8000-0000000000aa', secret: 'a'.repeat(64), revoked_at: null, expires_at: '2026-12-07T00:00:00Z' },
       { id: 'aaaaaaaa-0000-4000-8000-0000000000bb', secret: 'b'.repeat(64), revoked_at: '2026-12-06T20:00:00Z', expires_at: '2026-12-07T00:00:00Z' })
-    expect(await revokeAll({ dir, deps: depsFor(fake) })).toEqual({ ok: true, revoked: ['aaaaaaaa-0000-4000-8000-0000000000aa'], live_count: 0 })
+    expect(await revokeAll({ dir, deps: depsFor(fake) })).toEqual({ ok: true, revoked: ['aaaaaaaa-0000-4000-8000-0000000000aa'],
+      confirmed_revoked: ['aaaaaaaa-0000-4000-8000-0000000000aa'], live_count: 0 })
+    expect(state().recovery).toMatchObject({ contained: true, unrevoked: [] })
     const stuck = fakeProd({ 'manage-entry-agent-credential': b => (b.action === 'revoke' ? { status: 500, json: {} } : null) })
     stuck.grants.push({ id: 'aaaaaaaa-0000-4000-8000-0000000000cc', secret: 'c'.repeat(64), revoked_at: null, expires_at: '2026-12-07T00:00:00Z' })
     const e = await err(() => revokeAll({ dir, deps: depsFor(stuck) }))
-    expect([e.label, e.exitCode]).toEqual(['grants_still_live', 3])
+    expect([e.label, e.exitCode]).toEqual(['grants_not_confirmed_revoked:aaaaaaaa-0000-4000-8000-0000000000cc', 3])
+  })
+
+  it('a thrown revoke does not stop the others; the readback still decides', async () => {
+    ready()
+    let n = 0
+    const fake = fakeProd({ 'manage-entry-agent-credential': b => (b.action === 'revoke' && n++ === 0 ? 'throw' : null) })
+    for (const x of ['d', 'e']) fake.grants.push({ id: `aaaaaaaa-0000-4000-8000-0000000000${x}${x}`, secret: x.repeat(64), revoked_at: null, expires_at: '2026-12-07T00:00:00Z' })
+    const e = await err(() => revokeAll({ dir, deps: depsFor(fake) }))
+    expect(e.exitCode).toBe(3)
+    expect(fake.grants.find(g => g.id.endsWith('ee')).revoked_at).not.toBeNull()
+  })
+
+  it('a pending issue must settle before recovery can conclude, and a known grant missing from the list is not contained', async () => {
+    ready()
+    writePrivate(STATE_FILE, { counterpart_user_id: USER, accept: { stage: 'accept', status: 'issue_outcome_unknown', started_at: new Date(NOW - 10_000).toISOString() } })
+    const fake = fakeProd()
+    const e = await err(() => revokeAll({ dir, deps: depsFor(fake) }))
+    expect([e.label, e.exitCode]).toEqual(['pending_issue_not_settled:accept', 3])
+    expect(fake.calls).toEqual([])
+    expect(await revokeAll({ dir, deps: depsFor(fake, { now: () => NOW + ISSUE_SETTLE_MS }) })).toMatchObject({ ok: true, live_count: 0 })
+
+    writePrivate(STATE_FILE, { counterpart_user_id: USER, read: { stage: 'read', status: 'revocation_unconfirmed', grant_id: 'aaaaaaaa-0000-4000-8000-0000000000ff', started_at: new Date(NOW).toISOString() } })
+    const e2 = await err(() => revokeAll({ dir, deps: depsFor(fakeProd()) }))
+    expect([e2.label, e2.exitCode]).toEqual(['grants_not_confirmed_revoked:aaaaaaaa-0000-4000-8000-0000000000ff', 3])
+  })
+
+  it('an unexpected error in recovery is ambiguous, not a known failure', async () => {
+    ready()
+    const e = await err(() => revokeAll({ dir, deps: depsFor(fakeProd(), { session: async () => { throw new Error('boom') } }) }))
+    expect([e.label, e.exitCode]).toEqual(['revoke_all_outcome_unknown', 3])
+    expect(existsSync(path.join(dir, LOCK_FILE))).toBe(false)
+  })
+})
+
+describe('binding, serialization and durable ambiguity', () => {
+  it('recovery_required blocks every further stage until revoke-all succeeds', async () => {
+    ready()
+    const fake = fakeProd({ 'delegated-counterpart-accept': () => ({ status: 502, json: {} }) })
+    expect((await err(() => runStage({ dir, stage: 'accept', deps: depsFor(fake) }))).exitCode).toBe(3)
+    expect(state().recovery_required).toBe(true)
+    expect((await err(() => runStage({ dir, stage: 'read', deps: depsFor(fakeProd()) }))).label).toBe('recovery_required:run_revoke_all')
+    await revokeAll({ dir, deps: depsFor(fake) })
+    expect(state().recovery_required).toBe(false)
+  })
+
+  it('a held session lock refuses before any request; the lock is released afterwards', async () => {
+    ready()
+    writePrivate(LOCK_FILE, {})
+    const fake = fakeProd()
+    expect((await err(() => runStage({ dir, stage: 'accept', deps: depsFor(fake) }))).label).toBe('session_locked')
+    expect((await err(() => revokeAll({ dir, deps: depsFor(fake) }))).label).toBe('session_locked')
+    expect(fake.calls).toEqual([])
+    rmSync(path.join(dir, LOCK_FILE))
+    fresh()
+    await runStage({ dir, stage: 'accept', deps: depsFor(fakeProd()) })
+    expect(existsSync(path.join(dir, LOCK_FILE))).toBe(false)
+  })
+
+  it('the counterpart identity is bound on first use; a different account refuses before issuing', async () => {
+    ready()
+    const fake = fakeProd()
+    await runStage({ dir, stage: 'accept', deps: depsFor(fake) })
+    expect(state().counterpart_user_id).toBe(USER)
+    const other = fakeProd()
+    const e = await err(() => runStage({ dir, stage: 'read', deps: depsFor(other, { session: async () => ({ token: TOKEN, userId: '66666666-6666-4666-8666-666666666666' }) }) }))
+    expect(e.label).toBe('counterpart_identity_changed')
+    expect(other.calls).toEqual([])
+  })
+
+  it('an issued grant that is not what was requested is revoked and ambiguous', async () => {
+    for (const mutate of [g => { g.contract_id = '99999999-9999-4999-8999-999999999999' }, g => { g.issuer_id = '99999999-9999-4999-8999-999999999999' }, g => { g.scopes = ['read'] }]) {
+      fresh()
+      let fake
+      fake = fakeProd({ 'manage-entry-agent-credential': b => {
+        if (b.action !== 'issue') return null
+        const id = 'aaaaaaaa-0000-4000-8000-000000000077'
+        fake.grants.push({ id, secret: '7'.repeat(64), scopes: b.scopes, revoked_at: null, expires_at: b.expires_at })
+        const grant = { id, contract_id: CID, issuer_id: USER, issuer_kind: 'counterpart_account', scopes: b.scopes }
+        mutate(grant)
+        return { status: 201, json: { grant, secret: '7'.repeat(64) } }
+      } })
+      const e = await err(() => runStage({ dir, stage: 'accept', deps: depsFor(fake) }))
+      expect([e.label, e.exitCode]).toEqual(['issued_grant_not_as_requested', 3])
+      expect(fake.calls.some(c => c.body.action === 'revoke' && c.body.id === 'aaaaaaaa-0000-4000-8000-000000000077')).toBe(true)
+      expect(fake.calls.some(c => c.fn === 'delegated-counterpart-accept')).toBe(false)
+    }
+  })
+
+  it('a 2xx write whose evidence does not check out is ambiguous; a 4xx refusal is a known failure', async () => {
+    fresh()
+    const odd = fakeProd({ 'delegated-counterpart-accept': () => ({ status: 201, json: { status: 'accepted', contract_id: CID, event: { id: 'not-a-uuid' } } }) })
+    expect((await err(() => runStage({ dir, stage: 'accept', deps: depsFor(odd) }))).exitCode).toBe(3)
+    fresh()
+    const refused = fakeProd({ 'delegated-counterpart-accept': () => ({ status: 409, json: { error: 'terms_changed' } }) })
+    expect((await err(() => runStage({ dir, stage: 'accept', deps: depsFor(refused) }))).label).toBe('accept_failed:409')
+  })
+
+  it('a state write that fails before the issue stops with nothing issued; after the issue it is ambiguous', async () => {
+    fresh()
+    const fake = fakeProd()
+    const e = await err(() => runStage({ dir, stage: 'accept', deps: depsFor(fake, { writeState: () => { throw new Error('disk') } }) }))
+    expect([e.label, e.exitCode]).toEqual(['state_write_failed_before_issue', 1])
+    expect(fake.calls).toEqual([])
+    fresh()
+    let n = 0
+    const fake2 = fakeProd()
+    const e2 = await err(() => runStage({ dir, stage: 'accept', deps: depsFor(fake2, { writeState: (d, v) => { if (n++ > 0) throw new Error('disk'); writeFileSync(path.join(d, STATE_FILE), JSON.stringify(v), { mode: 0o600 }) } }) }))
+    expect([e2.label, e2.exitCode]).toEqual(['state_write_failed', 3])
+    expect(fake2.grants.every(g => g.revoked_at)).toBe(true)
+  })
+})
+
+describe('public key and session containment', () => {
+  it('stage-pub takes the one sb_publishable_ key from the production bundle, via the app origin only', async () => {
+    const page = (html, js) => async u => (u === `${APPROVED_APP}/` ? new Response(html) : u === `${APPROVED_APP}/assets/index-abc.js` ? new Response(js) : new Response('', { status: 404 }))
+    const html = '<script src="/assets/index-abc.js"></script>'
+    expect(await stagePub({ dir, fetchImpl: page(html, `x="${PROD.ref}.supabase.co";k="sb_publishable_AbCdEfGhIjKl"`) })).toEqual({ ok: true, staged: PUB_FILE })
+    expect(JSON.parse(readFileSync(path.join(dir, PUB_FILE), 'utf8')).publishable_key).toBe('sb_publishable_AbCdEfGhIjKl')
+    rmSync(path.join(dir, PUB_FILE))
+    for (const [js, label] of [[`x="${E2E.ref}.supabase.co";k="sb_publishable_AbCdEfGhIjKl"`, 'bundle_not_production'],
+      [`x="${PROD.ref}.supabase.co";a="sb_publishable_AbCdEfGhIjKl";b="sb_publishable_ZzZzZzZzZzZz"`, 'publishable_key_not_unique'],
+      [`x="${PROD.ref}.supabase.co"`, 'publishable_key_not_unique']]) {
+      expect((await err(() => stagePub({ dir, fetchImpl: page(html, js) }))).label).toBe(label)
+    }
+    const appOnly = pinFetch(async () => new Response(''), APPROVED_APP)
+    await expect(appOnly(`${PROD_ORIGIN}/rest/v1/`)).rejects.toThrow(/pinned origin/)
+  })
+
+  it('session-check: refused refresh = contained (exit 0); a live session = exit 1; unknown = exit 3', async () => {
+    ready()
+    writeFileSync(path.join(dir, KEY_FILE), JSON.stringify({ refresh_token: REFRESH }), { mode: 0o600 })
+    const at = status => ({ fetchImpl: async (u, init) => { expect(u).toBe(`${PROD_ORIGIN}/auth/v1/token?grant_type=refresh_token`); expect(init.body).toContain(REFRESH); return new Response(JSON.stringify(status === 200 ? { refresh_token: 'rotatedToken_1234567890' } : {}), { status }) }, pub: 'sb_publishable_x' })
+    expect(await sessionCheck({ dir, deps: at(400) })).toEqual({ ok: true, session: 'contained' })
+    expect(await sessionCheck({ dir, deps: at(401) })).toEqual({ ok: true, session: 'contained' })
+    expect((await err(() => sessionCheck({ dir, deps: at(200) }))).label).toBe('session_still_live')
+    expect(JSON.parse(readFileSync(path.join(dir, KEY_FILE), 'utf8')).refresh_token).toBe('rotatedToken_1234567890')
+    expect((await err(() => sessionCheck({ dir, deps: at(503) }))).exitCode).toBe(3)
+    expect((await err(() => sessionCheck({ dir, deps: { fetchImpl: async () => { throw new Error('net') }, pub: 'p' } }))).exitCode).toBe(3)
   })
 
   it('the R13/E2E tools are unchanged by this module (still E2E-pinned)', () => {
