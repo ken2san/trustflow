@@ -181,8 +181,13 @@ describe('counterpart phase 2 agent — Row 7b (--short-expiry)', () => {
     const receipt = path.join(dir, RECEIPT_FILE)
     expect(statSync(receipt).mode & 0o7777).toBe(0o600)
     expect(JSON.parse(readFileSync(receipt, 'utf8')).acts).toHaveLength(4)
-    expect(readJson(CORRELATION_7B)).toEqual({ run: RUN, contract_id: CONTRACT, grant_ids: [POST_ID, SHORT_ID], started_at: new Date(T0 + 10_000).toISOString(),
-      finished_at: new Date(SHORT_EXPIRES + EXPIRY_MARGIN_MS).toISOString(), event_id: 'eeeeeeee-0000-4000-8000-000000000004', routes: ['delegated-counterpart-read', 'log-event'] })
+    const c7b = readJson(CORRELATION_7B)
+    expect(c7b).toEqual({ run: RUN, contract_id: CONTRACT, grant_ids: [POST_ID, SHORT_ID], started_at: new Date(T0 + 10_000).toISOString(),
+      finished_at: new Date(SHORT_EXPIRES + EXPIRY_MARGIN_MS).toISOString(), user_agent: c7b.user_agent, event_id: 'eeeeeeee-0000-4000-8000-000000000004',
+      routes: ['delegated-counterpart-read', 'log-event'] })
+    expect(c7b.user_agent).toMatch(/^trustflow-r13-7b\/[0-9a-f]{32}$/)
+    expect(c7b.user_agent).not.toBe(readJson(CORRELATION_7A).canary_user_agent)
+    expect(s.calls.every(c => c.extra.some(([h, v]) => h === 'User-Agent' && v === c7b.user_agent))).toBe(true)
     expect(readFileSync(path.join(dir, CORRELATION_7A), 'utf8')).toBe(before7a)
   })
 
@@ -206,7 +211,7 @@ describe('counterpart phase 2 agent — Row 7b (--short-expiry)', () => {
   })
 
   it('fails when the final read does not hold all four v5 events', async () => {
-    const s = fakeServer({ override: req => (req.fn === 'delegated-counterpart-read' && req.grantHeader.startsWith(POST_ID) && !req.extra
+    const s = fakeServer({ override: req => (req.fn === 'delegated-counterpart-read' && req.grantHeader.startsWith(POST_ID) && req.extra.some(([, v]) => String(v).startsWith('trustflow-r13-7b/'))
       ? { status: 200, error: 'none', json: { events: [], receipt: { acts: [] } } } : null) })
     await after7a(s)
     s.clock.now = T0 + 10_000

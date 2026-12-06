@@ -38,7 +38,8 @@
 //      events) saved 0600 as counterpart-receipt-final.json;
 //   8. after expires_at: G_cp_short is refused 403 on the read, on the SAME
 //      keyed replay, and on a fresh-key append.
-//   Writes r13-7b-correlation.json; r13-7a-correlation.json is never touched.
+//   Every 7b request carries its own User-Agent marker, recorded write-ahead
+//   in r13-7b-correlation.json; r13-7a-correlation.json is never touched.
 // A 503 is reported as the route (or the v5 gate) being off, never as a pass.
 //
 // E2E only (scripts/lib/pinnedFetch.mjs). Output: status codes, error words,
@@ -102,7 +103,7 @@ function readPrivateJson(file, label) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) throw new ClientError(`${label} must be a JSON object`)
   return v
 }
-const makeUserAgent = () => `trustflow-r13-7a/${randomBytes(16).toString('hex')}`
+const makeUserAgent = step => `trustflow-r13-${step}/${randomBytes(16).toString('hex')}`
 
 /** phase2.json, field by field (never echoed). `short` requires the G_cp_short fields. */
 export function readPhase2Config(dir, { short = false } = {}) {
@@ -179,7 +180,7 @@ export async function runPhase2a({ dir: given, env = process.env, client = { req
   const k = keys(cfg.run)
   const pub = cfg.publishable_key
   const contractId = cfg.contract_id
-  const ua = makeUserAgent()
+  const ua = makeUserAgent('7a')
   const corrPath = path.join(dir, CORRELATION_7A)
   const correlation = { run: cfg.run, contract_id: contractId, grant_ids: [cfg.grant_accept_ref_id, cfg.grant_post_id],
     started_at: iso(now()), finished_at: null, canary_user_agent: ua, event_id: null, routes: [...ROUTES] }
@@ -250,12 +251,14 @@ export async function runPhase2b({ dir: given, env = process.env, client = { req
   const pub = cfg.publishable_key
   const contractId = cfg.contract_id
   const corrPath = path.join(dir, CORRELATION_7B)
+  const ua = makeUserAgent('7b')
   const correlation = { run: cfg.run, contract_id: contractId, grant_ids: [cfg.grant_post_id, cfg.grant_short_id],
-    started_at: iso(now()), finished_at: null, event_id: null, routes: [...ROUTES] }
+    started_at: iso(now()), finished_at: null, user_agent: ua, event_id: null, routes: [...ROUTES] }
   await writeCredentialFile(corrPath, correlation, { noClobber: true })
-  const read = grant => client.request({ fn: 'delegated-counterpart-read', pub, grantHeader: grant, body: { contract_id: contractId } })
+  const extra = [['User-Agent', ua]]
+  const read = grant => client.request({ fn: 'delegated-counterpart-read', pub, grantHeader: grant, body: { contract_id: contractId }, extra })
   const pay = key => client.request({ fn: 'log-event', pub, grantHeader: short,
-    body: { type: 'payment.reported', contract_id: contractId, payload: reportedPayload(cfg.run), idempotency_key: key } })
+    body: { type: 'payment.reported', contract_id: contractId, payload: reportedPayload(cfg.run), idempotency_key: key }, extra })
   const r = reporter('phase2b')
 
   const first = await pay(k.shortPay)
