@@ -66,7 +66,7 @@ export type CounterpartAppendOp = {
 export type CounterpartAppendDeps = {
   db: CounterpartAppendDb
   json: (body: unknown, status: number) => Response
-  ownerEnabled?: boolean
+  verifyDisabledOwner?: () => Promise<CounterpartAppendRpcResult>
   warn?: (line: string) => void
   error?: (line: string) => void
   now?: () => Date
@@ -105,7 +105,6 @@ export async function executeCounterpartDelegatedAppend(
   deps: CounterpartAppendDeps,
 ): Promise<Response> {
   const { db, json } = deps
-  const ownerEnabled = deps.ownerEnabled ?? false
   const logWarn = deps.warn ?? ((line: string) => console.warn(line))
   const logError = deps.error ?? ((line: string) => console.error(line))
   const maxRetries = deps.maxRetries ?? MAX_CHAIN_RETRIES
@@ -188,8 +187,21 @@ export async function executeCounterpartDelegatedAppend(
     })
     if (auth.error) return rpcFault(auth.error)
     if (auth.data?.status !== 'authorized') {
-      if (auth.data?.status === 'issuer_kind' && !ownerEnabled) {
-        return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+      if (auth.data?.status === 'issuer_kind' && deps.verifyDisabledOwner) {
+        const ownerAuth = await deps.verifyDisabledOwner()
+        if (ownerAuth.error) {
+          if (ownerAuth.error.code === 'PGRST202') {
+            logError('[log-event] replay_delegated_event is missing while verifying disabled owner issuer')
+            return refuse('owner_auth_unavailable')
+          }
+          const isolationFault = isolationFaultLine('log-event', ownerAuth.error)
+          if (isolationFault) logError(isolationFault)
+          return json({ error: 'lookup_failed' }, 500)
+        }
+        if (ownerAuth.data?.status === 'none') {
+          return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+        }
+        return answer(ownerAuth.data?.status, undefined) ?? json({ error: 'lookup_failed' }, 500)
       }
       return answer(auth.data?.status, undefined) ?? json({ error: 'lookup_failed' }, 500)
     }
@@ -273,6 +285,7 @@ export async function dispatchDelegatedAppend(
 ): Promise<Response> {
   const { json } = deps
   const logWarn = deps.warn ?? ((line: string) => console.warn(line))
+  const logError = deps.error ?? ((line: string) => console.error(line))
   const ownerEnabled = deps.ownerFlagValue === 'on'
   const counterpartEnabled = deps.counterpartFlagValue === 'on'
 
@@ -311,7 +324,16 @@ export async function dispatchDelegatedAppend(
   const grant = { credentialId: delegation.credentialId, secretHash: delegation.secretHash }
 
   if (!ownerEnabled) {
-    return executeCounterpartDelegatedAppend(grant, op, { ...deps, ownerEnabled: false })
+    return executeCounterpartDelegatedAppend(grant, op, {
+      ...deps,
+      verifyDisabledOwner: () => deps.replayOwner({
+        p_contract_id: op.contractId,
+        p_credential_id: grant.credentialId,
+        p_secret_hash: grant.secretHash,
+        p_type: op.type,
+        p_idempotency_key: null,
+      }),
+    })
   }
 
   const replay = await deps.replayOwner({
@@ -323,9 +345,37 @@ export async function dispatchDelegatedAppend(
   })
   if (!replay.error && replay.data?.status === 'issuer_kind') {
     if (!counterpartEnabled) {
-      return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+      const cpAuth = await deps.db.authorizeCounterpart({
+        p_contract_id: op.contractId,
+        p_credential_id: grant.credentialId,
+        p_secret_hash: grant.secretHash,
+        p_type: op.type,
+      })
+      if (cpAuth.error) {
+        if (cpAuth.error.code === 'PGRST202') {
+          logError('[log-event] authorize_delegated_counterpart_append is missing while verifying disabled counterpart issuer')
+          return refuse('counterpart_auth_unavailable')
+        }
+        const isolationFault = isolationFaultLine('log-event', cpAuth.error)
+        if (isolationFault) logError(isolationFault)
+        return json({ error: 'lookup_failed' }, 500)
+      }
+      const cpStatus = cpAuth.data?.status
+      if (cpStatus === 'authorized') {
+        return json({ error: DELEGATED_UNAVAILABLE.error }, DELEGATED_UNAVAILABLE.status)
+      }
+      if (cpStatus === 'wrong_party_for_event_type') {
+        return refuse('wrong_party_for_event_type')
+      }
+      if (cpStatus === 'gate_missing') {
+        logError(JSON.stringify({ fn: 'log-event', v5_gate_missing: true, contract_id: loggedContractId }))
+      }
+      const refused = refusalAnswer(cpStatus ?? '')
+      if (refused === DELEGATION_REFUSED) return refuse(cpStatus as string)
+      if (refused) return json({ error: refused.error }, refused.status)
+      return json({ error: 'lookup_failed' }, 500)
     }
-    return executeCounterpartDelegatedAppend(grant, op, { ...deps, ownerEnabled: true })
+    return executeCounterpartDelegatedAppend(grant, op, deps)
   }
 
   return deps.continueOwner(grant, replay)

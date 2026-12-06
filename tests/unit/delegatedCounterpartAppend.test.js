@@ -63,7 +63,7 @@ function makeReq(headers = {}) {
 
 function makeHarness(overrides = {}) {
   const calls = {
-    replayOwner: 0,
+    replayOwner: [],
     continueOwner: 0,
     authorizeCounterpart: [],
     readContract: 0,
@@ -89,8 +89,8 @@ function makeHarness(overrides = {}) {
     },
     ...overrides.db,
   }
-  const replayOwner = overrides.replayOwner ?? (async () => {
-    calls.replayOwner++
+  const replayOwner = overrides.replayOwner ?? (async (args) => {
+    calls.replayOwner.push(args)
     return { data: { status: 'issuer_kind' }, error: null }
   })
   const continueOwner = overrides.continueOwner ?? (async () => {
@@ -115,49 +115,89 @@ describe('R12-5 deployed dispatchDelegatedAppend (flags, pre-auth before reads, 
       expect(res.status).toBe(503)
       expect(await res.json()).toEqual({ error: 'delegated_append_unavailable' })
     }
-    expect(h.calls.replayOwner).toBe(0)
+    expect(h.calls.replayOwner).toHaveLength(0)
     expect(h.calls.authorizeCounterpart).toHaveLength(0)
     expect(h.calls.readContract).toBe(0)
     expect(h.calls.readTipHash).toBe(0)
     expect(h.calls.appendCounterpart).toHaveLength(0)
   })
 
-  it('enforces independent asymmetric flags: owner=on/cp=off refuses counterpart with 503 and owner=off/cp=on refuses owner with 503 (zero deal reads)', async () => {
-    // Asymmetric 1: owner=on, counterpart=off -> counterpart grant gets 503, zero deal reads
+  it('enforces independent asymmetric flags: 503 ONLY after authoritative disabled-issuer authorization; refused grants stay uniform 403 (zero deal reads/writes)', async () => {
+    // Asymmetric 1a: owner=on, counterpart=off -> authorized counterpart grant gets 503, zero deal reads/writes
     const h1 = makeHarness()
     const r1 = await dispatchDelegatedAppend(
       makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
       { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: {} },
-      { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: null },
+      { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: 'k-cp-asym' },
       {
         ...h1, json: jsonResponder, ownerFlagValue: 'on', counterpartFlagValue: 'off', publishableKeysEnv: PUB_KEYS_ENV,
       },
     )
     expect(r1.status).toBe(503)
     expect(await r1.json()).toEqual({ error: 'delegated_append_unavailable' })
-    expect(h1.calls.replayOwner).toBe(1)
+    expect(h1.calls.replayOwner).toHaveLength(1)
+    expect(h1.calls.authorizeCounterpart).toHaveLength(1)
     expect(h1.calls.continueOwner).toBe(0)
-    expect(h1.calls.authorizeCounterpart).toHaveLength(0)
     expect(h1.calls.readContract).toBe(0)
     expect(h1.calls.readTipHash).toBe(0)
     expect(h1.calls.appendCounterpart).toHaveLength(0)
 
-    // Asymmetric 1b: owner=on, counterpart=off -> owner grant still continues on owner path
-    const h1b = makeHarness({
-      replayOwner: async () => { h1b.calls.replayOwner++; return { data: { status: 'none' }, error: null } },
+    // Asymmetric 1b: owner=on, counterpart=off -> refused counterpart grants stay uniform 403 (never 503), zero deal reads/writes
+    for (const status of [
+      'revoked', 'expired', 'scope', 'allowlist', 'not_accepted',
+      'account_bound', 'invite_generation', 'account', 'issuer_is_owner',
+      'issuer_kind', 'wrong_party_for_event_type',
+    ]) {
+      const warns = []
+      const h1Ref = makeHarness({
+        db: {
+          authorizeCounterpart: async (args) => {
+            h1Ref.calls.authorizeCounterpart.push(args)
+            return { data: { status }, error: null }
+          },
+        },
+      })
+      const res = await dispatchDelegatedAppend(
+        makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
+        { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: {} },
+        { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: 'k-cp-ref' },
+        {
+          ...h1Ref,
+          json: jsonResponder,
+          ownerFlagValue: 'on',
+          counterpartFlagValue: 'off',
+          publishableKeysEnv: PUB_KEYS_ENV,
+          warn: (l) => warns.push(l),
+        },
+      )
+      expect(res.status, `owner=on/cp=off status=${status}`).toBe(403)
+      expect(await res.json()).toEqual({ error: 'delegation_refused' })
+      expect(h1Ref.calls.replayOwner).toHaveLength(1)
+      expect(h1Ref.calls.authorizeCounterpart).toHaveLength(1)
+      expect(h1Ref.calls.continueOwner).toBe(0)
+      expect(h1Ref.calls.readContract).toBe(0)
+      expect(h1Ref.calls.readTipHash).toBe(0)
+      expect(h1Ref.calls.appendCounterpart).toHaveLength(0)
+      expect(warns.join('\n')).toContain(`"delegated_refusal":"${status}"`)
+      expect(warns.join('\n')).not.toContain(SECRET_HEX)
+    }
+
+    // Asymmetric 1c: owner=on, counterpart=off -> owner grant still continues on owner path
+    const h1c = makeHarness({
+      replayOwner: async (args) => { h1c.calls.replayOwner.push(args); return { data: { status: 'none' }, error: null } },
     })
-    const r1b = await dispatchDelegatedAppend(
+    const r1c = await dispatchDelegatedAppend(
       makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
       { type: 'performance.asserted', contract_id: CONTRACT_ID, payload: {} },
       { type: 'performance.asserted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: null },
       {
-        ...h1b, json: jsonResponder, ownerFlagValue: 'on', counterpartFlagValue: 'off', publishableKeysEnv: PUB_KEYS_ENV,
+        ...h1c, json: jsonResponder, ownerFlagValue: 'on', counterpartFlagValue: 'off', publishableKeysEnv: PUB_KEYS_ENV,
       },
     )
-    expect(r1b.status).toBe(201)
-    expect(h1b.calls.continueOwner).toBe(1)
+    expect(r1c.status).toBe(201)
+    expect(h1c.calls.continueOwner).toBe(1)
 
-    // Asymmetric 2: owner=off, counterpart=on -> owner grant (issuer_kind) gets 503, zero deal reads
+    // Asymmetric 2a: owner=off, counterpart=on -> authorized owner grant gets 503 after read-only replayOwner(key=null), zero deal reads/writes
     const h2 = makeHarness({
       db: {
         authorizeCounterpart: async (args) => {
@@ -165,22 +205,72 @@ describe('R12-5 deployed dispatchDelegatedAppend (flags, pre-auth before reads, 
           return { data: { status: 'issuer_kind' }, error: null }
         },
       },
+      replayOwner: async (args) => {
+        h2.calls.replayOwner.push(args)
+        return { data: { status: 'none' }, error: null }
+      },
     })
     const r2 = await dispatchDelegatedAppend(
       makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
       { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: {} },
-      { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: null },
+      { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: 'k-owner-asym' },
       {
         ...h2, json: jsonResponder, ownerFlagValue: 'off', counterpartFlagValue: 'on', publishableKeysEnv: PUB_KEYS_ENV,
       },
     )
     expect(r2.status).toBe(503)
     expect(await r2.json()).toEqual({ error: 'delegated_append_unavailable' })
-    expect(h2.calls.replayOwner).toBe(0)
     expect(h2.calls.authorizeCounterpart).toHaveLength(1)
+    expect(h2.calls.replayOwner).toHaveLength(1)
+    expect(h2.calls.replayOwner[0].p_idempotency_key).toBeNull()
+    expect(h2.calls.continueOwner).toBe(0)
     expect(h2.calls.readContract).toBe(0)
     expect(h2.calls.readTipHash).toBe(0)
     expect(h2.calls.appendCounterpart).toHaveLength(0)
+
+    // Asymmetric 2b: owner=off, counterpart=on -> refused owner grants stay uniform 403 (never 503), zero deal reads/writes
+    for (const status of [
+      'revoked', 'expired', 'scope', 'allowlist', 'issuer_not_owner',
+      'issuer_kind', 'wrong_party_for_event_type',
+    ]) {
+      const warns = []
+      const h2Ref = makeHarness({
+        db: {
+          authorizeCounterpart: async (args) => {
+            h2Ref.calls.authorizeCounterpart.push(args)
+            return { data: { status: 'issuer_kind' }, error: null }
+          },
+        },
+        replayOwner: async (args) => {
+          h2Ref.calls.replayOwner.push(args)
+          return { data: { status }, error: null }
+        },
+      })
+      const res = await dispatchDelegatedAppend(
+        makeReq({ 'x-trustflow-grant': VALID_GRANT, apikey: PUB_KEY }),
+        { type: 'performance.accepted', contract_id: CONTRACT_ID, payload: {} },
+        { type: 'performance.accepted', contractId: CONTRACT_ID, payload: {}, idempotencyKey: 'k-owner-ref' },
+        {
+          ...h2Ref,
+          json: jsonResponder,
+          ownerFlagValue: 'off',
+          counterpartFlagValue: 'on',
+          publishableKeysEnv: PUB_KEYS_ENV,
+          warn: (l) => warns.push(l),
+        },
+      )
+      expect(res.status, `owner=off/cp=on status=${status}`).toBe(403)
+      expect(await res.json()).toEqual({ error: 'delegation_refused' })
+      expect(h2Ref.calls.authorizeCounterpart).toHaveLength(1)
+      expect(h2Ref.calls.replayOwner).toHaveLength(1)
+      expect(h2Ref.calls.replayOwner[0].p_idempotency_key).toBeNull()
+      expect(h2Ref.calls.continueOwner).toBe(0)
+      expect(h2Ref.calls.readContract).toBe(0)
+      expect(h2Ref.calls.readTipHash).toBe(0)
+      expect(h2Ref.calls.appendCounterpart).toHaveLength(0)
+      expect(warns.join('\n')).toContain(`"delegated_refusal":"${status}"`)
+      expect(warns.join('\n')).not.toContain(SECRET_HEX)
+    }
   })
 
   it('authorizes counterpart BEFORE any contract/tip read when both flags are on, and refuses with zero deal reads', async () => {
@@ -320,7 +410,7 @@ describe('R12-5 deployed dispatchDelegatedAppend (flags, pre-auth before reads, 
       expect(await res.json()).toEqual({ error: 'delegation_refused' })
     }
 
-    expect(h.calls.replayOwner).toBe(0)
+    expect(h.calls.replayOwner).toHaveLength(0)
     expect(h.calls.authorizeCounterpart).toHaveLength(0)
     expect(h.calls.readContract).toBe(0)
     expect(h.calls.appendCounterpart).toHaveLength(0)
