@@ -152,7 +152,7 @@ const normStatus = v => {
   return null
 }
 
-function rowFields(e) {
+export function rowFields(e) {
   const a = e.log_attributes && typeof e.log_attributes === 'object' ? e.log_attributes : null
   return {
     pathname: consistent([e.request?.pathname, e.metadata?.request?.pathname, e['request.pathname'], a?.['request.pathname'], a?.request?.pathname, e.pathname], normText),
@@ -180,7 +180,7 @@ function decodePercentRuns(text) {
  * Every string in a row (keys, values, and JSON nested inside strings), each
  * with its bounded URL-decoded forms. Unreadable evidence adds a finding.
  */
-function readableStrings(row, add) {
+export function readableStrings(row, add) {
   const texts = []
   const visit = (v, depth) => {
     if (depth > MAX_DEPTH) { add('unsupported_row_structure'); return }
@@ -228,7 +228,7 @@ function decodedForms(text, add) {
   return [...forms]
 }
 
-function hasHexWindow(lower, hex) {
+export function hasHexWindow(lower, hex) {
   for (let i = 0; i + 8 <= hex.length; i += 1) if (lower.includes(hex.slice(i, i + 8))) return true
   return false
 }
@@ -325,7 +325,7 @@ export function auditAcceptLogs({ dir: given, logs, nowMs = Date.now() }) {
  * covers [winFrom, winTo], and fetched_at is at least INGEST_LAG_MS after
  * winTo (and not in the future). Returns the sources that passed.
  */
-function checkProvenance({ logs, winFrom, winTo, nowMs, add }) {
+export function checkProvenance({ logs, winFrom, winTo, nowMs, add }) {
   const sourcesChecked = []
   const rows = {}
   if (!logs || typeof logs !== 'object' || Array.isArray(logs) || !logs.sources || typeof logs.sources !== 'object' || Array.isArray(logs.sources)) {
