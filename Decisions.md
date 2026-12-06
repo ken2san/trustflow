@@ -1405,3 +1405,5 @@ lines with two hooks extracted. Decomposing it is on the priority list in
 ---
 
 _Add new decisions above this line, newest first._
+
+Row 11 GO — Kenji sign-off 2026-12-05 9:36 PM ET (Run 1 C4e closed, logs aged out 0 rows, local dirs deleted).
