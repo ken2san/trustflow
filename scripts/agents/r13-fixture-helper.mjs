@@ -26,18 +26,33 @@
 //                         performance.asserted, payment.acknowledged}, 1 h,
 //                         invite_hash null), each with authoritative readback.
 //   mint-post-accept      service_role in memory: G_cp_post (counterpart_account,
-//                         {read, performance.accepted}, 1 h) and G_cp_short
-//                         ({read, payment.reported}, 65 s), both invite_hash
-//                         null, after the deal is verified bound to the
-//                         counterpart; copies G_cp_accept to grant-accept-ref.
+//                         {read, performance.accepted}, 1 h, invite_hash null),
+//                         after the deal is verified bound to the counterpart;
+//                         copies G_cp_accept to grant-accept-ref; phase2.json.
+//   mint-short            service_role in memory, run immediately before the
+//                         phase 2 agent's --short-expiry mode: G_cp_short
+//                         ({read, payment.reported}, 65 s, invite_hash null);
+//                         adds it to phase2.json.
+//   run-owner-delegate    runs owner-delegate-agent.mjs with only PATH, HOME and
+//                         TF_CHANNEL_DIR=$RUN_DIR/owner, then reads the deal
+//                         under G_owner and requires exactly one v5
+//                         performance.asserted event of that grant; writes
+//                         owner/owner-correlation.json.
 //   export-owner-receipt  ephemeral QA earner session: owner receipt to
 //                         admin/owner-receipt-final.json, then the OD-4 A check
 //                         that reissue-guest-access answers 409
-//                         counterpart_account_bound.
+//                         counterpart_account_bound; admin/export-correlation.json.
 //   revoke-all            service_role in memory: every grant bound to the run's
 //                         contract, queried authoritatively (never from local
 //                         state alone), revoked, and re-read until all carry
-//                         revoked_at. Exposure-reducing, so it may be re-run.
+//                         revoked_at. Then the Row 9 post-revoke probes, which
+//                         carry only the publishable key and a revoked grant
+//                         (never the service_role key): G_cp_post on
+//                         delegated-counterpart-read and log-event (fresh key
+//                         and the prior r13-<run>-acc key), G_owner on
+//                         delegated-owner-read and log-event, each exactly 403
+//                         delegation_refused; admin/revoke-correlation.json.
+//                         Exposure-reducing, so it may be re-run.
 //
 // ENTRY_CREDENTIAL_ISSUANCE must stay unset (grants go through the reviewed
 // issue_entry_agent_credential RPC; only sha256(secret) leaves the machine).
@@ -47,16 +62,19 @@
 
 import path from 'node:path'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
 import { lstatSync } from 'node:fs'
 import { open, rename, unlink } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { E2E_ORIGIN, installPinnedFetch, isPinned } from '../lib/pinnedFetch.mjs'
 import {
-  ClientError, PUBLISHABLE_TOKEN, RUN_ID, UUID, assertPrivateDir, readGrantFile, word,
+  ClientError, PUBLISHABLE_TOKEN, RUN_ID, UUID, assertPrivateDir, delegatedRead, delegatedRequest, readGrantFile, word,
 } from '../lib/delegatedClient.mjs'
 import { writeCredentialFile } from '../lib/credentialFile.mjs'
 import { fetchAllEvents } from '../lib/pagedEvents.mjs'
 import { readPublishableKey } from '../../tests/e2e/publishableKey.js'
+import { readAcceptConfig } from './counterpart-accept-agent.mjs'
+import { readAgentConfig } from './owner-delegate-agent.mjs'
 import {
   assertChannelDirOutsideRepo, assertOwnerAuthAbsent, assertStep3bEnvironment, deadlineUtcDate, disposeOwnerAuthFile,
   ephemeralOwnerSession, normalizeEmail, readE2EServiceRoleKey, readPrivateJson, safeReason, writePrivateTextNoClobber,
@@ -64,7 +82,9 @@ import {
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
-export const ALLOWED_STAGES = Object.freeze(['create-deal', 'mint-pre-accept', 'mint-post-accept', 'export-owner-receipt', 'revoke-all'])
+export const ALLOWED_STAGES = Object.freeze([
+  'create-deal', 'mint-pre-accept', 'mint-post-accept', 'mint-short', 'run-owner-delegate', 'export-owner-receipt', 'revoke-all',
+])
 export const TEST_RUN_PREFIX = 'r13-'
 export const TEST_DEAL_PREFIX = '[R13 E2E TEST] '
 export const TEST_EARNER_DISPLAY_NAME = 'R13 E2E QA Earner'
@@ -92,6 +112,7 @@ const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
 const VERIFIED_BY_RE = /^[A-Za-z0-9._:-]{2,64}$/
 const HEX64_RE = /^[0-9a-f]{64}$/
 const OWNER_ONLY = 0o600
+const OWNER_AGENT = path.join(REPO_ROOT, 'scripts', 'agents', 'owner-delegate-agent.mjs')
 const E2E_PROJECT_REF = 'yqjtawffpesplqyurlpj'
 const sha256Hex = s => createHash('sha256').update(s, 'utf8').digest('hex')
 const httpLabel = s => `http_${Number.isInteger(s) ? s : 'unknown'}`
@@ -180,24 +201,26 @@ function assertAbsent(p, label) {
   throw new ClientError(`${label}_already_exists_refusing_repeat`)
 }
 
-/** Replace the existing 0600 state file atomically (fresh O_EXCL staging file + rename). */
-async function updateState(statePath, next) {
+/** Replace an existing private 0600 JSON file atomically (fresh O_EXCL staging file + rename). */
+async function replacePrivateJson(filePath, next, label) {
   let st
-  try { st = lstatSync(statePath) } catch { throw new ClientError('fixture-state.json missing during state update') }
+  try { st = lstatSync(filePath) } catch { throw new ClientError(`${label} missing during update`) }
   if (st.isSymbolicLink() || !st.isFile() || st.uid !== process.getuid() || (st.mode & 0o7777) !== OWNER_ONLY) {
-    throw new ClientError('fixture-state.json failed private file check')
+    throw new ClientError(`${label} failed private file check`)
   }
-  const staging = `${statePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  const staging = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
   const handle = await open(staging, 'wx', OWNER_ONLY)
   try {
     try { await handle.writeFile(JSON.stringify(next, null, 2), 'utf8') } finally { await handle.close() }
-    await rename(staging, statePath)
+    await rename(staging, filePath)
   } catch {
     await unlink(staging).catch(() => {})
-    throw new ClientError('state_update_failed')
+    throw new ClientError(`${label}_update_failed`)
   }
   return next
 }
+
+const updateState = (statePath, next) => replacePrivateJson(statePath, next, 'fixture-state.json')
 
 /** State and deal file, cross-checked against the fixture input. */
 function readRunRecords(dirs, input) {
@@ -418,8 +441,8 @@ export async function runCreateDeal({
     const initial = {
       run: input.run, project_ref: projectRef, approved_earner_user_id: input.approved_earner_user_id,
       counterpart_issuer_id: input.counterpart_id, deal_status: 'pending', contract_id: null,
-      pre_accept_status: 'not_started', post_accept_status: 'not_started', export_status: 'not_started',
-      grants: {}, started_at: iso(nowMs), updated_at: iso(nowMs),
+      pre_accept_status: 'not_started', post_accept_status: 'not_started', short_status: 'not_started',
+      owner_run_status: 'not_started', export_status: 'not_started', grants: {}, started_at: iso(nowMs), updated_at: iso(nowMs),
     }
     // Write-ahead run lock before any authentication: a prior run refuses with zero calls.
     try { await writeCredentialFile(statePath, initial, { noClobber: true }) } catch (err) {
@@ -512,7 +535,7 @@ export async function runMintPreAccept({
   return { ...out, status: 'ok', grants: { cp_accept: acc.grantId, owner: own.grantId }, readback_verified: true }
 }
 
-/** Stage `mint-post-accept`: G_cp_post then G_cp_short, after the deal is bound to the counterpart. */
+/** Stage `mint-post-accept`: G_cp_post, after the deal is bound to the counterpart. */
 export async function runMintPostAccept({
   dir, env = process.env, repoRoot = REPO_ROOT, supabaseUrl = E2E_ORIGIN, now = () => Date.now(),
   newGrantId = () => randomUUID(), newSecretHex = () => randomBytes(32).toString('hex'),
@@ -541,27 +564,121 @@ export async function runMintPostAccept({
     throw new ClientError('contract_not_bound_to_counterpart')
   }
 
-  let cur = await updateState(statePath, { ...state, post_accept_status: 'pending', updated_at: iso(now()) })
-  const base = { dirs, deal, serviceAuth, statePath, service, now, newGrantId, newSecretHex, issuerId: input.counterpart_id }
+  const cur = await updateState(statePath, { ...state, post_accept_status: 'pending', updated_at: iso(now()) })
   const out = { stage: 'mint_post_accept', project_ref: projectRef, run: input.run, contract_id: deal.contract_id }
-  const stop = async (key, r) => {
-    await updateState(statePath, { ...r.state, post_accept_status: 'failed', updated_at: iso(now()) })
-    return { ...out, status: r.status === 'ambiguous' ? 'ambiguous_write' : 'failed', grant: key, grant_id: r.grantId, reason: r.reason }
+  const post = await mintOne({ dirs, deal, serviceAuth, statePath, service, now, newGrantId, newSecretHex, issuerId: input.counterpart_id, key: 'cp_post', state: cur })
+  if (!post.ok) {
+    await updateState(statePath, { ...post.state, post_accept_status: 'failed', updated_at: iso(now()) })
+    return { ...out, status: post.status === 'ambiguous' ? 'ambiguous_write' : 'failed', grant: 'cp_post', grant_id: post.grantId, reason: post.reason }
   }
-  const post = await mintOne({ ...base, key: 'cp_post', state: cur })
-  if (!post.ok) return stop('cp_post', post)
-  const short = await mintOne({ ...base, key: 'cp_short', state: post.state })
-  if (!short.ok) return stop('cp_short', short)
-
   await writePrivateTextNoClobber(path.join(dirs['cp-post'], 'grant-accept-ref'), `${acceptRef.grant}\n`)
   await writeCredentialFile(path.join(dirs['cp-post'], 'phase2.json'), {
     run: input.run, contract_id: deal.contract_id, publishable_key: publishableKey,
-    grant_post_id: post.grantId, grant_post_expires_at: post.expiresAt,
-    grant_short_id: short.grantId, grant_short_expires_at: short.expiresAt,
-    grant_accept_ref_id: acceptRef.grantId,
+    grant_post_id: post.grantId, grant_post_expires_at: post.expiresAt, grant_accept_ref_id: acceptRef.grantId,
   }, { noClobber: true })
-  await updateState(statePath, { ...short.state, post_accept_status: 'issued', updated_at: iso(now()) })
-  return { ...out, status: 'ok', grants: { cp_post: post.grantId, cp_short: short.grantId }, cp_short_expires_at: short.expiresAt, readback_verified: true }
+  await updateState(statePath, { ...post.state, post_accept_status: 'issued', updated_at: iso(now()) })
+  return { ...out, status: 'ok', grants: { cp_post: post.grantId }, readback_verified: true }
+}
+
+/**
+ * Stage `mint-short` (Row 7b, immediately before the phase 2 agent's
+ * --short-expiry mode): G_cp_short with its 65 s TTL, read back, then added to
+ * phase2.json so the agent learns its id and expiry.
+ */
+export async function runMintShort({
+  dir, env = process.env, repoRoot = REPO_ROOT, supabaseUrl = E2E_ORIGIN, now = () => Date.now(),
+  newGrantId = () => randomUUID(), newSecretHex = () => randomBytes(32).toString('hex'),
+  getServiceRoleKey, service = defaultService,
+} = {}) {
+  const { projectRef, dirs, input } = setup({ dir, env, repoRoot, supabaseUrl })
+  assertOwnerAuthAbsent(dirs.admin)
+  assertAbsent(path.join(dirs['cp-post'], 'grant-short'), 'cp-post/grant-short')
+  const statePath = path.join(dirs.admin, 'fixture-state.json')
+  const phase2Path = path.join(dirs['cp-post'], 'phase2.json')
+  const { state, deal } = readRunRecords(dirs, input)
+  if (state.post_accept_status !== 'issued' || state.grants?.cp_post?.status !== 'issued') throw new ClientError('post_accept_not_issued')
+  if ((state.short_status ?? 'not_started') !== 'not_started') throw new ClientError(`short_already_${safeReason(state.short_status, 'attempted')}_refusing_repeat`)
+  const phase2 = readPrivateJson(phase2Path, 'phase2.json')
+  if (phase2.run !== input.run || phase2.contract_id !== deal.contract_id || phase2.grant_post_id !== state.grants.cp_post.grant_id
+    || phase2.grant_short_id !== undefined) {
+    throw new ClientError('phase2.json mismatch')
+  }
+  const serviceAuth = await getServiceRoleKey()
+  checkServiceAuth(serviceAuth)
+
+  const cur = await updateState(statePath, { ...state, short_status: 'pending', updated_at: iso(now()) })
+  const out = { stage: 'mint_short', project_ref: projectRef, run: input.run, contract_id: deal.contract_id }
+  const short = await mintOne({ dirs, deal, serviceAuth, statePath, service, now, newGrantId, newSecretHex, issuerId: input.counterpart_id, key: 'cp_short', state: cur })
+  if (!short.ok) {
+    await updateState(statePath, { ...short.state, short_status: 'failed', updated_at: iso(now()) })
+    return { ...out, status: short.status === 'ambiguous' ? 'ambiguous_write' : 'failed', grant: 'cp_short', grant_id: short.grantId, reason: short.reason }
+  }
+  await replacePrivateJson(phase2Path, { ...phase2, grant_short_id: short.grantId, grant_short_expires_at: short.expiresAt }, 'phase2.json')
+  await updateState(statePath, { ...short.state, short_status: 'issued', updated_at: iso(now()) })
+  return { ...out, status: 'ok', grants: { cp_short: short.grantId }, cp_short_expires_at: short.expiresAt, readback_verified: true }
+}
+
+/** Run owner-delegate-agent.mjs with nothing but PATH, HOME and its own channel dir. */
+export function spawnOwnerAgent({ ownerDir, env = process.env }) {
+  if (typeof env.PATH !== 'string' || typeof env.HOME !== 'string') throw new ClientError('PATH and HOME are required')
+  // The agent's report lines go to stderr, so stdout stays one JSON line.
+  const r = spawnSync(process.execPath, [OWNER_AGENT], {
+    env: { PATH: env.PATH, HOME: env.HOME, TF_CHANNEL_DIR: ownerDir }, stdio: ['ignore', 2, 2], timeout: 300_000,
+  })
+  return { status: r.status, signal: r.signal ?? null }
+}
+
+/** The single v5 performance.asserted event of `grantId` on the deal, from an owner read. */
+export function ownerAssertedEvent(res, { contractId, grantId }) {
+  if (res?.status !== 200 || !Array.isArray(res.json?.events)) return { ok: false, reason: `owner_read_${httpLabel(res?.status)}` }
+  const hits = res.json.events.filter(e => e && e.type === 'performance.asserted' && e.hash_version === 5
+    && e.issuer_kind === 'owner_account' && e.credential_id === grantId && e.contract_id === contractId)
+  if (hits.length !== 1 || !UUID.test(hits[0].id ?? '')) return { ok: false, reason: hits.length ? 'asserted_event_ambiguous' : 'asserted_event_missing' }
+  return { ok: true, eventId: hits[0].id }
+}
+
+/**
+ * Stage `run-owner-delegate` (Row 6): the owner agent in a minimal environment,
+ * then an authoritative read under G_owner requiring exactly one v5
+ * performance.asserted event of that grant; writes owner/owner-correlation.json.
+ */
+export async function runOwnerDelegate({
+  dir, env = process.env, repoRoot = REPO_ROOT, supabaseUrl = E2E_ORIGIN, now = () => Date.now(),
+  runAgent = spawnOwnerAgent, readOwner = delegatedRead,
+} = {}) {
+  const { projectRef, dirs, input } = setup({ dir, env, repoRoot, supabaseUrl })
+  const corrPath = path.join(dirs.owner, 'owner-correlation.json')
+  assertAbsent(corrPath, 'owner/owner-correlation.json')
+  const statePath = path.join(dirs.admin, 'fixture-state.json')
+  const { state, deal } = readRunRecords(dirs, input)
+  if (state.pre_accept_status !== 'issued' || state.grants?.owner?.status !== 'issued') throw new ClientError('owner_grant_not_issued')
+  if ((state.owner_run_status ?? 'not_started') !== 'not_started') {
+    throw new ClientError(`owner_run_already_${safeReason(state.owner_run_status, 'attempted')}_refusing_repeat`)
+  }
+  const cfg = readAgentConfig(dirs.owner)
+  const { grant, grantId } = readGrantFile(path.join(dirs.owner, 'grant'), { envName: 'owner/grant' })
+  if (cfg.grant_id !== grantId || grantId !== state.grants.owner.grant_id || cfg.contract_id !== deal.contract_id || cfg.run !== input.run) {
+    throw new ClientError('owner channel mismatch')
+  }
+  const out = { stage: 'run_owner_delegate', project_ref: projectRef, run: input.run, contract_id: deal.contract_id, grant_id: grantId }
+  const startedAt = iso(now())
+  let cur = await updateState(statePath, { ...state, owner_run_status: 'pending', updated_at: startedAt })
+  const fail = async reason => {
+    cur = await updateState(statePath, { ...cur, owner_run_status: 'failed', owner_run_error: reason, updated_at: iso(now()) })
+    return { ...out, status: 'failed', reason }
+  }
+
+  const child = runAgent({ ownerDir: dirs.owner, env })
+  if (child?.status !== 0) return fail(child?.signal ? 'owner_agent_killed' : 'owner_agent_failed')
+  let res
+  try { res = await readOwner({ pub: cfg.publishable_key, grant, contractId: deal.contract_id }) } catch { return fail('owner_read_network_or_timeout') }
+  const found = ownerAssertedEvent(res, { contractId: deal.contract_id, grantId })
+  if (!found.ok) return fail(found.reason)
+  const finishedAt = iso(now())
+  await writeCredentialFile(corrPath, { run: input.run, contract_id: deal.contract_id, grant_id: grantId, started_at: startedAt,
+    finished_at: finishedAt, event_id: found.eventId, routes: ['delegated-owner-read', 'log-event'] }, { noClobber: true })
+  await updateState(statePath, { ...cur, owner_run_status: 'done', owner_event_id: found.eventId, updated_at: finishedAt })
+  return { ...out, status: 'ok', event_id: found.eventId }
 }
 
 /** The columns make-receipt.mjs reads, including the v5 authority pair. */
@@ -584,11 +701,14 @@ export async function runExportOwnerReceipt({
   const disposeOnce = () => { if (disposed === null) disposed = disposeOwnerAuth(dirs.admin); return disposed }
   try {
     const receiptPath = path.join(dirs.admin, 'owner-receipt-final.json')
+    const corrPath = path.join(dirs.admin, 'export-correlation.json')
     assertAbsent(receiptPath, 'owner_receipt')
+    assertAbsent(corrPath, 'export_correlation')
     const statePath = path.join(dirs.admin, 'fixture-state.json')
     const { state, deal } = readRunRecords(dirs, input)
     if (state.export_status !== 'not_started') throw new ClientError(`export_already_${safeReason(state.export_status, 'attempted')}_refusing_repeat`)
-    let cur = await updateState(statePath, { ...state, export_status: 'pending', updated_at: iso(now()) })
+    const startedAt = iso(now())
+    let cur = await updateState(statePath, { ...state, export_status: 'pending', updated_at: startedAt })
     const out = { stage: 'export_owner_receipt', project_ref: projectRef, run: input.run, contract_id: deal.contract_id }
     const done = async (status, reason, extra = {}) => {
       const d = disposeOnce()
@@ -624,6 +744,9 @@ export async function runExportOwnerReceipt({
       return done('failed', 'reissue_check_network_or_timeout', { acts })
     }
     const refused = re?.status === 409 && re?.error === 'counterpart_account_bound'
+    // The request was sent whatever it answered, so its window is recorded either way.
+    await writeCredentialFile(corrPath, { run: input.run, contract_id: deal.contract_id, started_at: startedAt, finished_at: iso(now()),
+      reissue_status: Number.isInteger(re?.status) ? re.status : null, routes: ['reissue-guest-access'] }, { noClobber: true })
     return done(refused ? 'ok' : 'failed', refused ? null : 'reissue_not_refused_as_bound',
       { acts, reissue_status: Number.isInteger(re?.status) ? re.status : null, reissue_error: word(re?.error) })
   } finally {
@@ -631,19 +754,47 @@ export async function runExportOwnerReceipt({
   }
 }
 
+/** The Row 9 post-revoke probes: each must be exactly 403 delegation_refused. */
+export function postRevokeProbes({ run, contractId }) {
+  const append = (type, key) => ({ fn: 'log-event', body: { type, contract_id: contractId, payload: { note: `r13 post-revoke probe ${run}` }, idempotency_key: key } })
+  return {
+    cp_post: [
+      { name: 'cp_post_counterpart_read', fn: 'delegated-counterpart-read', body: { contract_id: contractId } },
+      { name: 'cp_post_append_fresh', ...append('performance.accepted', `r13-${run}-revoked-acc`) },
+      { name: 'cp_post_append_prior_key', ...append('performance.accepted', `r13-${run}-acc`) },
+    ],
+    owner: [
+      { name: 'owner_read', fn: 'delegated-owner-read', body: { contract_id: contractId } },
+      { name: 'owner_append_fresh', ...append('performance.asserted', `r13-${run}-revoked-owner`) },
+    ],
+  }
+}
+
+function readOptionalGrant(file, label) {
+  try { lstatSync(file) } catch (e) {
+    if (e?.code === 'ENOENT') return null
+    throw new ClientError(`${label}_check_failed`)
+  }
+  return readGrantFile(file, { envName: label })
+}
+
 /**
  * Stage `revoke-all`: list every grant on the run's contract from
  * entry_agent_credentials (service_role), revoke each live one through the
  * reviewed RPC (each attempted independently), then re-list and require
- * revoked_at on all. Grants on any other contract are never touched. Re-runnable.
+ * revoked_at on all. Grants on any other contract are never touched. Only
+ * after that, the post-revoke probes for whichever of G_cp_post and G_owner
+ * this run holds; when both exist and every probe is 403,
+ * admin/revoke-correlation.json is written (once). Re-runnable.
  */
 export async function runRevokeAll({
-  dir, env = process.env, repoRoot = REPO_ROOT, supabaseUrl = E2E_ORIGIN,
-  getServiceRoleKey, service = defaultService,
+  dir, env = process.env, repoRoot = REPO_ROOT, supabaseUrl = E2E_ORIGIN, now = () => Date.now(),
+  getServiceRoleKey, service = defaultService, probe = delegatedRequest,
 } = {}) {
   const { projectRef, dirs, input } = setup({ dir, env, repoRoot, supabaseUrl })
   const { state, deal } = readRunRecords(dirs, input)
   const contractId = deal.contract_id
+  const startedAt = iso(now())
   const serviceAuth = await getServiceRoleKey()
   checkServiceAuth(serviceAuth)
   const out = { stage: 'revoke_all', project_ref: projectRef, run: input.run, contract_id: contractId }
@@ -673,13 +824,50 @@ export async function runRevokeAll({
   const live = after.rows.filter(g => g.revoked_at === null || g.revoked_at === undefined).map(g => g.id)
   const listed = new Set(after.rows.map(g => g.id))
   const localIds = Object.values(state.grants ?? {}).map(g => g?.grant_id).filter(id => UUID.test(id ?? ''))
-  const unlisted = localIds.filter(id => !listed.has(id))
-  const ok = live.length === 0 && revokeErrors.length === 0
-  return {
-    ...out, status: ok ? 'ok' : 'failed', ...(ok ? {} : { reason: live.length ? 'grants_still_live' : 'revoke_rpc_failed' }),
+  const revocation = {
     run_grants_total: after.rows.length, run_grants_live: live.length, grant_ids: after.rows.map(g => g.id),
-    live_grant_ids: live, revoke_errors: revokeErrors, local_grants_not_listed: unlisted,
+    live_grant_ids: live, revoke_errors: revokeErrors, local_grants_not_listed: localIds.filter(id => !listed.has(id)),
   }
+  if (live.length || revokeErrors.length) {
+    return { ...out, status: 'failed', reason: live.length ? 'grants_still_live' : 'revoke_rpc_failed', ...revocation }
+  }
+
+  // Post-revoke probes: publishable key and a revoked grant only.
+  const held = {
+    cp_post: readOptionalGrant(path.join(dirs['cp-post'], 'grant-post'), 'cp-post/grant-post'),
+    owner: readOptionalGrant(path.join(dirs.owner, 'grant'), 'owner/grant'),
+  }
+  const heldIds = Object.values(held).filter(Boolean).map(h => h.grantId)
+  if (heldIds.some(id => !listed.has(id))) return { ...out, status: 'failed', reason: 'probe_grant_not_on_contract', ...revocation }
+  const plan = postRevokeProbes({ run: input.run, contractId })
+  const probes = {}
+  if (heldIds.length) {
+    const pub = readAcceptConfig(dirs['cp-accept']).publishable_key
+    for (const [who, h] of Object.entries(held)) {
+      if (!h) continue
+      for (const p of plan[who]) {
+        let r
+        try { r = await probe({ fn: p.fn, pub, grantHeader: h.grant, body: p.body }) } catch { r = null }
+        probes[p.name] = Number.isInteger(r?.status) ? `${r.status} ${word(r.error)}` : 'no_response'
+      }
+    }
+  }
+  const probesOk = Object.values(probes).every(v => v === '403 delegation_refused')
+  const complete = Boolean(held.cp_post && held.owner)
+  let correlation = 'not_written'
+  if (probesOk && complete) {
+    try {
+      await writeCredentialFile(path.join(dirs.admin, 'revoke-correlation.json'), { run: input.run, contract_id: contractId,
+        grant_ids: revocation.grant_ids, started_at: startedAt, finished_at: iso(now()), probe_statuses: 403,
+        routes: ['delegated-counterpart-read', 'log-event', 'delegated-owner-read'] }, { noClobber: true })
+      correlation = 'written'
+    } catch (e) {
+      correlation = e?.code === 'EEXIST' ? 'exists' : 'write_failed'
+    }
+  }
+  const ok = probesOk && correlation !== 'write_failed'
+  return { ...out, status: ok ? 'ok' : 'failed', ...(ok ? {} : { reason: probesOk ? 'correlation_write_failed' : 'post_revoke_probe_not_refused' }),
+    ...revocation, probes, probes_complete: complete, revoke_correlation: correlation }
 }
 
 async function main() {
@@ -692,11 +880,16 @@ async function main() {
     const getPublishableKey = () => readPublishableKey(E2E_ORIGIN)
     const ownerSession = () => ephemeralOwnerSession({ dir: resolveRunDirs(dir).admin, getPublishableKey })
     const getServiceRoleKey = () => readE2EServiceRoleKey()
-    const result = stage === 'create-deal' ? await runCreateDeal({ dir, getOwnerSession: ownerSession })
-      : stage === 'mint-pre-accept' ? await runMintPreAccept({ dir, getPublishableKey, getServiceRoleKey })
-        : stage === 'mint-post-accept' ? await runMintPostAccept({ dir, getPublishableKey, getServiceRoleKey })
-          : stage === 'export-owner-receipt' ? await runExportOwnerReceipt({ dir, getOwnerSession: ownerSession })
-            : await runRevokeAll({ dir, getServiceRoleKey })
+    const run = {
+      'create-deal': () => runCreateDeal({ dir, getOwnerSession: ownerSession }),
+      'mint-pre-accept': () => runMintPreAccept({ dir, getPublishableKey, getServiceRoleKey }),
+      'mint-post-accept': () => runMintPostAccept({ dir, getPublishableKey, getServiceRoleKey }),
+      'mint-short': () => runMintShort({ dir, getServiceRoleKey }),
+      'run-owner-delegate': () => runOwnerDelegate({ dir }),
+      'export-owner-receipt': () => runExportOwnerReceipt({ dir, getOwnerSession: ownerSession }),
+      'revoke-all': () => runRevokeAll({ dir, getServiceRoleKey }),
+    }
+    const result = await run[stage]()
     console.log(JSON.stringify(result))
     if (result.status !== 'ok') process.exit(1)
   } catch (err) {
