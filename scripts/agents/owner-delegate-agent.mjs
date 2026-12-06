@@ -29,6 +29,10 @@
 // It fails if the grant allows none of these (a run that did nothing is not a
 // pass), and reports a 503 as the route being off, never as a pass.
 //
+// OPTIONAL MARKER: TF_USER_AGENT, a non-secret `trustflow-<step>/<32 hex>`,
+// is sent as the User-Agent on all three requests so a log audit can bind
+// them to one run (Row 13). Anything else in it is refused, not sent.
+//
 // THIS IS NOT AN AUTHORITY BOUNDARY: it runs as the same OS user as the
 // operator (see scripts/two-agent-transaction.mjs). What it shows is that the
 // grant alone is enough, not that the process could not reach more.
@@ -72,6 +76,17 @@ export function readAgentConfig(dir) {
   return c
 }
 
+/** The only User-Agent value TF_USER_AGENT may carry: a step name and 128 random bits. */
+export const USER_AGENT_MARKER = /^trustflow-[a-z0-9]+(?:-[a-z0-9]+)*\/[0-9a-f]{32}$/
+
+/** The optional User-Agent header from TF_USER_AGENT, as `extra` headers. */
+export function markerHeaders(env = process.env) {
+  const ua = env.TF_USER_AGENT
+  if (ua === undefined) return []
+  if (!USER_AGENT_MARKER.test(ua)) throw new ClientError('TF_USER_AGENT is not a trustflow-<step>/<32 hex> marker')
+  return [['User-Agent', ua]]
+}
+
 export const assertedKey = run => `bot-${run}-performance-asserted`
 /** The bot's actions, by the scope each needs. */
 export const ACTIONS = Object.freeze(['read', 'performance.asserted'])
@@ -87,11 +102,12 @@ export async function runAgent({ dir: given, env = process.env, client = { read:
   const cfg = readAgentConfig(dir)
   const actions = ACTIONS.filter(a => cfg.scopes.includes(a))
   if (!actions.length) throw new ClientError(`the grant allows none of this bot's actions (${ACTIONS.join(', ')}); nothing to do is not a pass`)
+  const extra = markerHeaders(env)
   const { grant, grantId } = readGrantFile(path.join(dir, 'grant'), { envName: 'the grant file' })
   if (grantId !== cfg.grant_id) throw new ClientError('the grant file and agent.json name different grants')
 
   const r = reporter('delegate')
-  const base = { pub: cfg.publishable_key, grant, contractId: cfg.contract_id }
+  const base = { pub: cfg.publishable_key, grant, contractId: cfg.contract_id, extra }
   if (actions.includes('read')) {
     const read = await client.read(base)
     r.ok('read the deal under the grant', read.status === 200, `HTTP ${read.status} ${read.status === 200 ? '' : read.error}`)

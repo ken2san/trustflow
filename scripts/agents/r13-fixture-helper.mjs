@@ -33,8 +33,10 @@
 //                         phase 2 agent's --short-expiry mode: G_cp_short
 //                         ({read, payment.reported}, 65 s, invite_hash null);
 //                         adds it to phase2.json.
-//   run-owner-delegate    runs owner-delegate-agent.mjs with only PATH, HOME and
-//                         TF_CHANNEL_DIR=$RUN_DIR/owner, then reads the deal
+//   run-owner-delegate    runs owner-delegate-agent.mjs with only PATH, HOME,
+//                         TF_CHANNEL_DIR=$RUN_DIR/owner and TF_USER_AGENT (the
+//                         non-secret `trustflow-r13-owner-agent/` marker on its
+//                         read, append and replay), then reads the deal
 //                         under G_owner and requires exactly one v5
 //                         performance.asserted event of that grant; writes
 //                         owner/owner-correlation.json.
@@ -657,12 +659,16 @@ export async function runMintShort({
   return { ...out, status: 'ok', grants: { cp_short: short.grantId }, cp_short_expires_at: short.expiresAt, readback_verified: true }
 }
 
-/** Run owner-delegate-agent.mjs with nothing but PATH, HOME and its own channel dir. */
-export function spawnOwnerAgent({ ownerDir, env = process.env }) {
+/**
+ * Run owner-delegate-agent.mjs with nothing but PATH, HOME, its own channel dir
+ * and its non-secret User-Agent marker (sent on its read, append and replay).
+ */
+export function spawnOwnerAgent({ ownerDir, userAgent, env = process.env }) {
   if (typeof env.PATH !== 'string' || typeof env.HOME !== 'string') throw new ClientError('PATH and HOME are required')
+  if (!/^trustflow-r13-owner-agent\/[0-9a-f]{32}$/.test(userAgent ?? '')) throw new ClientError('owner agent marker is required')
   // The agent's report lines go to stderr, so stdout stays one JSON line.
   const r = spawnSync(process.execPath, [OWNER_AGENT], {
-    env: { PATH: env.PATH, HOME: env.HOME, TF_CHANNEL_DIR: ownerDir }, stdio: ['ignore', 2, 2], timeout: 300_000,
+    env: { PATH: env.PATH, HOME: env.HOME, TF_CHANNEL_DIR: ownerDir, TF_USER_AGENT: userAgent }, stdio: ['ignore', 2, 2], timeout: 300_000,
   })
   return { status: r.status, signal: r.signal ?? null }
 }
@@ -712,7 +718,8 @@ export async function runOwnerDelegate({
     return { ...out, status: 'failed', reason }
   }
 
-  const child = runAgent({ ownerDir: dirs.owner, env })
+  const agentUserAgent = makeUserAgent('owner-agent')
+  const child = runAgent({ ownerDir: dirs.owner, userAgent: agentUserAgent, env })
   if (child?.status !== 0) return fail(child?.signal ? 'owner_agent_killed' : 'owner_agent_failed')
   let res
   const userAgent = makeUserAgent('owner')
@@ -721,7 +728,8 @@ export async function runOwnerDelegate({
   if (!found.ok) return fail(found.reason)
   const finishedAt = iso(now())
   await writeCredentialFile(corrPath, { run: input.run, contract_id: deal.contract_id, grant_id: grantId, started_at: startedAt,
-    finished_at: finishedAt, event_id: found.eventId, user_agent: userAgent, routes: ['delegated-owner-read', 'log-event'] }, { noClobber: true })
+    finished_at: finishedAt, event_id: found.eventId, user_agent: userAgent, agent_user_agent: agentUserAgent,
+    routes: ['delegated-owner-read', 'log-event'] }, { noClobber: true })
   await updateState(statePath, { ...cur, owner_run_status: 'done', owner_event_id: found.eventId, updated_at: finishedAt })
   return { ...out, status: 'ok', event_id: found.eventId }
 }

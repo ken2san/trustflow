@@ -319,7 +319,7 @@ describe('run-owner-delegate', () => {
   const asserted = (extra = {}) => ({ id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', type: 'performance.asserted', hash_version: 5,
     issuer_kind: 'owner_account', credential_id: GRANT_IDS[1], contract_id: CONTRACT_ID, ...extra })
 
-  it('runs the owner agent with only PATH, HOME and its channel, then binds exactly one asserted event of G_owner', async () => {
+  it('runs the owner agent with only PATH, HOME, its channel and its marker, then binds exactly one asserted event of G_owner', async () => {
     await preAccepted(fakeService())
     const spawned = []
     const reads = []
@@ -327,14 +327,16 @@ describe('run-owner-delegate', () => {
       runAgent: a => { spawned.push(a); return { status: 0 } },
       readOwner: async req => { reads.push(req); return { status: 200, json: { events: [asserted({ type: 'dod.consent_recorded', issuer_kind: 'counterpart_account', credential_id: GRANT_IDS[0], id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee0' }), asserted()] } } } })
     expect(r).toMatchObject({ status: 'ok', grant_id: GRANT_IDS[1], event_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1' })
-    expect(spawned).toEqual([{ ownerDir: path.join(runDir, 'owner'), env: { PATH: '/usr/bin', HOME: '/home/x', SUPABASE_SERVICE_ROLE_KEY: 'must-not-pass' } }])
+    expect(spawned).toEqual([{ ownerDir: path.join(runDir, 'owner'), userAgent: expect.stringMatching(/^trustflow-r13-owner-agent\/[0-9a-f]{32}$/),
+      env: { PATH: '/usr/bin', HOME: '/home/x', SUPABASE_SERVICE_ROLE_KEY: 'must-not-pass' } }])
+    expect(spawned[0].userAgent.split('/')[1]).not.toBe(reads[0]?.userAgent?.split('/')[1])
     expect(reads[0]).toMatchObject({ pub: PUB_KEY, grant: `${GRANT_IDS[1]}.${SECRETS[1]}`, contractId: CONTRACT_ID })
     expect(reads[0].userAgent).toMatch(/^trustflow-r13-owner\/[0-9a-f]{32}$/)
     const corr = path.join(runDir, 'owner', 'owner-correlation.json')
     expect(mode(corr)).toBe(0o600)
     expect(readJson(corr)).toEqual({ run: RUN, contract_id: CONTRACT_ID, grant_id: GRANT_IDS[1], started_at: new Date(NOW).toISOString(),
       finished_at: new Date(NOW).toISOString(), event_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', user_agent: reads[0].userAgent,
-      routes: ['delegated-owner-read', 'log-event'] })
+      agent_user_agent: spawned[0].userAgent, routes: ['delegated-owner-read', 'log-event'] })
     for (const s of SECRETS) expect(readFileSync(corr, 'utf8')).not.toContain(s)
     await expect(runOwnerDelegate({ ...common(), runAgent: () => ({ status: 0 }) })).rejects.toThrow(/already_exists_refusing_repeat/)
   })
@@ -353,8 +355,12 @@ describe('run-owner-delegate', () => {
     expect(ownerAssertedEvent({ status: 503, json: null }, { contractId: CONTRACT_ID, grantId: GRANT_IDS[1] })).toMatchObject({ ok: false, reason: 'owner_read_http_503' })
   })
 
-  it('spawnOwnerAgent refuses to start the child without PATH and HOME', () => {
-    expect(() => spawnOwnerAgent({ ownerDir: '/x', env: { HOME: '/h' } })).toThrow(/PATH and HOME/)
+  it('spawnOwnerAgent refuses to start the child without PATH and HOME, or without a well-formed owner-agent marker', () => {
+    const ua = `trustflow-r13-owner-agent/${'a'.repeat(32)}`
+    expect(() => spawnOwnerAgent({ ownerDir: '/x', userAgent: ua, env: { HOME: '/h' } })).toThrow(/PATH and HOME/)
+    for (const bad of [undefined, `trustflow-r13-owner/${'a'.repeat(32)}`, `${ua}x`, `trustflow-r13-owner-agent/${'a'.repeat(31)}`]) {
+      expect(() => spawnOwnerAgent({ ownerDir: '/x', userAgent: bad, env: { PATH: '/p', HOME: '/h' } }), String(bad)).toThrow(/marker is required/)
+    }
   })
 })
 

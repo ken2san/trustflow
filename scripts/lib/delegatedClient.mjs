@@ -103,8 +103,8 @@ export async function delegatedRequest({ fn, pub, grantHeader, body, extra = [],
 }
 
 /** The deal's owner projection and receipt, under the grant's `read` scope. */
-export const delegatedRead = ({ pub, grant, contractId }) =>
-  delegatedRequest({ fn: 'delegated-owner-read', pub, grantHeader: grant, body: { contract_id: contractId } })
+export const delegatedRead = ({ pub, grant, contractId, extra = [] }) =>
+  delegatedRequest({ fn: 'delegated-owner-read', pub, grantHeader: grant, extra, body: { contract_id: contractId } })
 
 /**
  * The counterpart one-shot acceptance (Row 11), under a counterpart grant's
@@ -117,6 +117,6 @@ export const delegatedCounterpartAccept = ({ pub, grant, invite, digest, name = 
       ...(name === null ? {} : { counterparty_name: name }) } })
 
 /** One owner event, under the grant's scope for `type`. A same-key retry is a replay. */
-export const delegatedAppend = ({ pub, grant, contractId, type, payload = {}, idempotencyKey }) =>
-  delegatedRequest({ fn: 'log-event', pub, grantHeader: grant,
+export const delegatedAppend = ({ pub, grant, contractId, type, payload = {}, idempotencyKey, extra = [] }) =>
+  delegatedRequest({ fn: 'log-event', pub, grantHeader: grant, extra,
     body: { type, contract_id: contractId, payload, idempotency_key: idempotencyKey } })

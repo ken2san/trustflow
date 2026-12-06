@@ -540,6 +540,23 @@ describe('delegate bot', () => {
     expect(await runAgent({ dir: d, env: {}, client: ok })).toEqual([])
   })
 
+  it('sends a TF_USER_AGENT marker on all three requests, none without it, and refuses anything else in it', async () => {
+    setup()
+    const seen = []
+    const spy = { read: async a => { seen.push(a.extra); return ok.read() }, append: async a => { seen.push(a.extra); return ok.append() } }
+    const ua = `trustflow-r13-owner-agent/${'c'.repeat(32)}`
+    expect(await runAgent({ dir: d, env: { TF_USER_AGENT: ua }, client: spy })).toEqual([])
+    expect(seen).toEqual([[['User-Agent', ua]], [['User-Agent', ua]], [['User-Agent', ua]]])
+    seen.length = 0
+    expect(await runAgent({ dir: d, env: {}, client: spy })).toEqual([])
+    expect(seen).toEqual([[], [], []])
+    for (const bad of ['', 'curl/8', `trustflow-x/${'c'.repeat(31)}`, `trustflow-x/${'c'.repeat(32)}\r\nX-Other: 1`, `${GID}.${SECRET}`]) {
+      seen.length = 0
+      expect((await thrownAsync(runAgent({ dir: d, env: { TF_USER_AGENT: bad }, client: spy })))?.message, bad).toMatch(/^TF_USER_AGENT is not a trustflow/)
+      expect(seen).toEqual([])
+    }
+  })
+
   it('a grant allowing none of its actions is a failure, not a quiet pass', async () => {
     setup({ scopes: ['payment.reported'] })
     expect((await thrownAsync(runAgent({ dir: d, env: {}, client: ok })))?.message).toMatch(/^the grant allows none of this bot's actions/)
