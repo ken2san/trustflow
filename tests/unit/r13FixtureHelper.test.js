@@ -1,0 +1,362 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import {
+  GRANT_SPECS, SHORT_TTL_MS, HOUR_MS, TEST_DEAL_PREFIX, parseCliArgs, readFixtureInput, resolveRunDirs,
+  runCreateDeal, runExportOwnerReceipt, runMintPostAccept, runMintPreAccept, runRevokeAll, verifyGrantReadback,
+} from '../../scripts/agents/r13-fixture-helper.mjs'
+import { readAcceptConfig } from '../../scripts/agents/counterpart-accept-agent.mjs'
+import { readAgentConfig } from '../../scripts/agents/owner-delegate-agent.mjs'
+import { ClientError, readGrantFile } from '../../scripts/lib/delegatedClient.mjs'
+
+const E2E_REF = 'yqjtawffpesplqyurlpj'
+const PROD_REF = 'fqgpzhwvvfsxswlnbbgg'
+const RUN = 'r13-01'
+const EARNER_ID = '11111111-1111-4111-8111-111111111111'
+const COUNTERPART_ID = '22222222-2222-4222-8222-222222222222'
+const CONTRACT_ID = '33333333-3333-4333-8333-333333333333'
+const OTHER_CONTRACT = '99999999-9999-4999-8999-999999999999'
+const INVITE_TOKEN = '44444444-4444-4444-8444-444444444444'
+const EMAIL = 'Counterpart-R13@Example.Invalid'
+const EMAIL_NORM = 'counterpart-r13@example.invalid'
+const PUB_KEY = 'sb_publishable_offline_r13_key'
+const SR = { kind: 'legacy_jwt', key: 'eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.offline' }
+const OWNER_TOKEN = 'eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYXV0aGVudGljYXRlZCJ9.owner_offline'
+const NOW = Date.parse('2026-12-06T15:00:00.000Z')
+const sha = s => createHash('sha256').update(s, 'utf8').digest('hex')
+const GRANT_IDS = [
+  'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
+  'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4',
+]
+const SECRETS = ['a1', 'b2', 'c3', 'd4'].map(s => s.repeat(32))
+
+let base
+let repoRoot
+let runDir
+let admin
+
+const writePrivate = (p, v) => { writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v), { mode: 0o600 }); chmodSync(p, 0o600) }
+const readJson = p => JSON.parse(readFileSync(p, 'utf8'))
+const mode = p => statSync(p).mode & 0o7777
+
+function writeInput(overrides = {}) {
+  writePrivate(path.join(admin, 'fixture-input.json'), {
+    project_ref: E2E_REF, run: RUN, approved_earner_user_id: EARNER_ID, invited_hirer_email: EMAIL,
+    counterpart_lookup: { project_ref: E2E_REF, run: RUN, user_id: COUNTERPART_ID, normalized_email: EMAIL_NORM, verified_by: 'operator-r13' },
+    counterparty_name: 'R13 Test Counterpart',
+    ...overrides,
+  })
+}
+
+function seedDeal(state = {}) {
+  writePrivate(path.join(admin, 'fixture-state.json'), {
+    run: RUN, project_ref: E2E_REF, approved_earner_user_id: EARNER_ID, counterpart_issuer_id: COUNTERPART_ID,
+    deal_status: 'created', contract_id: CONTRACT_ID, pre_accept_status: 'not_started', post_accept_status: 'not_started',
+    export_status: 'not_started', grants: {}, ...state,
+  })
+  writePrivate(path.join(admin, 'deal.private.json'), {
+    run: RUN, project_ref: E2E_REF, contract_id: CONTRACT_ID, earner_user_id: EARNER_ID, counterpart_issuer_id: COUNTERPART_ID,
+    normalized_invited_email: EMAIL_NORM, invite_token: INVITE_TOKEN,
+  })
+}
+
+/** An in-memory entry_agent_credentials table behaving like the reviewed RPCs. */
+function fakeService({ bound = true, tamper = null, refuseKind = null, failRevoke = null, extraRows = [] } = {}) {
+  const rows = [...extraRows]
+  const calls = { issue: [], revoke: [], list: 0 }
+  return {
+    rows, calls,
+    issueGrant: async ({ serviceAuth, payload }) => {
+      expect(serviceAuth).toBe(SR)
+      calls.issue.push(payload)
+      if (refuseKind && payload.p_issuer_kind === refuseKind) return { status: 200, body: { status: 'not_authorized' } }
+      const row = {
+        id: payload.p_id, contract_id: payload.p_contract_id, issuer_id: payload.p_issuer_id, issuer_kind: payload.p_issuer_kind,
+        secret_hash: payload.p_secret_hash, invite_hash: payload.p_invite === null ? null : sha(payload.p_invite),
+        scopes: payload.p_scopes, created_at: new Date(NOW).toISOString(), expires_at: payload.p_expires_at, revoked_at: null,
+      }
+      rows.push(tamper ? tamper(row) : row)
+      return { status: 200, body: { status: 'issued', id: payload.p_id, contract_id: payload.p_contract_id, issuer_id: payload.p_issuer_id,
+        issuer_kind: payload.p_issuer_kind, scopes: payload.p_scopes, expires_at: payload.p_expires_at } }
+    },
+    readGrant: async ({ grantId }) => ({ status: 200, body: rows.filter(r => r.id === grantId) }),
+    listContractGrants: async ({ contractId }) => { calls.list += 1; return { status: 200, body: rows.filter(r => r.contract_id === contractId || r.__leak) } },
+    revokeGrant: async ({ contractId, grantId, issuerId }) => {
+      calls.revoke.push(grantId)
+      if (failRevoke === grantId) return { status: 200, body: { status: 'not_authorized' } }
+      const r = rows.find(x => x.id === grantId && x.contract_id === contractId && x.issuer_id === issuerId)
+      if (!r) return { status: 200, body: { status: 'not_authorized' } }
+      r.revoked_at = r.revoked_at ?? new Date(NOW + 1).toISOString()
+      return { status: 200, body: { status: 'revoked' } }
+    },
+    readContract: async () => ({ status: 200, body: [{ id: CONTRACT_ID, earner_user_id: EARNER_ID,
+      counterpart_account_id: bound ? COUNTERPART_ID : null, invite_token_used_at: bound ? new Date(NOW).toISOString() : null }] }),
+  }
+}
+
+function ids() {
+  let i = 0
+  let j = 0
+  return { newGrantId: () => GRANT_IDS[i++], newSecretHex: () => SECRETS[j++] }
+}
+
+const common = () => ({ dir: runDir, env: {}, repoRoot, now: () => NOW, getPublishableKey: async () => PUB_KEY, getServiceRoleKey: async () => SR })
+
+beforeEach(() => {
+  base = realpathSync(mkdtempSync(path.join(tmpdir(), 'tf-r13-fixture-')))
+  repoRoot = path.join(base, 'repo')
+  mkdirSync(path.join(repoRoot, 'supabase', '.temp'), { recursive: true })
+  writeFileSync(path.join(repoRoot, 'supabase', '.temp', 'project-ref'), `${E2E_REF}\n`)
+  runDir = path.join(base, 'run')
+  mkdirSync(runDir, { mode: 0o700 })
+  chmodSync(runDir, 0o700)
+  for (const d of ['admin', 'cp-accept', 'owner', 'cp-post']) { mkdirSync(path.join(runDir, d), { mode: 0o700 }); chmodSync(path.join(runDir, d), 0o700) }
+  admin = path.join(runDir, 'admin')
+  writeInput()
+})
+
+afterEach(() => rmSync(base, { recursive: true, force: true }))
+
+describe('r13-fixture-helper guards', () => {
+  it('accepts exactly one known stage and nothing else in argv', () => {
+    expect(parseCliArgs(['revoke-all'])).toBe('revoke-all')
+    for (const bad of [[], ['mint-grant'], ['create-deal', '--email=x@y.z'], ['revoke-all', 'extra']]) {
+      expect(() => parseCliArgs(bad)).toThrow(ClientError)
+    }
+  })
+
+  it('hard-refuses production by URL, by env override and by linked ref, and refuses the issuance flag', async () => {
+    seedDeal()
+    await expect(runRevokeAll({ ...common(), supabaseUrl: `https://${PROD_REF}.supabase.co`, service: fakeService() })).rejects.toThrow(/not the E2E project/)
+    await expect(runRevokeAll({ ...common(), env: { SUPABASE_URL: `https://${PROD_REF}.supabase.co` }, service: fakeService() })).rejects.toThrow(/SUPABASE_URL/)
+    await expect(runRevokeAll({ ...common(), env: { ENTRY_CREDENTIAL_ISSUANCE: 'on' }, service: fakeService() })).rejects.toThrow(/issuance_flag/)
+    writeFileSync(path.join(repoRoot, 'supabase', '.temp', 'project-ref'), `${PROD_REF}\n`)
+    await expect(runRevokeAll({ ...common(), service: fakeService() })).rejects.toThrow(/linked project-ref/)
+  })
+
+  it('requires the run dir outside the repo and four 0700 actor subdirs', () => {
+    expect(Object.keys(resolveRunDirs(runDir, repoRoot)).sort()).toEqual(['admin', 'cp-accept', 'cp-post', 'owner', 'root'])
+    chmodSync(path.join(runDir, 'cp-post'), 0o755)
+    expect(() => resolveRunDirs(runDir, repoRoot)).toThrow(/cp-post.*0700/)
+    chmodSync(path.join(runDir, 'cp-post'), 0o700)
+    rmSync(path.join(runDir, 'owner'), { recursive: true })
+    expect(() => resolveRunDirs(runDir, repoRoot)).toThrow(/owner/)
+    const inside = path.join(repoRoot, 'run')
+    mkdirSync(inside, { mode: 0o700 })
+    chmodSync(inside, 0o700)
+    expect(() => resolveRunDirs(inside, repoRoot)).toThrow(/outside_repo/)
+  })
+
+  it('refuses a fixture input for another row or with unbound actors', () => {
+    writeInput({ run: 'r11-6-01', counterpart_lookup: { project_ref: E2E_REF, run: 'r11-6-01', user_id: COUNTERPART_ID, normalized_email: EMAIL_NORM, verified_by: 'op' } })
+    expect(() => readFixtureInput(admin)).toThrow(/run/)
+    writeInput({ counterpart_lookup: { project_ref: E2E_REF, run: RUN, user_id: EARNER_ID, normalized_email: EMAIL_NORM, verified_by: 'op' } })
+    expect(() => readFixtureInput(admin)).toThrow(/user_id_matches_earner/)
+  })
+})
+
+describe('create-deal', () => {
+  const ownerAuth = () => writePrivate(path.join(admin, 'owner-auth.private.json'), { email: 'earner@example.invalid', password: 'synthetic' })
+  const createDeal = calls => async req => {
+    calls.push(req)
+    return { status: 200, body: { status: 'created', contract: { id: CONTRACT_ID, earner_user_id: EARNER_ID, invite_token: INVITE_TOKEN,
+      project_name: req.payload.p_project_name, invited_hirer_email: req.payload.p_invited_hirer_email } } }
+  }
+
+  it('creates one R13 deal, writes 0600 deal.private.json, disposes owner auth, and refuses a repeat with zero calls', async () => {
+    ownerAuth()
+    const calls = []
+    const r = await runCreateDeal({ ...common(), getOwnerSession: async () => ({ token: OWNER_TOKEN, userId: EARNER_ID, apiKey: PUB_KEY }), owner: { createDeal: createDeal(calls) } })
+    expect(r).toEqual({ status: 'ok', stage: 'create_deal', project_ref: E2E_REF, run: RUN, contract_id: CONTRACT_ID, owner_auth_disposed: 'deleted' })
+    expect(calls[0].payload.p_project_name).toBe(`${TEST_DEAL_PREFIX}${RUN}`)
+    expect(existsSync(path.join(admin, 'owner-auth.private.json'))).toBe(false)
+    expect(mode(path.join(admin, 'deal.private.json'))).toBe(0o600)
+    expect(readJson(path.join(admin, 'fixture-state.json'))).toMatchObject({ deal_status: 'created', contract_id: CONTRACT_ID, pre_accept_status: 'not_started' })
+    for (const s of [INVITE_TOKEN, EMAIL, EMAIL_NORM, OWNER_TOKEN, PUB_KEY]) expect(JSON.stringify(r)).not.toContain(s)
+
+    ownerAuth()
+    let sessions = 0
+    await expect(runCreateDeal({ ...common(), getOwnerSession: async () => { sessions += 1 }, owner: { createDeal: createDeal(calls) } }))
+      .rejects.toThrow(/already_exists_refusing_repeat/)
+    expect(sessions).toBe(0)
+    expect(calls).toHaveLength(1)
+    expect(existsSync(path.join(admin, 'owner-auth.private.json'))).toBe(false)
+  })
+
+  it('refuses a session for another earner before any write', async () => {
+    ownerAuth()
+    const calls = []
+    const r = await runCreateDeal({ ...common(), getOwnerSession: async () => ({ token: OWNER_TOKEN, userId: COUNTERPART_ID, apiKey: PUB_KEY }), owner: { createDeal: createDeal(calls) } })
+    expect(r).toMatchObject({ status: 'failed', reason: 'earner_identity_mismatch', owner_auth_disposed: 'deleted' })
+    expect(calls).toHaveLength(0)
+    expect(existsSync(path.join(admin, 'deal.private.json'))).toBe(false)
+  })
+})
+
+describe('mint-pre-accept', () => {
+  it('mints G_cp_accept (invite bound) and G_owner (no invite) with readback, into isolated 0600 actor files', async () => {
+    seedDeal()
+    const svc = fakeService()
+    const r = await runMintPreAccept({ ...common(), ...ids(), service: svc })
+    expect(r).toMatchObject({ status: 'ok', grants: { cp_accept: GRANT_IDS[0], owner: GRANT_IDS[1] }, readback_verified: true })
+    const [acc, own] = svc.calls.issue
+    expect(acc).toMatchObject({ p_issuer_id: COUNTERPART_ID, p_issuer_kind: 'counterpart_account', p_scopes: ['read', 'accept'], p_invite: INVITE_TOKEN,
+      p_secret_hash: sha(SECRETS[0]), p_expires_at: new Date(NOW + HOUR_MS).toISOString() })
+    expect(own).toMatchObject({ p_issuer_id: EARNER_ID, p_issuer_kind: 'owner_account', p_scopes: ['read', 'performance.asserted', 'payment.acknowledged'], p_invite: null })
+    // Only sha256(secret) ever leaves the machine.
+    for (const s of SECRETS) expect(JSON.stringify(svc.calls.issue)).not.toContain(s)
+
+    const cpa = path.join(runDir, 'cp-accept')
+    const ownDir = path.join(runDir, 'owner')
+    for (const f of [path.join(cpa, 'grant'), path.join(cpa, 'accept.json'), path.join(ownDir, 'grant'), path.join(ownDir, 'agent.json')]) expect(mode(f)).toBe(0o600)
+    expect(readGrantFile(path.join(cpa, 'grant')).grant).toBe(`${GRANT_IDS[0]}.${SECRETS[0]}`)
+    expect(readAcceptConfig(cpa)).toMatchObject({ run: RUN, grant_id: GRANT_IDS[0], invite_token: INVITE_TOKEN, publishable_key: PUB_KEY })
+    expect(readAgentConfig(ownDir)).toMatchObject({ run: RUN, contract_id: CONTRACT_ID, grant_id: GRANT_IDS[1], scopes: [...GRANT_SPECS.owner.scopes] })
+    // Neither actor dir holds the other's grant.
+    expect(readFileSync(path.join(ownDir, 'grant'), 'utf8')).not.toContain(SECRETS[0])
+    expect(readJson(path.join(admin, 'fixture-state.json'))).toMatchObject({ pre_accept_status: 'issued', grants: { cp_accept: { status: 'issued' }, owner: { status: 'issued' } } })
+    for (const s of [...SECRETS, INVITE_TOKEN, PUB_KEY, SR.key]) expect(JSON.stringify(r)).not.toContain(s)
+
+    await expect(runMintPreAccept({ ...common(), ...ids(), service: svc })).rejects.toThrow(/already_exists_refusing_repeat/)
+  })
+
+  it('fails closed when the owner grant reads back with an invite_hash, and never repeats', async () => {
+    seedDeal()
+    const svc = fakeService({ tamper: row => (row.issuer_kind === 'owner_account' ? { ...row, invite_hash: 'ab'.repeat(32) } : row) })
+    const r = await runMintPreAccept({ ...common(), ...ids(), service: svc })
+    expect(r).toMatchObject({ status: 'failed', grant: 'owner', reason: 'readback_invite_hash_not_null' })
+    expect(existsSync(path.join(runDir, 'owner', 'agent.json'))).toBe(false)
+    expect(readJson(path.join(admin, 'fixture-state.json')).pre_accept_status).toBe('failed')
+  })
+
+  it('stops at the first refused mint without minting the owner grant', async () => {
+    seedDeal()
+    const svc = fakeService({ refuseKind: 'counterpart_account' })
+    const r = await runMintPreAccept({ ...common(), ...ids(), service: svc })
+    expect(r).toMatchObject({ status: 'failed', grant: 'cp_accept', reason: 'not_authorized' })
+    expect(svc.calls.issue).toHaveLength(1)
+    expect(existsSync(path.join(runDir, 'cp-accept', 'accept.json'))).toBe(false)
+  })
+
+  it('reports a thrown RPC as an ambiguous write, keeping the local grant for reconciliation', async () => {
+    seedDeal()
+    const svc = { ...fakeService(), issueGrant: async () => { throw new Error('timeout') } }
+    const r = await runMintPreAccept({ ...common(), ...ids(), service: svc })
+    expect(r).toMatchObject({ status: 'ambiguous_write', grant: 'cp_accept', grant_id: GRANT_IDS[0] })
+    expect(existsSync(path.join(runDir, 'cp-accept', 'grant'))).toBe(true)
+  })
+})
+
+describe('mint-post-accept', () => {
+  async function preAccepted(svc) {
+    seedDeal()
+    const r = await runMintPreAccept({ ...common(), ...ids(), service: svc })
+    expect(r.status).toBe('ok')
+  }
+
+  it('mints G_cp_post and the 65 s G_cp_short with null invite_hash and writes the cp-post channel', async () => {
+    const svc = fakeService()
+    await preAccepted(svc)
+    let i = 2
+    const r = await runMintPostAccept({ ...common(), newGrantId: () => GRANT_IDS[i], newSecretHex: () => SECRETS[i++], service: svc })
+    expect(r).toMatchObject({ status: 'ok', grants: { cp_post: GRANT_IDS[2], cp_short: GRANT_IDS[3] }, cp_short_expires_at: new Date(NOW + SHORT_TTL_MS).toISOString() })
+    const [post, short] = svc.calls.issue.slice(2)
+    expect(post).toMatchObject({ p_issuer_id: COUNTERPART_ID, p_scopes: ['read', 'performance.accepted'], p_invite: null })
+    expect(short).toMatchObject({ p_scopes: ['read', 'payment.reported'], p_invite: null, p_expires_at: new Date(NOW + 65_000).toISOString() })
+    const cpp = path.join(runDir, 'cp-post')
+    for (const f of ['grant-post', 'grant-short', 'grant-accept-ref', 'phase2.json']) expect(mode(path.join(cpp, f))).toBe(0o600)
+    expect(readGrantFile(path.join(cpp, 'grant-post')).grantId).toBe(GRANT_IDS[2])
+    expect(readGrantFile(path.join(cpp, 'grant-short')).grantId).toBe(GRANT_IDS[3])
+    expect(readFileSync(path.join(cpp, 'grant-accept-ref'), 'utf8')).toBe(readFileSync(path.join(runDir, 'cp-accept', 'grant'), 'utf8'))
+    expect(readJson(path.join(cpp, 'phase2.json'))).toEqual({ run: RUN, contract_id: CONTRACT_ID, publishable_key: PUB_KEY,
+      grant_post_id: GRANT_IDS[2], grant_post_expires_at: new Date(NOW + HOUR_MS).toISOString(),
+      grant_short_id: GRANT_IDS[3], grant_short_expires_at: new Date(NOW + SHORT_TTL_MS).toISOString(), grant_accept_ref_id: GRANT_IDS[0] })
+    expect(readJson(path.join(admin, 'fixture-state.json')).post_accept_status).toBe('issued')
+  })
+
+  it('refuses before pre-accept is issued and when the deal is not bound to the counterpart', async () => {
+    seedDeal()
+    await expect(runMintPostAccept({ ...common(), ...ids(), service: fakeService() })).rejects.toThrow(/pre_accept_not_issued/)
+    const svc = fakeService({ bound: false })
+    const r = await runMintPreAccept({ ...common(), ...ids(), service: svc })
+    expect(r.status).toBe('ok')
+    await expect(runMintPostAccept({ ...common(), ...ids(), service: svc })).rejects.toThrow(/contract_not_bound_to_counterpart/)
+    expect(svc.calls.issue).toHaveLength(2)
+  })
+
+  it('verifyGrantReadback enforces the per-grant TTL bound', () => {
+    const spec = GRANT_SPECS.cp_short
+    const row = { id: GRANT_IDS[3], contract_id: CONTRACT_ID, issuer_id: COUNTERPART_ID, issuer_kind: spec.issuerKind, secret_hash: sha(SECRETS[3]),
+      invite_hash: null, scopes: [...spec.scopes], created_at: new Date(NOW - HOUR_MS).toISOString(), expires_at: new Date(NOW + SHORT_TTL_MS).toISOString(), revoked_at: null }
+    const args = { grantId: GRANT_IDS[3], contractId: CONTRACT_ID, issuerId: COUNTERPART_ID, spec, secretHash: sha(SECRETS[3]), expectedInviteHash: null, expectedExpiresMs: NOW + SHORT_TTL_MS }
+    expect(verifyGrantReadback({ ...args, readbackRes: { status: 200, body: [row] } })).toMatchObject({ ok: false, reason: 'readback_ttl_mismatch' })
+    expect(verifyGrantReadback({ ...args, readbackRes: { status: 200, body: [{ ...row, created_at: new Date(NOW).toISOString() }] } }).ok).toBe(true)
+  })
+})
+
+describe('export-owner-receipt', () => {
+  const ownerAuth = () => writePrivate(path.join(admin, 'owner-auth.private.json'), { email: 'earner@example.invalid', password: 'synthetic' })
+  const events = [{ id: 'e1' }, { id: 'e2' }, { id: 'e3' }, { id: 'e4' }]
+  function owner(reissue) {
+    const queries = []
+    return { queries, rest: async ({ query }) => {
+      queries.push(query)
+      if (query.startsWith('contracts?')) return { status: 200, body: [{ id: CONTRACT_ID }] }
+      return { status: 200, body: query.includes('offset=0') ? events : [] }
+    }, reissue }
+  }
+
+  it('writes the owner receipt 0600 and passes only on 409 counterpart_account_bound', async () => {
+    seedDeal()
+    ownerAuth()
+    const o = owner(async () => ({ status: 409, error: 'counterpart_account_bound' }))
+    const r = await runExportOwnerReceipt({ ...common(), getOwnerSession: async () => ({ token: OWNER_TOKEN, userId: EARNER_ID, apiKey: PUB_KEY }), owner: o,
+      buildReceipt: async ({ rows, source }) => ({ acts: rows, source }) })
+    expect(r).toMatchObject({ status: 'ok', acts: 4, reissue_status: 409, reissue_error: 'counterpart_account_bound', owner_auth_disposed: 'deleted' })
+    const receipt = path.join(admin, 'owner-receipt-final.json')
+    expect(mode(receipt)).toBe(0o600)
+    expect(readJson(receipt).source).toEqual({ project_ref: E2E_REF, api: `https://${E2E_REF}.supabase.co`, issued_for_role: 'owner' })
+    expect(existsSync(path.join(admin, 'owner-auth.private.json'))).toBe(false)
+    expect(readJson(path.join(admin, 'fixture-state.json')).export_status).toBe('done')
+  })
+
+  it('fails when reissue is not refused as bound, and disposes owner auth even on a refused precondition', async () => {
+    seedDeal()
+    ownerAuth()
+    const r = await runExportOwnerReceipt({ ...common(), getOwnerSession: async () => ({ token: OWNER_TOKEN, userId: EARNER_ID, apiKey: PUB_KEY }),
+      owner: owner(async () => ({ status: 200, error: 'none' })), buildReceipt: async ({ rows }) => ({ acts: rows }) })
+    expect(r).toMatchObject({ status: 'failed', reason: 'reissue_not_refused_as_bound', reissue_status: 200 })
+    ownerAuth()
+    await expect(runExportOwnerReceipt({ ...common(), getOwnerSession: async () => ({}), owner: owner(async () => ({})) })).rejects.toThrow(/owner_receipt_already_exists/)
+    expect(existsSync(path.join(admin, 'owner-auth.private.json'))).toBe(false)
+  })
+})
+
+describe('revoke-all', () => {
+  const grantRow = (id, extra = {}) => ({ id, contract_id: CONTRACT_ID, issuer_id: COUNTERPART_ID, issuer_kind: 'counterpart_account', expires_at: new Date(NOW + HOUR_MS).toISOString(), revoked_at: null, ...extra })
+
+  it('revokes every live grant on the contract found authoritatively, including ones unknown locally', async () => {
+    seedDeal({ grants: { cp_accept: { grant_id: GRANT_IDS[0], status: 'issued' } } })
+    const svc = fakeService({ extraRows: [grantRow(GRANT_IDS[0]), grantRow(GRANT_IDS[1], { revoked_at: new Date(NOW).toISOString() }), grantRow(GRANT_IDS[2], { issuer_id: EARNER_ID }),
+      { ...grantRow(GRANT_IDS[3]), contract_id: OTHER_CONTRACT }] })
+    const r = await runRevokeAll({ ...common(), service: svc })
+    expect(r).toMatchObject({ status: 'ok', run_grants_total: 3, run_grants_live: 0, revoke_errors: [], local_grants_not_listed: [] })
+    expect(svc.calls.revoke).toEqual([GRANT_IDS[0], GRANT_IDS[2]])
+    expect(svc.rows.find(g => g.contract_id === OTHER_CONTRACT).revoked_at).toBeNull()
+  })
+
+  it('fails when a grant stays live, and refuses a listing that names another contract without revoking anything', async () => {
+    seedDeal()
+    const svc = fakeService({ extraRows: [grantRow(GRANT_IDS[0]), grantRow(GRANT_IDS[1])], failRevoke: GRANT_IDS[1] })
+    const r = await runRevokeAll({ ...common(), service: svc })
+    expect(r).toMatchObject({ status: 'failed', reason: 'grants_still_live', live_grant_ids: [GRANT_IDS[1]], revoke_errors: [GRANT_IDS[1]] })
+    expect(svc.calls.revoke).toEqual([GRANT_IDS[0], GRANT_IDS[1]])
+
+    const leak = fakeService({ extraRows: [grantRow(GRANT_IDS[2]), { ...grantRow(GRANT_IDS[3]), contract_id: OTHER_CONTRACT, __leak: true }] })
+    const r2 = await runRevokeAll({ ...common(), service: leak })
+    expect(r2).toMatchObject({ status: 'failed', reason: 'list_row_invalid' })
+    expect(leak.calls.revoke).toEqual([])
+  })
+})
