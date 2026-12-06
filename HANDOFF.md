@@ -1773,3 +1773,8 @@ TASK: 346 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Pin E2E recovery before
 
 TASK: 347 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped verdict in .ada/codex-report-347.md | EVIDENCE: Immutable snapshot digest and jq outcomes verified offline | BLOCKER: none for scoped review | TURN: 2/n
 TASK: 417 | STATE: DONE | OWNER: touryou | NEXT_ACTION: R14-2 re-rehearsal on E2E (all 4 routes) needs Kenji's own OK; precondition: fresh run dir + rh-pre passes the E2E-at-M3 check | EVIDENCE: 8de32df per-route ROLLBACK_SOURCES (4b571bf for validate-invite-token/reissue-guest-access, 724d75a for guest-contract-events/log-event; byte-identical B0 still required); card rev 7 incl. immutable M3 gate; Codex T346 NO-GO (card) -> T347 GO; npm test 2050/2050, deno baseline match; .ada/claude-report-417.md | BLOCKER: Kenji OK for R14-2 | TURN: done
+
+TASK: 348 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Reject unrecognized dry-run bullets | EVIDENCE: .ada/codex-report-348.md; 41/41 offline | BLOCKER: An extra unrecognized migration bullet can be ignored | TURN: 1/n
+
+TASK: 349 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped GO in .ada/codex-report-349.md | EVIDENCE: e5520eb; 41/41 offline | BLOCKER: none for scoped review | TURN: 2/n
+TASK: 418 | STATE: DONE | OWNER: touryou | NEXT_ACTION: Re-run R14-4 (migrate dry run) needs Kenji's OK | EVIDENCE: CLI 2.105.0 prints the dry-run list on stderr (measured on a throwaway local postgres); 038d79d + e5520eb: both streams saved, strict parse (header once, every bullet an item, no stray names, exact 5 in order); card rev 8; r14Wrappers 41/41, npm test 2052/2052, deno baseline match; Codex T348 NO-GO -> T349 GO; .ada/claude-report-418.md | BLOCKER: Kenji OK for R14-4 | TURN: done
