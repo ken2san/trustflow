@@ -1703,3 +1703,6 @@ TASK: 327 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Tighten affirmative ref
 
 TASK: 328 | STATE: STOPPED | OWNER: Codex | NEXT_ACTION: 棟梁 reviews the required refusal credential scope | EVIDENCE: .ada/codex-report-328.md; 166/166 offline | BLOCKER: Required 403 joins accept teardown credential | TURN: 2/2
 TASK: 404 | STATE: STOPPED | OWNER: touryou | NEXT_ACTION: Authorize one more fix+review for T328 #1 (required 403 joins must accept only null or the 4 run grants; teardown UUID scoped to teardown) — proposed fix in .ada/claude-report-404.md | EVIDENCE: Codex T327 REVISE -> fix b0bfe46 -> T328 REVISE (1 narrow finding); T326 #1 closed; 166/166 offline; nothing hosted/pushed | BLOCKER: loop limit | TURN: 2/2
+
+TASK: 331 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped GO in .ada/codex-report-331.md | EVIDENCE: 2f7759f; matching SHA-256; 167/167 offline | BLOCKER: none for scoped review | TURN: 1/2
+TASK: 405 | STATE: DONE | OWNER: agy | NEXT_ACTION: agy T63 (.ada/agy-task63-prompt.md), sent to %9 | EVIDENCE: 2f7759f closes T328 #1; Codex T331 GO (no T325-T328 finding open); 167/167 offline; .ada/claude-report-405.md | BLOCKER: none | TURN: 1/2
