@@ -376,9 +376,37 @@ export function rollback(ctx, fn, { expectEzbr, prevLabel }) {
   return { ...result, restored: true }
 }
 
-/** The 5 file names a dry run lists, in order. */
-export function dryRunList(text) {
-  return [...text.matchAll(/\b\d{14}_[a-z0-9_]+\.sql\b/g)].map(m => m[0]).filter((n, i, a) => a.indexOf(n) === i)
+const DRY_RUN_HEADER = 'Would push these migrations:'
+const DRY_RUN_ITEM = /^\s*•\s+(\d{14}_[a-z0-9_]+\.sql)\s*$/
+const MIGRATION_NAME = /\d{14}_[a-z0-9_]+\.sql/g
+
+/**
+ * The migration list a `db push --dry-run` prints, in order. CLI 2.105.0
+ * writes it to STDERR (stdout holds only "Finished supabase db push."):
+ *   Would push these migrations:
+ *    • 20261209120000_….sql
+ * Both streams are read. The header must appear exactly once in total; the
+ * list is only the bullet lines directly under it; any migration file name
+ * elsewhere in either stream is refused. Returns the names (may be empty).
+ */
+export function dryRunList(stdout, stderr) {
+  const blocks = []
+  for (const text of [stdout ?? '', stderr ?? '']) {
+    const lines = text.split(/\r?\n/)
+    lines.forEach((l, i) => { if (l.trim() === DRY_RUN_HEADER) blocks.push({ lines, i }) })
+  }
+  if (blocks.length === 0) fail('dry_run_list_missing')
+  if (blocks.length > 1) fail('dry_run_list_ambiguous')
+  const { lines, i } = blocks[0]
+  const names = []
+  for (let j = i + 1; j < lines.length; j += 1) {
+    const m = DRY_RUN_ITEM.exec(lines[j])
+    if (!m) break
+    names.push(m[1])
+  }
+  const mentioned = [...`${stdout ?? ''}\n${stderr ?? ''}`.matchAll(MIGRATION_NAME)].length
+  if (mentioned !== names.length) fail('dry_run_list_stray_names')
+  return names
 }
 
 /**
@@ -420,7 +448,9 @@ export function migrate(ctx, { apply = false, pin, e2ePrivs, e2ePrivsSha256 }) {
     // read or write: the E2E evidence by its recorded digest and shape.
     if (!e2ePrivs) fail('e2e_privs_required')
     want = readE2ePrivs(e2ePrivs, e2ePrivsSha256)
-    for (const f of ['dryrun-apply.txt', 'apply.txt', 'prod-privs.txt']) if (existsSync(path.join(assertRunDir(ctx), f))) fail(`already_recorded:${f}`)
+    for (const f of ['dryrun-apply.stdout.txt', 'dryrun-apply.stderr.txt', 'apply.stdout.txt', 'apply.stderr.txt', 'prod-privs.txt']) {
+      if (existsSync(path.join(assertRunDir(ctx), f))) fail(`already_recorded:${f}`)
+    }
   }
   checkoutAtPin(ctx, pin)
   const ca = checkCa(ctx)
@@ -430,9 +460,12 @@ export function migrate(ctx, { apply = false, pin, e2ePrivs, e2ePrivsSha256 }) {
   if (proof.status !== 0 || proof.stdout.trim() !== 'PASS') fail('url_proof_failed')
   assertSql(ctx, 'quiet.sql', 'true')
   const dry = withPassword(ctx, pw => exec(ctx, 'supabase', ['db', 'push', '--db-url', url, '--dry-run'], { env: pw, allowFail: true, minimalEnv: true }))
+  // Both streams are evidence; the list is on stderr with CLI 2.105.0.
+  const tag = `dryrun${apply ? '-apply' : ''}`
+  save(ctx, `${tag}.stdout.txt`, dry.stdout)
+  save(ctx, `${tag}.stderr.txt`, dry.stderr ?? '')
   if (dry.status !== 0) fail('dry_run_failed')
-  save(ctx, `dryrun${apply ? '-apply' : ''}.txt`, dry.stdout)
-  if (!same(dryRunList(dry.stdout), MIGRATIONS)) fail('dry_run_list_mismatch')
+  if (!same(dryRunList(dry.stdout, dry.stderr), MIGRATIONS)) fail('dry_run_list_mismatch')
   if (!apply) return { ok: true, mode: 'dry-run', files: MIGRATIONS.length }
 
   // From here on a write may have happened: every failure is exit 3 unless
@@ -441,7 +474,8 @@ export function migrate(ctx, { apply = false, pin, e2ePrivs, e2ePrivsSha256 }) {
   try {
     push = withPassword(ctx, pw => exec(ctx, 'supabase', ['db', 'push', '--db-url', url, '--yes'], { env: pw, allowFail: true, minimalEnv: true }))
   } catch (e) { return ambiguous(`apply_outcome_unknown:${e.label ?? 'error'}`) }
-  try { save(ctx, 'apply.txt', push.stdout) } catch { /* evidence only; the readback below decides */ }
+  try { save(ctx, 'apply.stdout.txt', push.stdout) } catch { /* evidence only; the readback below decides */ }
+  try { save(ctx, 'apply.stderr.txt', push.stderr ?? '') } catch { /* evidence only */ }
   try { assertSql(ctx, 'postapply.sql', 'true') } catch (e) {
     return ambiguous(`${push.status === 0 ? 'postapply' : 'apply_failed'}_unverified:${e.label ?? 'error'}`)
   }

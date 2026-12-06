@@ -350,7 +350,10 @@ describe('migrate', () => {
   const proof = res => ({ when: (c, a) => c === 'psql' && a.some(x => x.endsWith('url-proof.sql')), res })
   const quiet = res => ({ when: (c, a) => c === 'psql' && a.some(x => x.endsWith('quiet.sql')), res })
   const dry = res => ({ when: (c, a) => c === 'supabase' && a.includes('--dry-run'), res })
-  const dryOut = { stdout: `Would push these migrations:\n${MIGRATIONS.map(m => ` • ${m}`).join('\n')}\n` }
+  // What CLI 2.105.0 actually prints (measured on a throwaway local Postgres, T418): the list on STDERR.
+  const LIST = `Would push these migrations:\n${MIGRATIONS.map(m => ` • ${m}`).join('\n')}\n`
+  const dryOut = { stdout: 'Finished supabase db push.\n',
+    stderr: `DRY RUN: migrations will *not* be pushed to the database.\nConnecting to remote database...\n${LIST}A new version of Supabase CLI is available: v3.5.0 (currently installed v2.105.0)\n` }
 
   it('dry run: URL proof, quiet check, exact 5-file list; never pushes', () => {
     const s = stub([...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry(dryOut)])
@@ -372,7 +375,9 @@ describe('migrate', () => {
       [[...pinOk, opOk, proof({ stdout: 'FAIL:lock_timeout' })], 'url_proof_failed'],
       [[...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'FAIL:idle_in_tx' })], 'assert_failed:quiet.sql:idle_in_tx'],
       [[...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry({ status: 1 })], 'dry_run_failed'],
-      [[...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry({ stdout: MIGRATIONS.slice(2).join('\n') })], 'dry_run_list_mismatch'],
+      [[...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry({ stdout: MIGRATIONS.slice(2).join('\n') })], 'dry_run_list_missing'],
+      [[...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry({ stdout: 'Finished supabase db push.\n', stderr: `Would push these migrations:\n${MIGRATIONS.slice(1).map(m => ` • ${m}`).join('\n')}\n` })], 'dry_run_list_mismatch'],
+      [[...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry({ stdout: 'Finished supabase db push.\n', stderr: 'Remote database is up to date.\n' })], 'dry_run_list_missing'],
     ]
     cases.forEach(([rules, label], i) => {
       rmSync(runDir, { recursive: true }); mkdirSync(runDir, { mode: 0o700 }); chmodSync(runDir, 0o700)
@@ -413,7 +418,7 @@ describe('migrate', () => {
       [{ before: write('stale', 'row|t\n'), e2ePrivs: path.join(root, 'stale'), sha: sha('row|t\n') }, 'e2e_privs_malformed'],
       [{ before: write('empty', ''), e2ePrivs: path.join(root, 'empty'), sha: sha('') }, 'e2e_privs_malformed'],
       [{ before: write('other', wrongShape), e2ePrivs: path.join(root, 'other'), sha: sha(wrongShape) }, 'e2e_privs_function_set_mismatch'],
-      [{ before: () => writeFileSync(path.join(runDir, 'apply.txt'), 'old', { mode: 0o600 }) }, 'already_recorded:apply.txt']]) {
+      [{ before: () => writeFileSync(path.join(runDir, 'apply.stdout.txt'), 'old', { mode: 0o600 }) }, 'already_recorded:apply.stdout.txt']]) {
       const { s, r } = go([apply({ status: 0 })], over)
       expect([r.label, r.exitCode]).toEqual([label, 1])
       expect(s.calls).toEqual([])
@@ -434,8 +439,44 @@ describe('migrate', () => {
     }
   })
 
-  it('dryRunList keeps order and ignores repeats', () => {
-    expect(dryRunList(`a ${MIGRATIONS[0]} b ${MIGRATIONS[1]} ${MIGRATIONS[0]}`)).toEqual(MIGRATIONS.slice(0, 2))
+  it('dry-run evidence: both streams saved; the list is parsed from the stream that carries it, strictly', () => {
+    const s = stub([...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }), dry(dryOut)])
+    expect(migrate(ctxFor(PROD, s.run), { pin: PIN })).toEqual({ ok: true, mode: 'dry-run', files: 5 })
+    expect(readFileSync(path.join(runDir, 'dryrun.stdout.txt'), 'utf8')).toBe(dryOut.stdout)
+    expect(readFileSync(path.join(runDir, 'dryrun.stderr.txt'), 'utf8')).toBe(dryOut.stderr)
+    expect(statSync(path.join(runDir, 'dryrun.stderr.txt')).mode & 0o777).toBe(0o600)
+  })
+
+  it('dryRunList: header exactly once, bullet lines only, nothing stray', () => {
+    const bullets = names => names.map(m => ` • ${m}`).join('\n')
+    const H = 'Would push these migrations:'
+    // stderr-only (CLI 2.105.0) and stdout-only (a future CLI) both parse.
+    expect(dryRunList('Finished supabase db push.\n', `x\n${H}\n${bullets(MIGRATIONS)}\nnotice\n`)).toEqual([...MIGRATIONS])
+    expect(dryRunList(`${H}\n${bullets(MIGRATIONS)}\n`, '')).toEqual([...MIGRATIONS])
+    expect(dryRunList(`${H}\r\n${bullets(MIGRATIONS).replace(/\n/g, '\r\n')}\r\n`, '')).toEqual([...MIGRATIONS])
+    // An empty list parses as empty, and then fails the exact comparison in migrate().
+    expect(dryRunList('', `${H}\nFinished.\n`)).toEqual([])
+    // Order is kept, so a reordered list fails the exact comparison.
+    expect(dryRunList('', `${H}\n${bullets([MIGRATIONS[1], MIGRATIONS[0]])}\n`)).toEqual([MIGRATIONS[1], MIGRATIONS[0]])
+    const refusals = [
+      [['Finished supabase db push.\n', 'Remote database is up to date.\n'], 'dry_run_list_missing'],
+      [['', `${MIGRATIONS.join('\n')}\n`], 'dry_run_list_missing'],
+      [[`${H}\n${bullets(MIGRATIONS)}\n`, `${H}\n${bullets(MIGRATIONS)}\n`], 'dry_run_list_ambiguous'],
+      [['', `${H}\n${bullets(MIGRATIONS)}\n${H}\n`], 'dry_run_list_ambiguous'],
+      [['', `${H}\n${bullets(MIGRATIONS.slice(0, 2))}\nthen 20261211140000_row12_reissue_and_guest_lookup.sql\n`], 'dry_run_list_stray_names'],
+      [[`also 20990101000000_extra.sql\n`, `${H}\n${bullets(MIGRATIONS)}\n`], 'dry_run_list_stray_names'],
+    ]
+    for (const [[out, errText], label] of refusals) expect(err(() => dryRunList(out, errText)).label, label).toBe(label)
+  })
+
+  it('migrate refuses a dry run with an extra, missing or duplicated file', () => {
+    const H = 'Would push these migrations:'
+    for (const names of [[...MIGRATIONS, '20990101000000_extra.sql'], MIGRATIONS.slice(0, 4), [...MIGRATIONS.slice(0, 4), MIGRATIONS[3]]]) {
+      rmSync(runDir, { recursive: true }); mkdirSync(runDir, { mode: 0o700 }); chmodSync(runDir, 0o700)
+      const s = stub([...pinOk, opOk, proof({ stdout: 'PASS' }), quiet({ stdout: 'PASS' }),
+        dry({ stdout: 'Finished supabase db push.\n', stderr: `${H}\n${names.map(m => ` • ${m}`).join('\n')}\n` })])
+      expect(err(() => migrate(ctxFor(PROD, s.run), { pin: PIN })).label).toBe('dry_run_list_mismatch')
+    }
   })
 })
 
