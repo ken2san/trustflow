@@ -1836,3 +1836,5 @@ TASK: 430 | STATE: DONE | OWNER: Claude | NEXT_ACTION: 棟梁 updates docs/sched
 TASK: 431 | STATE: DONE | OWNER: Claude | NEXT_ACTION: Kenji: M4 sign-off and push OK (44 unpushed); Codex may review .ada/issuer-fk-options.md (decision already "kept as is" 2026-12-06) | EVIDENCE: HANDOFF current state rewritten (Row 14/R14-8 PASS, M4 pending, Row 11/M3 stale lines fixed); .ada/issuer-fk-options.md A/B/C, recommend A then C; .ada/claude-report-431.md | BLOCKER: none | TURN: done
 
 TASK: 432 | STATE: DONE | OWNER: Claude | NEXT_ACTION: none (M4 met and pushed) | EVIDENCE: pushed 0006c2b..c491d39 (35, no force); GHA verify 47735941894 success; Vercel dpl_G9nrp4fig1fT7YDatQ3R7PJcWxeH READY production (aliases incl. project-trustflow.vercel.app); smoke:prod 16/0; .ada/claude-report-432.md | BLOCKER: none | TURN: done
+
+TASK: 433 | STATE: DONE | OWNER: Claude | NEXT_ACTION: Kenji: choose hosted E2E frontend (Vercel preview → E2E) and whether friends get delegated flows (flags+gate) or plain web flow only | EVIDENCE: E2E secrets names: 0 ENTRY_*; gate last closed (T88); no Preview deployments; dev:e2e local only; .ada/claude-report-433.md | BLOCKER: none | TURN: done
