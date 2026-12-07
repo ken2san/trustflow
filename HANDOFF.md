@@ -1,13 +1,14 @@
 Handoff format: see Obsidian ops note "Handoff共通書式 v1" (canonical).
 # HANDOFF
 
-Last updated: **2026-12-06** (through T75; M3 PASS). Current state:
+Last updated: **2026-12-06** (through T431; R14-8 PASS). Current state:
 - **M2 is MET** (2026-12-04). **Row 10 is complete on production** (E4 live; 8b PASS). Rollback target (flagless) `dpl_3WxYQ2mSXWYsvh5HQayiGypYzQnn`, only with Kenji's OK.
-- **Row 11 (counterpart one-shot accept): GO on E2E** — Kenji sign-off 2026-12-05 9:36 PM ET. Formal R3, run-bound 201 and the wide window are CLOSED (`.ada/row11-signoff-gaps.md`). Production has **not** received Row 11; it ships with Row 14.
+- **Row 11 (counterpart one-shot accept): GO on E2E** — Kenji sign-off 2026-12-05 9:36 PM ET. Formal R3, run-bound 201 and the wide window are CLOSED (`.ada/row11-signoff-gaps.md`). Shipped to production with Row 14 (ENTRY_DELEGATED_ACCEPT on 2026-12-06).
 - **Row 12:** R12-6 PASS on E2E (2026-12-05, code pin `7d20bcc`).
 - **Row 13 PASS on E2E** (2026-12-06, run `r13-02`, Rows 0–12, 0 unresolved; all 4 v5 `event_id`s recorded below).
-- **M3 PASS** (2026-12-06; Kenji M3 OK `2026-12-06 11:40 AM ET`): Phase 2 AI2AI usable on E2E with bots. `M3_PIN` = supabase `7d20bcc`, harness `2f7759f`, plus audit fix `47c1b1d` (see `.ada/claude-report-414.md` / `.ada/claude-report-415.md`). Open pre-M4 decision: grant issuer FK (`entry_agent_credentials.issuer_id`) has no `ON DELETE`, so account deletion is blocked (`Decisions.md` 2026-11-19).
-- **Row 14 (production, R14-1..R14-7): PASS — M4-ready stopping point (Phase 2 deployed, flags off)** (2026-12-06, card rev 9, `RUN_DIR` `/tmp/tf-r14-prod.MtSzFe`). R14-6g skipped by Kenji; R14-8 (flags on) remains blocked until Build needed #1 is built, reviewed, and separately OK'd.
+- **M3 PASS** (2026-12-06; Kenji M3 OK `2026-12-06 11:40 AM ET`): Phase 2 AI2AI usable on E2E with bots. `M3_PIN` = supabase `7d20bcc`, harness `2f7759f`, plus audit fix `47c1b1d` (see `.ada/claude-report-414.md` / `.ada/claude-report-415.md`). Grant issuer FK (no `ON DELETE`, account deletion blocked): **decided 2026-12-06, kept as is** (`Decisions.md`); revisit options in `.ada/issuer-fk-options.md`.
+- **Row 14 PASS on production** (2026-12-06 ET). R14-1..R14-7 done (R14-6g skipped by Kenji). **R14-8 PASS:** ACCEPT, READ and APPEND are on in production. Every smoke stage passed with its grant confirmed REVOKED. K5 was closed by server-side logout (T426–T430; card rev 12).
+- **M4 awaits Kenji's sign-off.** **44 local commits are unpushed:** a push redeploys Vercel production, so it needs his OK.
 
 **This file says where the project is**, not what each session did — that is
 what `git log` and `.ada/claude-report-*.md` are for. It was a session log of
@@ -1831,3 +1832,5 @@ TASK: 358 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped GO in .ada
 TASK: 429 | STATE: DONE | OWNER: Claude | NEXT_ACTION: Card K4/K5 wording fix (K5 = $S logout + session-check); OK to delete /tmp/tf-r14-smoke.jc3hTn | EVIDENCE: logout op 1de11da, Codex T358 GO; $S logout exit 0 (204, scope global, 02:12:40Z); $S session-check exit 0 contained; R14-8 complete (ACCEPT/READ/APPEND on, all grants REVOKED); .ada/claude-report-429.md | BLOCKER: none | TURN: done
 
 TASK: 430 | STATE: DONE | OWNER: Claude | NEXT_ACTION: 棟梁 updates docs/schedule.md row 14 + M4 Actual and Roadmap.md; push when Kenji says | EVIDENCE: /tmp/tf-r14-smoke.jc3hTn deleted (state archived in report, no tokens); card rev 12 K4/K5 = $S logout + session-check; .ada/claude-report-430.md | BLOCKER: none | TURN: done
+
+TASK: 431 | STATE: DONE | OWNER: Claude | NEXT_ACTION: Kenji: M4 sign-off and push OK (44 unpushed); Codex may review .ada/issuer-fk-options.md (decision already "kept as is" 2026-12-06) | EVIDENCE: HANDOFF current state rewritten (Row 14/R14-8 PASS, M4 pending, Row 11/M3 stale lines fixed); .ada/issuer-fk-options.md A/B/C, recommend A then C; .ada/claude-report-431.md | BLOCKER: none | TURN: done
