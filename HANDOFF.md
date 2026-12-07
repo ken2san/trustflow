@@ -8,7 +8,7 @@ Last updated: **2026-12-06** (through T431; R14-8 PASS). Current state:
 - **Row 13 PASS on E2E** (2026-12-06, run `r13-02`, Rows 0–12, 0 unresolved; all 4 v5 `event_id`s recorded below).
 - **M3 PASS** (2026-12-06; Kenji M3 OK `2026-12-06 11:40 AM ET`): Phase 2 AI2AI usable on E2E with bots. `M3_PIN` = supabase `7d20bcc`, harness `2f7759f`, plus audit fix `47c1b1d` (see `.ada/claude-report-414.md` / `.ada/claude-report-415.md`). Grant issuer FK (no `ON DELETE`, account deletion blocked): **decided 2026-12-06, kept as is** (`Decisions.md`); revisit options in `.ada/issuer-fk-options.md`.
 - **Row 14 PASS on production** (2026-12-06 ET). R14-1..R14-7 done (R14-6g skipped by Kenji). **R14-8 PASS:** ACCEPT, READ and APPEND are on in production. Every smoke stage passed with its grant confirmed REVOKED. K5 was closed by server-side logout (T426–T430; card rev 12).
-- **M4 awaits Kenji's sign-off.** **44 local commits are unpushed:** a push redeploys Vercel production, so it needs his OK.
+- **M4 MET:** signed off by Kenji on 2026-12-06 at 9:28 PM ET (`Decisions.md`). He also OK'd a normal push, which redeploys Vercel production; that is T432.
 
 **This file says where the project is**, not what each session did — that is
 what `git log` and `.ada/claude-report-*.md` are for. It was a session log of

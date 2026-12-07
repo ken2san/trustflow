@@ -31,7 +31,7 @@ Rows 0–3 are unchanged. The shift is the minimum the dependencies allow under 
 | 13 | Phase 2 bot E2E: full deal, both exports, legacy/v5 recomputation, no-fallback/expiry/revoke/replay races. Depends 10–12. | Codex; Claude light review | 2d | 2026-12-14 | 2026-12-15 | 2026-12-06 done (r13-02 Rows 0–12 PASS, 0 unresolved; e3dd2a3) |
 | M3 | **Phase 2 AI2AI usable on E2E with bots** after 13 and record/security blockers close. | Codex; Claude light review | milestone | 2026-12-15 | 2026-12-15 | 2026-12-06 done (M3 PASS, Kenji OK 11:40 AM ET; 2708a6b) |
 | 14 | Phase 2 production release with reviewed rollout, rollback and smoke. **Requires Kenji's separate OK.** Depends M2 and M3. | Codex; Claude light review; Kenji OK | 1d | 2026-12-16 | 2026-12-16 | 2026-12-06 done (ET), Kenji OK per step: R14-1..7 PASS; R14-8 flags on in production (ACCEPT 8:09 PM, READ 8:11 PM, APPEND 9:05 PM ET), each smoke stage PASS with grant revoked, `smoke:prod` 16/16; K5 closed by server-side logout 9:12 PM ET (Codex T358 GO, `1de11da`). Local commits through `e33213d`, not pushed. |
-| M4 | **Phase 2 production release**, contingent on 14. | Codex; Kenji OK | milestone | 2026-12-16 | 2026-12-16 | 2026-12-06 production flags on and smoke PASS (Row 14); M4 not claimed until Kenji signs off. |
+| M4 | **Phase 2 production release**, contingent on 14. | Codex; Kenji OK | milestone | 2026-12-16 | 2026-12-16 | 2026-12-06 done: production flags on and smoke PASS (Row 14); **M4 signed off by Kenji 9:28 PM ET**. |
 
 ## Gates and non-rollbackable decisions
 

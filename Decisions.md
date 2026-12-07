@@ -15,6 +15,13 @@ _Last updated: 2026-12-06_
 
 ## Current scope
 
+### [2026-12-06] — M4 signed off: Phase 2 production release complete
+
+**Decision, by the owner** (Kenji, 2026-12-06 9:28 PM ET, quote: 「M4完了でええ。普通のpush（forceなし）もやらせて、デプロイとsmoke:prod確認まで」; relayed via 棟梁 in `.ada/claude-task432-prompt.md`).
+
+- **M4 is met.** Row 14 (R14-1..R14-8) passed on production. ACCEPT, READ and APPEND are on, every smoke stage passed with its grant REVOKED, and K5 was contained by server-side logout (T426–T430).
+- **The local commits are pushed** with a normal push (no force). Vercel production redeploys from `main`, followed by `smoke:prod`.
+
 ### [2026-12-06] — Grant issuer FK: account deletion stays blocked while the account has issued a grant (kept as is)
 
 **Decision, by the owner** (Kenji, 2026-12-06, quote: 「削除の件はこのままでええ」; relayed via 棟梁 in `.ada/claude-task422-prompt.md`). This closes the open risk recorded on 2026-11-19 ("Account deletion blocked by the grant issuer FK"). That risk was raised again as an open pre-M4 decision in `.ada/claude-report-414.md` item 5 and HANDOFF's M3 record.
