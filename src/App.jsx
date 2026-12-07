@@ -289,6 +289,11 @@ const App = () => {
   // before ensureActorIdentity() resolves — every self-emitted event would
   // then fail the `ev.actor_id === actorId` self-check and get misread as a
   // counterparty event (bogus "counterparty advanced" toast + step re-sync).
+  // The id runtime snapshots sync under: a real auth session's user id, or
+  // null. `actorId` above falls back to a device id when signed out, and
+  // runtime_snapshots admits `authenticated` only, so syncing under that id
+  // could only fail with 42501 (T445/T447). Null keeps the snapshot local.
+  const [syncActorId, setSyncActorId] = useState(null);
   const actorIdRef = useRef(actorId);
   useEffect(() => { actorIdRef.current = actorId; }, [actorId]);
 
@@ -323,6 +328,9 @@ const App = () => {
     readLiveUser,
     publish: (snap) => {
       setAuth(snap.state);
+      // A session that appears after load (code sign-in) starts syncing; it
+      // is cleared only by an explicit sign-out below.
+      if (snap.state?.status === 'signed_in' && snap.state.userId) setSyncActorId(snap.state.userId);
       setMyContracts(snap.contracts);
       setContractsError(snap.error ? (snap.error.message ?? String(snap.error)) : null);
       setContractsLoading(false);
@@ -373,8 +381,10 @@ const App = () => {
       // server identity.
       const identity = await currentActorIdentity();
       if (alive && identity?.actorId) setActorId(identity.actorId);
+      const sessionActorId = identity?.source === 'supabase-auth' ? identity.actorId : null;
+      if (alive) setSyncActorId(sessionActorId);
 
-      const snapshot = await loadRuntimeSnapshot(identity?.actorId);
+      const snapshot = await loadRuntimeSnapshot(sessionActorId);
       if (!alive) return;
 
       if (snapshot) {
@@ -437,7 +447,7 @@ const App = () => {
         selectedItem,
         byocForm,
         activityLog,
-      }, actorId);
+      }, syncActorId);
     }, 900);
 
     return () => clearTimeout(timer);
@@ -449,6 +459,7 @@ const App = () => {
     selectedItem,
     byocForm,
     activityLog,
+    syncActorId,
   ]);
 
 
@@ -537,6 +548,7 @@ const App = () => {
     }
     ownerEpochRef.current += 1;
     setAuth({ status: 'anonymous', email: null, userId: null });
+    setSyncActorId(null);
     setMyContracts([]);
     setAgreement(prev => (prev?.source === 'owner' ? null : prev));
     setView('home');
@@ -995,6 +1007,7 @@ const App = () => {
         return;
       }
       setActorId(identity.actorId);
+      setSyncActorId(identity.actorId);
 
       const { error } = await requestEarnerVerification((byocForm.earnerEmail || '').trim());
       if (stale()) return;

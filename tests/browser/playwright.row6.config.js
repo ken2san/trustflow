@@ -30,7 +30,7 @@ const sharedViteEnv = {
 
 export default defineConfig({
   testDir: '.',
-  testMatch: ['row6-credentials.spec.js', 'row10-counterpart.spec.js', 'invite-onboarding.spec.js'],
+  testMatch: ['row6-credentials.spec.js', 'row10-counterpart.spec.js', 'invite-onboarding.spec.js', 'signed-out-snapshot.spec.js'],
   timeout: 30_000,
   retries: 0,
   workers: 1,
