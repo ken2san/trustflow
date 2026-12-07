@@ -178,6 +178,13 @@ const App = () => {
   // It could not stop one being restored OVER it, which is why capturing the
   // URL once is the fix rather than another exclusion.
   const [initialParams] = useState(() => new URLSearchParams(window.location.search));
+  // Opened from an invite or a re-issued guest link: the link, not Home, decides
+  // the first screen. Read from the captured query, because the guest effect
+  // strips its token out of the address bar before anything else runs.
+  const openedFromLink = initialParams.has('token')
+    || initialParams.has('invite')
+    // A re-issued guest link opens the agreement itself.
+    || initialParams.has('guest');
   const [mode, setMode] = useState('earner');
   // Detect invite link params on mount; set initial view accordingly.
   // The current invitation format is ?token=<opaque server-issued token>.
@@ -373,21 +380,15 @@ const App = () => {
       if (snapshot) {
         if (typeof snapshot.hasOnboarded === 'boolean') setHasOnboarded(snapshot.hasOnboarded);
         if (typeof snapshot.mode === 'string') setMode(snapshot.mode);
-        // Don't restore view when an invite token is present in the URL
-        // Read from the captured query, not the live one: by the time this
-        // runs the guest effect has already stripped its token out of the URL.
-        const hasInviteParams = initialParams.has('token')
-          || initialParams.has('invite')
-          // A re-issued guest link opens the agreement itself; a restored
-          // view would race it for the same screen.
-          || initialParams.has('guest');
+        // Don't restore a view over a link's own screen: a restored view
+        // would race it for the same screen.
         // Which views a restore may land on is RESTORABLE_VIEWS' decision, not
         // this effect's: the reason is about what the snapshot carries, and the
         // snapshot's shape is defined in that module. It used to be an
         // exclusion list of two names here, which covered the one case already
         // hit ('agreement', a spinner that never resolved) and left every other
         // view restorable by default.
-        if (!hasInviteParams) setView(restorableView(snapshot.view));
+        if (!openedFromLink) setView(restorableView(snapshot.view));
         if (snapshot.selectedItem) setSelectedItem(snapshot.selectedItem);
         if (snapshot.byocForm) setByocForm(snapshot.byocForm);
         // step, uiProfile, internalProfile, acceptanceProtocol, badActorFlags
@@ -493,11 +494,14 @@ const App = () => {
   // visit is 'home' already — but a snapshot restore resolves asynchronously
   // and could still arrive afterwards, so the intended destination is stated
   // here instead of depending on which of the two lands last.
+  // Except when the visit came from a link: the intro sits over the invite (or
+  // the re-issued agreement), whose token is already gone from the address bar,
+  // so sending the visitor Home would lose it for good (T438).
   const handleOnboardingComplete = useCallback(() => {
     localStorage.setItem('tf_onboarded', '1');
     setHasOnboarded(true);
-    setView('home');
-  }, []);
+    if (!openedFromLink) setView('home');
+  }, [openedFromLink]);
 
   // Signing in or out swaps which rows RLS will return, so both re-read.
   // The account shown and the toast come only from a guarded publish (Codex
