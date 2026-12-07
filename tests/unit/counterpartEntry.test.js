@@ -318,7 +318,7 @@ describe('App wiring (source checks)', () => {
   it('guards the bootstrap and Home Retry with one epoch-checked commit', () => {
     const boot = block('// Session restoration.', 'useEffect(() => {\n    const raw')
     expect(boot).toMatch(/createIdentityEpochTracker\(\(\) => \{ ownerEpochRef\.current \+= 1; \}\)/)
-    expect(boot).toMatch(/onAuthStateChange\?\.\(\(event, session\) => tracker\.observe\(event, session\)\)/)
+    expect(boot).toMatch(/onAuthStateChange\?\.\(\(event, session\) => \{\s+tracker\.observe\(event, session\);/)
     expect(boot).toMatch(/commitGuardedSession\(\{\s+getEpoch: \(\) => ownerEpochRef\.current,/)
     expect(boot).toMatch(/commitGuarded\(\(\) => alive\)/)
     expect(boot).not.toMatch(/setAuth\(state\)|await listContracts\(\)/)

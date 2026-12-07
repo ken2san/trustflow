@@ -289,10 +289,12 @@ const App = () => {
   // before ensureActorIdentity() resolves — every self-emitted event would
   // then fail the `ev.actor_id === actorId` self-check and get misread as a
   // counterparty event (bogus "counterparty advanced" toast + step re-sync).
-  // The id runtime snapshots sync under: a real auth session's user id, or
+  // The id runtime snapshots sync under: the live auth session's user id, or
   // null. `actorId` above falls back to a device id when signed out, and
   // runtime_snapshots admits `authenticated` only, so syncing under that id
   // could only fail with 42501 (T445/T447). Null keeps the snapshot local.
+  // Written only by the auth listener below, so every identity transition
+  // (sign-in, sign-out, expiry, another tab's switch) replaces it (Codex T361).
   const [syncActorId, setSyncActorId] = useState(null);
   const actorIdRef = useRef(actorId);
   useEffect(() => { actorIdRef.current = actorId; }, [actorId]);
@@ -316,7 +318,10 @@ const App = () => {
   // same commit. It needs no lock or storage, so it works in every browser.
   useEffect(() => {
     const tracker = createIdentityEpochTracker(() => { ownerEpochRef.current += 1; });
-    const { data } = supabase?.auth?.onAuthStateChange?.((event, session) => tracker.observe(event, session)) ?? {};
+    const { data } = supabase?.auth?.onAuthStateChange?.((event, session) => {
+      tracker.observe(event, session);
+      setSyncActorId(event === 'SIGNED_OUT' ? null : (session?.user?.id ?? null));
+    }) ?? {};
     return () => data?.subscription?.unsubscribe?.();
   }, []);
 
@@ -328,9 +333,6 @@ const App = () => {
     readLiveUser,
     publish: (snap) => {
       setAuth(snap.state);
-      // A session that appears after load (code sign-in) starts syncing; it
-      // is cleared only by an explicit sign-out below.
-      if (snap.state?.status === 'signed_in' && snap.state.userId) setSyncActorId(snap.state.userId);
       setMyContracts(snap.contracts);
       setContractsError(snap.error ? (snap.error.message ?? String(snap.error)) : null);
       setContractsLoading(false);
@@ -379,10 +381,13 @@ const App = () => {
       // identity.js — an anonymous user per page view was both junk and an
       // unauthenticated write surface, and nothing on this path needs a
       // server identity.
+      const epoch = ownerEpochRef.current;
       const identity = await currentActorIdentity();
       if (alive && identity?.actorId) setActorId(identity.actorId);
-      const sessionActorId = identity?.source === 'supabase-auth' ? identity.actorId : null;
-      if (alive) setSyncActorId(sessionActorId);
+      // Read the server copy only for the session that is still current: an
+      // identity transition during the read makes this one stale.
+      const sessionActorId = identity?.source === 'supabase-auth' && ownerEpochRef.current === epoch
+        ? identity.actorId : null;
 
       const snapshot = await loadRuntimeSnapshot(sessionActorId);
       if (!alive) return;
@@ -548,7 +553,6 @@ const App = () => {
     }
     ownerEpochRef.current += 1;
     setAuth({ status: 'anonymous', email: null, userId: null });
-    setSyncActorId(null);
     setMyContracts([]);
     setAgreement(prev => (prev?.source === 'owner' ? null : prev));
     setView('home');
@@ -1007,7 +1011,6 @@ const App = () => {
         return;
       }
       setActorId(identity.actorId);
-      setSyncActorId(identity.actorId);
 
       const { error } = await requestEarnerVerification((byocForm.earnerEmail || '').trim());
       if (stale()) return;
