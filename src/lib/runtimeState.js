@@ -41,7 +41,6 @@
 //      decision with its own approval, and nothing here touches one.
 
 import { supabase } from './supabase.js'
-import { getDeviceId } from './identity.js'
 
 const LOCAL_SNAPSHOT_KEY = 'tf_runtime_snapshot_v1'
 
@@ -219,10 +218,12 @@ function writeLocalSnapshot(snapshot) {
 /**
  * Save runtime snapshot to Supabase (and local cache).
  * @param {object} snapshot - app state to persist
- * @param {string} [actorId] - auth uid or device id; falls back to getDeviceId()
+ * @param {string|null} [actorId] - the signed-in user's auth uid. Without one
+ *   only the local cache is written: the table's grants and policies admit
+ *   `authenticated` alone, so a signed-out write could only fail with 42501
+ *   (T445). It used to fall back to a device id and send that write anyway.
  */
 export async function saveRuntimeSnapshot(snapshot, actorId) {
-  const resolvedActorId = actorId || getDeviceId()
   const enriched = {
     ...snapshot,
     savedAt: new Date().toISOString(),
@@ -232,7 +233,7 @@ export async function saveRuntimeSnapshot(snapshot, actorId) {
   // what actually makes a reload instant.
   writeLocalSnapshot(enriched)
 
-  if (!supabase) return { source: 'local' }
+  if (!supabase || !actorId) return { source: 'local' }
 
   // One row per actor, replaced in place.
   //
@@ -252,7 +253,7 @@ export async function saveRuntimeSnapshot(snapshot, actorId) {
   // cache above has already been written, and the warning below is the only
   // other effect.
   const { error } = await supabase.from('runtime_snapshots').upsert({
-    actor_id: resolvedActorId,
+    actor_id: actorId,
     payload: cloudSafeSubset(enriched),
   }, { onConflict: 'actor_id' })
 
@@ -266,17 +267,17 @@ export async function saveRuntimeSnapshot(snapshot, actorId) {
 
 /**
  * Load latest runtime snapshot from Supabase (or local cache).
- * @param {string} [actorId] - auth uid or device id; falls back to getDeviceId()
+ * @param {string|null} [actorId] - the signed-in user's auth uid. Without one
+ *   only the local cache is read: RLS gives a signed-out reader no rows.
  */
 export async function loadRuntimeSnapshot(actorId) {
   const local = readLocalSnapshot()
-  if (!supabase) return local
+  if (!supabase || !actorId) return local
 
-  const resolvedActorId = actorId || getDeviceId()
   const { data, error } = await supabase
     .from('runtime_snapshots')
     .select('payload,created_at')
-    .eq('actor_id', resolvedActorId)
+    .eq('actor_id', actorId)
     .order('created_at', { ascending: false })
     .limit(1)
 

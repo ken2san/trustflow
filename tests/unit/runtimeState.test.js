@@ -15,7 +15,6 @@ vi.mock('../../src/lib/supabase.js', () => ({
     }),
   },
 }))
-vi.mock('../../src/lib/identity.js', () => ({ getDeviceId: () => 'device-1' }))
 
 const {
   CLOUD_SAFE_KEYS, CLOUD_SAFE_SHAPE, cloudSafeSubset, mergeRemoteOverLocal,
@@ -94,6 +93,37 @@ describe('one row per actor', () => {
     await saveRuntimeSnapshot({ hasOnboarded: true, mode: 'hirer', view: 'home' }, 'actor-1')
     const [, options] = upsert.mock.calls.at(-1)
     expect(options).toEqual({ onConflict: 'actor_id' })
+  })
+})
+
+describe('signed-out visitors stay local (T445)', () => {
+  // runtime_snapshots admits `authenticated` only: a signed-out upsert runs as
+  // `anon` and can only fail with 42501, once per state change.
+  it('a save without a signed-in actor writes the local cache and calls no server', async () => {
+    upsert.mockClear()
+    for (const actor of [null, undefined, '']) {
+      expect(await saveRuntimeSnapshot({ hasOnboarded: true, mode: 'hirer', view: 'home' }, actor)).toEqual({ source: 'local' })
+    }
+    expect(upsert).not.toHaveBeenCalled()
+    expect(JSON.parse(localStorage.getItem('tf_runtime_snapshot_v1')).view).toBe('home')
+  })
+
+  it('a load without a signed-in actor reads the local cache and calls no server', async () => {
+    limit.mockClear()
+    await saveRuntimeSnapshot({ hasOnboarded: true, mode: 'earner', view: 'home' }, null)
+    expect((await loadRuntimeSnapshot(null)).mode).toBe('earner')
+    expect(limit).not.toHaveBeenCalled()
+  })
+
+  it('a signed-in actor still syncs with the server, under its own id', async () => {
+    upsert.mockClear()
+    limit.mockClear()
+    limit.mockResolvedValueOnce({ data: [], error: null })
+    await saveRuntimeSnapshot({ hasOnboarded: true, mode: 'hirer', view: 'home' }, 'actor-1')
+    expect(upsert).toHaveBeenCalledTimes(1)
+    expect(upsert.mock.calls[0][0].actor_id).toBe('actor-1')
+    await loadRuntimeSnapshot('actor-1')
+    expect(limit).toHaveBeenCalledTimes(1)
   })
 })
 
