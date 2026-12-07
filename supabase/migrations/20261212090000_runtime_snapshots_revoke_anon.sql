@@ -18,14 +18,13 @@ revoke all privileges on table public.runtime_snapshots from anon;
 
 do $$
 begin
-  if exists (
-    select 1 from information_schema.role_table_grants
-    where table_schema = 'public' and table_name = 'runtime_snapshots' and grantee = 'anon'
-  ) or exists (
-    select 1 from information_schema.column_privileges
-    where table_schema = 'public' and table_name = 'runtime_snapshots' and grantee = 'anon'
-  ) then
-    raise exception 'SELF-TEST FAILED: anon still holds a privilege on runtime_snapshots';
+  -- Effective access, not only direct grants: has_*_privilege includes PUBLIC
+  -- and inherited roles, and the column check catches standalone column grants.
+  if has_table_privilege('anon', 'public.runtime_snapshots',
+       'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+     or has_any_column_privilege('anon', 'public.runtime_snapshots',
+       'SELECT, INSERT, UPDATE, REFERENCES') then
+    raise exception 'SELF-TEST FAILED: anon still has effective access to runtime_snapshots';
   end if;
   if not (
     has_table_privilege('authenticated', 'public.runtime_snapshots', 'SELECT')
@@ -35,9 +34,24 @@ begin
   ) then
     raise exception 'SELF-TEST FAILED: authenticated lost a runtime_snapshots privilege';
   end if;
-  if (select count(*) from pg_policies
-      where schemaname = 'public' and tablename = 'runtime_snapshots'
-        and roles = '{authenticated}') <> 3 then
-    raise exception 'SELF-TEST FAILED: runtime_snapshots policies changed';
+  -- RLS on, and exactly the three owner policies as defined by
+  -- 20260924000000_runtime_snapshots_table.sql and
+  -- 20261106160737_runtime_snapshot_upsert_grant.sql: nothing added, removed or
+  -- redefined.
+  if not (select relrowsecurity from pg_class where oid = 'public.runtime_snapshots'::regclass) then
+    raise exception 'SELF-TEST FAILED: RLS is not enabled on runtime_snapshots';
+  end if;
+  if (
+    select string_agg(
+             format('%s|%s|%s|%s|%s|%s', policyname, cmd, array_to_string(roles, ','),
+                    coalesce(qual, ''), coalesce(with_check, ''), permissive),
+             ';' order by policyname)
+    from pg_policies where schemaname = 'public' and tablename = 'runtime_snapshots'
+  ) is distinct from
+    'own_runtime_snapshot_insert|INSERT|authenticated||(actor_id = (auth.uid())::text)|PERMISSIVE;'
+    || 'own_runtime_snapshot_read|SELECT|authenticated|(actor_id = (auth.uid())::text)||PERMISSIVE;'
+    || 'own_runtime_snapshot_update|UPDATE|authenticated|(actor_id = (auth.uid())::text)|(actor_id = (auth.uid())::text)|PERMISSIVE'
+  then
+    raise exception 'SELF-TEST FAILED: runtime_snapshots policies differ from the expected three';
   end if;
 end $$;

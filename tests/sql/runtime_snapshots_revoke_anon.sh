@@ -8,16 +8,16 @@ cd "$(dirname "$0")/../.."
 container="${TF_FIXTURE_CONTAINER:-trustflow-localdb}"
 run="$$_$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
 db="trustflow_rsanon_${run}"
-dump="/tmp/${db}.dump"
 work="$(mktemp -d "${TMPDIR:-/tmp}/trustflowrsanon.XXXXXX")"
 created_db=0
-created_dump=0
+cdir=""
 cleanup() {
   if [[ $created_db == 1 ]]; then
     docker exec "$container" dropdb -U supabase_admin --if-exists --force "$db" >/dev/null 2>&1 || echo "Could not drop disposable database $db" >&2
   fi
-  if [[ $created_dump == 1 ]]; then
-    docker exec "$container" rm -f "$dump" "$dump.list" || echo "Could not remove $dump in the container" >&2
+  # Only the private directory this run created (mktemp -d, so never someone else's).
+  if [[ -n "$cdir" && "$cdir" == /tmp/trustflowrsanon.* ]]; then
+    docker exec "$container" rm -rf -- "$cdir" || echo "Could not remove $cdir in the container" >&2
   fi
   [[ -n "$work" && -d "$work" && "$work" == */trustflowrsanon.* ]] && rm -rf "$work"
 }
@@ -49,9 +49,11 @@ denied() { [[ "$1" == *"42501"* && "$1" == *"permission denied for table runtime
   || fail "fixture: $db already exists (not ours; not touched)"
 docker exec "$container" createdb -U supabase_admin -O postgres "$db"
 created_db=1
-docker exec "$container" test ! -e "$dump" || fail "fixture: $dump already exists in the container (not ours)"
+# A private per-run directory, created atomically; both artifacts live inside it.
+cdir="$(docker exec "$container" mktemp -d /tmp/trustflowrsanon.XXXXXX)"
+[[ "$cdir" == /tmp/trustflowrsanon.* ]] || fail "fixture: could not create a private directory in the container"
+dump="$cdir/schema.dump"
 docker exec "$container" pg_dump -U supabase_admin -d postgres --schema-only -Fc -f "$dump"
-created_dump=1
 docker exec "$container" pg_restore -l "$dump" > "$work/toc.full"
 reviewed='ensure_rls
 issue_graphql_placeholder
@@ -63,8 +65,8 @@ pgrst_drop_watch'
 awk '$4 == "EVENT" && $5 == "TRIGGER" { print $7 }' "$work/toc.full" | sort > "$work/excluded"
 [[ "$(cat "$work/excluded")" == "$reviewed" ]] || fail 'fixture: event triggers differ from the reviewed set'
 awk '!($4 == "EVENT" && $5 == "TRIGGER")' "$work/toc.full" > "$work/toc.list"
-docker cp "$work/toc.list" "$container:$dump.list"
-docker exec "$container" pg_restore -U supabase_admin -d "$db" --exit-on-error -L "$dump.list" "$dump" >/dev/null
+docker cp "$work/toc.list" "$container:$cdir/toc.list"
+docker exec "$container" pg_restore -U supabase_admin -d "$db" --exit-on-error -L "$cdir/toc.list" "$dump" >/dev/null
 
 me=11111111-1111-4111-8111-111111111111
 other=22222222-2222-4222-8222-222222222222
@@ -77,6 +79,8 @@ psql_pg -1 -f - < supabase/migrations/20261212090000_runtime_snapshots_revoke_an
 echo "PASS [migration_apply]: 20261212090000_runtime_snapshots_revoke_anon applied and self-tests passed"
 
 assert_eq "anon grants after" "$(q "select count(*) from information_schema.role_table_grants where table_schema='public' and table_name='runtime_snapshots' and grantee='anon'")" "0"
+assert_eq "anon effective privileges after (incl. PUBLIC/inherited, columns)" \
+  "$(q "select has_table_privilege('anon','public.runtime_snapshots','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') or has_any_column_privilege('anon','public.runtime_snapshots','SELECT,INSERT,UPDATE,REFERENCES')")" "f"
 assert_eq "anon select" "$(denied "$(as_role anon '' "select 1 from public.runtime_snapshots limit 1;")")" "denied"
 assert_eq "anon insert" "$(denied "$(as_role anon '' "insert into public.runtime_snapshots (actor_id, payload) values ('device-x', '{}');")")" "denied"
 assert_eq "anon upsert" "$(denied "$(as_role anon '' "insert into public.runtime_snapshots (actor_id, payload) values ('device-x', '{}') on conflict (actor_id) do update set payload = excluded.payload;")")" "denied"
