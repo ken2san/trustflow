@@ -96,3 +96,59 @@ test('@flag-off snapshot sync follows the live session: signed in, signed out in
   expect(saves.slice(afterSwitch).length).toBeGreaterThan(0);
   expect(new Set(saves.slice(afterSwitch))).toEqual(new Set([USER_B]));
 });
+
+test('@flag-off delayed snapshot load for A is discarded after switching to B', async ({ context }) => {
+  const saves = [];
+  let onALoadInFlight;
+  const aLoadInFlight = new Promise((resolve) => { onALoadInFlight = resolve; });
+  let releaseALoad;
+  const aLoadReleased = new Promise((resolve) => { releaseALoad = resolve; });
+  let delayedOnce = false;
+
+  await context.addInitScript(({ key, value }) => {
+    localStorage.setItem('tf_onboarded', '1');
+    if (!sessionStorage.getItem('seeded')) { localStorage.setItem(key, JSON.stringify(value)); sessionStorage.setItem('seeded', '1'); }
+  }, { key: STORAGE_KEY, value: sessionFor(USER_A) });
+
+  await context.route(`${SUPABASE_ORIGIN}/**`, async (route) => {
+    const req = route.request();
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
+    const url = new URL(req.url());
+    const json = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', headers: CORS, body: JSON.stringify(body) });
+    if (url.pathname === '/auth/v1/user') {
+      const id = (req.headers().authorization ?? '').replace('Bearer offline-access-token-', '');
+      return json(sessionFor(id).user);
+    }
+    if (url.pathname === '/rest/v1/runtime_snapshots') {
+      if (req.method() === 'POST') { saves.push(req.postDataJSON()?.actor_id ?? null); return json({}, 201); }
+      if (!delayedOnce && url.searchParams.get('actor_id') === `eq.${USER_A}`) {
+        delayedOnce = true;
+        onALoadInFlight();
+        await aLoadReleased;
+        return json([{
+          payload: { hasOnboarded: false, mode: 'hirer', view: 'home' },
+          created_at: new Date().toISOString(),
+        }]);
+      }
+      return json([]);
+    }
+    if (url.pathname.startsWith('/rest/v1/')) return json([]);
+    return json({}, 404);
+  });
+
+  const page = await context.newPage();
+  await page.goto('/');
+  await aLoadInFlight;
+
+  // Switch the live session from A to B while A's remote snapshot load is still in flight.
+  await broadcast(context, 'SIGNED_IN', sessionFor(USER_B));
+  await page.waitForTimeout(300);
+
+  // Now let A's stale snapshot resolve; it must not overwrite B's screen or trigger a save under A.
+  releaseALoad();
+  await page.waitForTimeout(2500);
+
+  await expect(page.getByRole('button', { name: /skip intro/i })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /switch to hire/i }).first()).toBeVisible();
+  expect(saves.filter((id) => id === USER_A)).toEqual([]);
+});

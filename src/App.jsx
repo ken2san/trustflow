@@ -381,16 +381,15 @@ const App = () => {
       // identity.js — an anonymous user per page view was both junk and an
       // unauthenticated write surface, and nothing on this path needs a
       // server identity.
-      const epoch = ownerEpochRef.current;
       const identity = await currentActorIdentity();
       if (alive && identity?.actorId) setActorId(identity.actorId);
       // Read the server copy only for the session that is still current: an
       // identity transition during the read makes this one stale.
-      const sessionActorId = identity?.source === 'supabase-auth' && ownerEpochRef.current === epoch
-        ? identity.actorId : null;
+      const epoch = ownerEpochRef.current;
+      const sessionActorId = identity?.source === 'supabase-auth' ? identity.actorId : null;
 
       const snapshot = await loadRuntimeSnapshot(sessionActorId);
-      if (!alive) return;
+      if (!alive || ownerEpochRef.current !== epoch) return;
 
       if (snapshot) {
         if (typeof snapshot.hasOnboarded === 'boolean') setHasOnboarded(snapshot.hasOnboarded);
