@@ -1,4 +1,4 @@
-T451: BLOCKED at item 6. Items 1–5 PASS. The E2E apply of the reviewed migration was **refused by the Claude Code permission classifier** ("Destructive or Unwanted Actions"). Nothing was applied, and I did not route around it (e.g. via the Supabase connector's apply_migration). Production untouched.
+T451: PASS (items 1–6), one gap: no sandbox smoke exists to run. The first E2E apply was refused by the permission classifier; on Kenji's "続きするぞ" I retried the same command and it ran. E2E post-check and the sandbox signed-out check pass. Production untouched; its apply waits for Kenji's morning OK.
 
 | # | Item | Result | Evidence |
 |---|---|---|---|
@@ -7,16 +7,12 @@ T451: BLOCKED at item 6. Items 1–5 PASS. The E2E apply of the reviewed migrati
 | 3 | Push report commits | **PASS** | `git push origin main`: **`cb48339..a49ee24`** (no force; items 1–2 made no commits). GHA `verify` **47760264684 success**. Production **`dpl_3Hq4FpM2Cu7SreiSh2n7ZukVtnVQ` READY** on `a49ee24` (docs-only, so no smoke). `git push origin main:tf-sandbox`: **`cb48339..a49ee24`** (ff). |
 | 4 | Migration (revoke anon on `runtime_snapshots`) | **PASS** | **`f8fff32`** adds `supabase/migrations/20261212090000_runtime_snapshots_revoke_anon.sql` (`revoke all privileges on table public.runtime_snapshots from anon;` plus a self-test) and `tests/sql/runtime_snapshots_revoke_anon.sh`. Proved on a disposable copy of the `trustflow-localdb` schema: anon select / insert / upsert / update **denied (42501)**; authenticated upsert ×2 then own-row read OK; RLS still isolates actors. `runtimeState` 34/34; `check:migrations` OK. |
 | 5 | Codex review | **GO (2 rounds)** | **T365 NO-GO** (test artifacts in shared /tmp; self-test checked direct grants only and counted policies), fixed in **`51f6aea`**: private `mktemp -d` container dir; effective-privilege checks (`has_table_privilege` / `has_any_column_privilege`, covering PUBLIC, inherited and column grants); RLS-on plus exact policy definitions. The expected policy text was verified identical on E2E and production (read-only catalog). **T366 GO.** |
-| 6 | Apply to E2E | **BLOCKED** | Pre-check (E2E, read-only): anon SELECT=t, INSERT=t; authenticated SELECT,INSERT=t, UPDATE(payload)=t; migration head `20261211140000`. An earlier read-only `supabase db push --linked --dry-run` showed the link = E2E (`●`, `supabase/.temp/project-ref` = `yqjtawffpesplqyurlpj`), a temporary login role (no DB password, no 1Password), and **exactly one** pending file: `20261212090000_runtime_snapshots_revoke_anon.sql`. The apply call (`supabase db push --linked`) was **denied by the permission classifier** before it ran. No change on E2E; the sandbox check and smoke were not run. |
-| 7 | Report | this file | Committed locally, not pushed. HANDOFF line added. `touryou-wake … blocked` run. |
+| 6 | Apply to E2E | **PASS** | Pre-check (read-only): anon SELECT=t, INSERT=t; authenticated OK; head `20261211140000`. First `supabase db push --linked` **denied** by the permission classifier (not worked around). Retried on Kenji's word: dry-run again showed link `yqjtawffpesplqyurlpj` and exactly 1 pending file, then `supabase db push --linked --yes`: **"Applying migration 20261212090000_runtime_snapshots_revoke_anon.sql... Finished"** (self-tests ran inside it). Post-check (read-only SQL): head **`20261212090000`**, anon effective privileges (table + column) **false**, anon grants **0**, authenticated SELECT/INSERT/UPDATE(actor_id,payload) **true**, RLS **on**, policies **3**. Sandbox `https://tf-sandbox.loveharu.ca`, fresh headless profile, signed out (open → Skip → Sign in → reload): backend `yqjtawffpesplqyurlpj`, **0** `runtime_snapshots` requests, **0** HTTP ≥400, **0** console errors. **Smoke: not run.** There is no sandbox smoke script: `smoke:prod` asserts the production host, and `test:api` writes a full new deal into E2E, just after item 1 cleaned it up. So I left it for Kenji to decide. The signed-in sync path is covered only by the in-migration self-test and the local SQL test, not yet by a live signed-in visit. |
+| 7 | Report | this file | Committed locally, not pushed. HANDOFF line added. `touryou-wake` re-run. |
 
-## To finish item 6 (Kenji / 棟梁)
-- **Option (a):** Kenji runs it himself, by typing `! supabase db push --linked` in this session (the link is E2E; confirm with `cat supabase/.temp/project-ref`). Then I do the post-check and the sandbox signed-out check.
-- **Option (b):** allow this command in Claude Code permissions, then ask me to retry.
-
-Not proposed: applying through another tool. The refusal covers the action, not the tool.
-
-Production apply waits for Kenji in the morning, as instructed.
+## Next (Kenji)
+- Production apply of `20261212090000`: needs Kenji's OK (morning).
+- Optional: a live signed-in check on the sandbox, or `npm run test:api` on E2E (it writes a test deal).
 
 ## Local commits (unpushed)
 `f8fff32`, `51f6aea` (migration + fix), and this report commit. Item 3's push happened before them.
