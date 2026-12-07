@@ -37,8 +37,11 @@
 //                 {payment.reported} → append 201 → replay 200 (same event) → revoke
 //   revoke-all    recovery: revoke every live grant this counterpart holds on the
 //                 deal, require per-grant REVOKED; an unknown issue stays unresolved
-//   session-check after Kenji signs the counterpart session out: exit 0 only if
-//                 the handed-over refresh token is refused
+//   logout        K5 containment: refresh the staged counterpart session once,
+//                 then end every session of that account server-side
+//                 (/auth/v1/logout?scope=global); session-check confirms it
+//   session-check after logout or sign-out: exit 0 only if the handed-over
+//                 refresh token is refused
 // Stages are single-shot and ordered; a stage counts as done only when its
 // grant is confirmed REVOKED. Any ambiguity sets `recovery_required`, which
 // blocks further stages until revoke-all succeeds; the gate is written before
@@ -504,6 +507,48 @@ export async function sessionCheck({ dir, deps, attest }) {
   }
 }
 
+/**
+ * K5 containment that does not depend on the browser: the tool's own stage
+ * refreshes rotate the staged session away from the tab, so a browser sign-out
+ * (scope local) cannot reach it. This refreshes the staged session once (bound
+ * to the approved counterpart, marker-bracketed), then asks GoTrue to end every
+ * session of that account (scope global). 204 is the only success; anything
+ * else, a throw, or an unrecordable result is ambiguous. session-check is the
+ * readback. A session already gone at the refresh is a known exit 1
+ * (counterpart_session_gone): session-check then confirms containment.
+ */
+export async function logout({ dir, deps }) {
+  assertRunDir(dir)
+  const release = acquireLock(dir)
+  try {
+    const deal = readDeal(dir)
+    const state = readState(dir)
+    const save = value => (deps.writeState ?? writeState)(dir, value)
+    const session = await boundSession(deps, dir, state, deal)
+    const record = { at: new Date(deps.now()).toISOString(), scope: 'global', user_id: session.userId }
+    try { save({ ...state, counterpart_user_id: session.userId, logout: { ...record, status: 'requested' } }) } catch {
+      return fail('state_write_failed_before_logout')
+    }
+    let status = null
+    try {
+      const r = await deps.fetchImpl(`${PROD_ORIGIN}/auth/v1/logout?scope=global`, {
+        method: 'POST', headers: { apikey: deps.pub, Authorization: `Bearer ${session.token}` },
+      })
+      status = r.status
+    } catch { /* outcome unknown */ }
+    const ok = status === 204
+    try { save({ ...state, counterpart_user_id: session.userId, logout: { ...record, status: ok ? 'done' : 'outcome_unknown', http_status: status } }) } catch {
+      return ambiguous('state_write_failed')
+    }
+    if (!ok) return ambiguous(`logout_outcome_unknown:${status ?? 'no_response'}`)
+    return { ok: true, logout: 'global', user_id: session.userId, next: 'session-check' }
+  } catch (e) {
+    throw asAmbiguous(e, 'logout_outcome_unknown')
+  } finally {
+    release()
+  }
+}
+
 /** --key value pairs; unknown keys refused. */
 function parseArgs(argv) {
   const [op, ...rest] = argv
@@ -531,6 +576,7 @@ export async function main({ argv = process.argv.slice(2), env = process.env, de
     else if (op === 'stage-pub') result = await stagePub({ dir, fetchImpl: appFetch ?? pinFetch(globalThis.fetch, APPROVED_APP) })
     else if (STAGES.includes(op)) result = await runStage({ dir, stage: op, deps: await deps(dir) })
     else if (op === 'revoke-all') result = await revokeAll({ dir, deps: await deps(dir) })
+    else if (op === 'logout') result = await logout({ dir, deps: await deps(dir) })
     else if (op === 'session-check') result = await sessionCheck({ dir, deps: await deps(dir), attest: opts.attest })
     else fail(`unknown_operation:${op ?? ''}`)
     out(JSON.stringify({ target: 'production', op, ...result }))

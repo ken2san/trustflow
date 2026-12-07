@@ -5,9 +5,9 @@ import path from 'node:path'
 import { E2E, PROD } from '../../scripts/r14/lib.mjs'
 import {
   DEAL_FILE, KEY_FILE, LOCK_FILE, PROD_ORIGIN, PUB_FILE, STATE_FILE, main, pinFetch, pinProdFetch, revokeAll, runStage,
-  REFRESH_MARKER, refreshSession, sessionCheck, stageDeal, stageKey, stagePub,
+  REFRESH_MARKER, logout, refreshSession, sessionCheck, stageDeal, stageKey, stagePub,
 } from '../../scripts/r14/phase2-smoke.mjs'
-import { APPROVED_APP } from '../../scripts/r14/lib.mjs'
+import { APPROVED_APP, R14Error } from '../../scripts/r14/lib.mjs'
 import { digestV2 } from '../../scripts/agents/published-digest.mjs'
 
 const CID = '33333333-3333-4333-8333-333333333333'
@@ -518,5 +518,66 @@ describe('public key and session containment', () => {
     const helper = readFileSync(path.join(process.cwd(), 'scripts/agents/r13-fixture-helper.mjs'), 'utf8')
     expect(helper).toMatch(/yqjtawffpesplqyurlpj|E2E_ORIGIN/)
     expect(existsSync(path.join(process.cwd(), 'scripts/r14/phase2-smoke.mjs'))).toBe(true)
+  })
+})
+
+describe('logout (K5 containment, server side)', () => {
+  const auth = handler => {
+    const calls = []
+    return { calls, fetchImpl: async (u, init) => { calls.push({ u, init }); return handler(u, init) } }
+  }
+  it('ends every session of the approved counterpart: one refresh, then POST /auth/v1/logout?scope=global with its access token; 204 only', async () => {
+    fresh()
+    const a = auth(() => new Response(null, { status: 204 }))
+    const out = await logout({ dir, deps: { ...depsFor(fakeProd()), fetchImpl: a.fetchImpl, pub: 'sb_publishable_x' } })
+    expect(out).toEqual({ ok: true, logout: 'global', user_id: USER, next: 'session-check' })
+    expect(a.calls).toHaveLength(1)
+    expect(a.calls[0].u).toBe(`${PROD_ORIGIN}/auth/v1/logout?scope=global`)
+    expect(a.calls[0].init).toMatchObject({ method: 'POST', headers: { apikey: 'sb_publishable_x', Authorization: `Bearer ${TOKEN}` } })
+    expect(state().logout).toMatchObject({ status: 'done', scope: 'global', user_id: USER, http_status: 204 })
+    expect(JSON.stringify(state())).not.toContain(TOKEN)
+    expect(existsSync(path.join(dir, LOCK_FILE))).toBe(false)
+  })
+
+  it('anything but 204, or a thrown request, is ambiguous and recorded', async () => {
+    for (const [h, label] of [[() => new Response('{}', { status: 401 }), 'logout_outcome_unknown:401'],
+      [() => new Response('{}', { status: 500 }), 'logout_outcome_unknown:500'],
+      [() => new Response(null, { status: 200 }), 'logout_outcome_unknown:200'],
+      [() => { throw new Error('net') }, 'logout_outcome_unknown:no_response']]) {
+      fresh()
+      const e = await err(() => logout({ dir, deps: { ...depsFor(fakeProd()), fetchImpl: auth(h).fetchImpl } }))
+      expect([e.label, e.exitCode], label).toEqual([label, 3])
+      expect(state().logout.status, label).toBe('outcome_unknown')
+    }
+  })
+
+  it('refuses before any request: a different account, a held lock, or a state write that fails first', async () => {
+    fresh()
+    let a = auth(() => new Response(null, { status: 204 }))
+    let e = await err(() => logout({ dir, deps: { ...depsFor(fakeProd(), { session: async () => ({ token: TOKEN, userId: USER, email: 'x@else.test' }) }), fetchImpl: a.fetchImpl } }))
+    expect([e.label, a.calls.length]).toEqual(['counterpart_not_approved_account', 0])
+    writePrivate(STATE_FILE, { counterpart_user_id: '66666666-6666-4666-8666-666666666666' })
+    e = await err(() => logout({ dir, deps: { ...depsFor(fakeProd()), fetchImpl: a.fetchImpl } }))
+    expect([e.label, a.calls.length]).toEqual(['counterpart_identity_changed', 0])
+    fresh()
+    writePrivate(LOCK_FILE, {})
+    e = await err(() => logout({ dir, deps: { ...depsFor(fakeProd()), fetchImpl: a.fetchImpl } }))
+    expect([e.label, a.calls.length]).toEqual(['session_locked', 0])
+    fresh()
+    e = await err(() => logout({ dir, deps: { ...depsFor(fakeProd(), { writeState: () => { throw new Error('disk') } }), fetchImpl: a.fetchImpl } }))
+    expect([e.label, e.exitCode, a.calls.length]).toEqual(['state_write_failed_before_logout', 1, 0])
+  })
+
+  it('a result that cannot be recorded is ambiguous; a session already gone at the refresh stays a known exit 1', async () => {
+    fresh()
+    let n = 0
+    const a = auth(() => new Response(null, { status: 204 }))
+    const e = await err(() => logout({ dir, deps: { ...depsFor(fakeProd(), { writeState: (d, v) => { if (n++ > 0) throw new Error('disk'); writeFileSync(path.join(d, STATE_FILE), JSON.stringify(v), { mode: 0o600 }) } }), fetchImpl: a.fetchImpl } }))
+    expect([e.label, e.exitCode, a.calls.length]).toEqual(['state_write_failed', 3, 1])
+    fresh()
+    const gone = await err(() => logout({ dir, deps: { ...depsFor(fakeProd(), { session: async () => { throw new R14Error('counterpart_session_gone') } }), fetchImpl: a.fetchImpl } }))
+    expect([gone.label, gone.exitCode]).toEqual(['counterpart_session_gone', 1])
+    const odd = await err(() => logout({ dir, deps: { ...depsFor(fakeProd(), { session: async () => { throw new Error('boom') } }), fetchImpl: a.fetchImpl } }))
+    expect([odd.label, odd.exitCode]).toEqual(['logout_outcome_unknown', 3])
   })
 })
