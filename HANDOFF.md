@@ -1813,3 +1813,5 @@ TASK: 356 | STATE: REVIEW | OWNER: Claude | NEXT_ACTION: Correct append-specific
 TASK: 357 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped verdict in .ada/codex-report-357.md | EVIDENCE: Append-specific readback verified statically | BLOCKER: none for scoped review | TURN: 6/n
 
 TASK: 422 | STATE: DONE | OWNER: Claude | NEXT_ACTION: R14-8 per flag under Kenji's OK (K1–K4, accept → read → append, K5) | EVIDENCE: phase2-smoke.mjs a2b1d90 (sha256 c86acdf0…); 29/29 smoke tests, npm test 2081/2081; Codex T352–T356 NO-GO → T357 GO; card rev 10; .ada/claude-report-422.md | BLOCKER: Kenji OK per flag | TURN: done
+
+TASK: 423 | STATE: BLOCKED | OWNER: Claude | NEXT_ACTION: Choose a route: quit ADA browser pid 4033 so AppleScript binds to Kenji's Chrome, or K2–K4 by hand | EVIDENCE: SMOKE_DIR cleaned (pub.json only); profiles Profile 1 = owner, Default = cp; AppleScript bound to pid 4033 (ada-browser, CDP); no deal, no $S call; .ada/claude-report-423.md | BLOCKER: AppleScript target ambiguity (two Chrome instances) | TURN: 1
