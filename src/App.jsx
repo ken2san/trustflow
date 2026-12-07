@@ -296,6 +296,9 @@ const App = () => {
   // Written only by the auth listener below, so every identity transition
   // (sign-in, sign-out, expiry, another tab's switch) replaces it (Codex T361).
   const [syncActorId, setSyncActorId] = useState(null);
+  // The same id, readable synchronously: the hydrate below checks it after each
+  // await. `known` stays false until the listener has reported once.
+  const liveSessionRef = useRef({ known: false, id: null });
   const actorIdRef = useRef(actorId);
   useEffect(() => { actorIdRef.current = actorId; }, [actorId]);
 
@@ -320,7 +323,9 @@ const App = () => {
     const tracker = createIdentityEpochTracker(() => { ownerEpochRef.current += 1; });
     const { data } = supabase?.auth?.onAuthStateChange?.((event, session) => {
       tracker.observe(event, session);
-      setSyncActorId(event === 'SIGNED_OUT' ? null : (session?.user?.id ?? null));
+      const id = event === 'SIGNED_OUT' ? null : (session?.user?.id ?? null);
+      liveSessionRef.current = { known: true, id };
+      setSyncActorId(id);
     }) ?? {};
     return () => data?.subscription?.unsubscribe?.();
   }, []);
@@ -382,14 +387,27 @@ const App = () => {
       // unauthenticated write surface, and nothing on this path needs a
       // server identity.
       const identity = await currentActorIdentity();
-      if (alive && identity?.actorId) setActorId(identity.actorId);
-      // Read the server copy only for the session that is still current: an
-      // identity transition during the read makes this one stale.
-      const epoch = ownerEpochRef.current;
-      const sessionActorId = identity?.source === 'supabase-auth' ? identity.actorId : null;
-
-      const snapshot = await loadRuntimeSnapshot(sessionActorId);
-      if (!alive || ownerEpochRef.current !== epoch) return;
+      if (!alive) return;
+      if (identity?.actorId) setActorId(identity.actorId);
+      const identitySessionId = identity?.source === 'supabase-auth' ? identity.actorId : null;
+      // The id to read the server copy for is the live session's, as the auth
+      // listener last reported it (it can move during either await above or
+      // below); before the listener has reported, the identity read's. A load
+      // whose id is no longer the live one is discarded and read again for the
+      // current id, so hydration always completes for the identity that is
+      // actually signed in and its saves are not left disabled (Codex T363).
+      // The initial session's own event reports that same id, so it cannot
+      // invalidate its own load. Bounded: after three moves it gives up on the
+      // server copy and hydrates from the local one.
+      const liveId = () => (liveSessionRef.current.known ? liveSessionRef.current.id : identitySessionId);
+      let snapshot;
+      for (let attempt = 0; ; attempt += 1) {
+        const loadId = liveId();
+        snapshot = await loadRuntimeSnapshot(loadId);
+        if (!alive) return;
+        if (liveId() === loadId) break;
+        if (attempt >= 2) { snapshot = await loadRuntimeSnapshot(null); if (!alive) return; break; }
+      }
 
       if (snapshot) {
         if (typeof snapshot.hasOnboarded === 'boolean') setHasOnboarded(snapshot.hasOnboarded);

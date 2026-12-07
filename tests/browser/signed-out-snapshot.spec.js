@@ -97,8 +97,9 @@ test('@flag-off snapshot sync follows the live session: signed in, signed out in
   expect(new Set(saves.slice(afterSwitch))).toEqual(new Set([USER_B]));
 });
 
-test('@flag-off delayed snapshot load for A is discarded after switching to B', async ({ context }) => {
+test('@flag-off delayed snapshot load for A is discarded after switching to B, and B hydrates and saves', async ({ context }) => {
   const saves = [];
+  const loads = [];
   let onALoadInFlight;
   const aLoadInFlight = new Promise((resolve) => { onALoadInFlight = resolve; });
   let releaseALoad;
@@ -121,6 +122,7 @@ test('@flag-off delayed snapshot load for A is discarded after switching to B', 
     }
     if (url.pathname === '/rest/v1/runtime_snapshots') {
       if (req.method() === 'POST') { saves.push(req.postDataJSON()?.actor_id ?? null); return json({}, 201); }
+      loads.push(url.searchParams.get('actor_id'));
       if (!delayedOnce && url.searchParams.get('actor_id') === `eq.${USER_A}`) {
         delayedOnce = true;
         onALoadInFlight();
@@ -148,7 +150,15 @@ test('@flag-off delayed snapshot load for A is discarded after switching to B', 
   releaseALoad();
   await page.waitForTimeout(2500);
 
+  // A's snapshot was not applied: still onboarded, still in the default mode.
   await expect(page.getByRole('button', { name: /skip intro/i })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /switch to hire/i }).first()).toBeVisible();
+  // Hydration completed for B: its own server copy was read, and B can save.
+  expect(loads).toContain(`eq.${USER_B}`);
+  const before = saves.length;
+  await changeState(page);
+  const after = saves.slice(before);
+  expect(after.length).toBeGreaterThan(0);
+  expect(new Set(after)).toEqual(new Set([USER_B]));
   expect(saves.filter((id) => id === USER_A)).toEqual([]);
 });
