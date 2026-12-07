@@ -1829,3 +1829,5 @@ TASK: 428 | STATE: BLOCKED | OWNER: Claude | NEXT_ACTION: Kenji: choose K5 conta
 TASK: 358 | STATE: DONE | OWNER: Codex | NEXT_ACTION: Read the scoped GO in .ada/codex-report-358.md | EVIDENCE: 1de11da; 33/33 offline | BLOCKER: none for scoped review | TURN: 1/n
 
 TASK: 429 | STATE: DONE | OWNER: Claude | NEXT_ACTION: Card K4/K5 wording fix (K5 = $S logout + session-check); OK to delete /tmp/tf-r14-smoke.jc3hTn | EVIDENCE: logout op 1de11da, Codex T358 GO; $S logout exit 0 (204, scope global, 02:12:40Z); $S session-check exit 0 contained; R14-8 complete (ACCEPT/READ/APPEND on, all grants REVOKED); .ada/claude-report-429.md | BLOCKER: none | TURN: done
+
+TASK: 430 | STATE: DONE | OWNER: Claude | NEXT_ACTION: 棟梁 updates docs/schedule.md row 14 + M4 Actual and Roadmap.md; push when Kenji says | EVIDENCE: /tmp/tf-r14-smoke.jc3hTn deleted (state archived in report, no tokens); card rev 12 K4/K5 = $S logout + session-check; .ada/claude-report-430.md | BLOCKER: none | TURN: done
