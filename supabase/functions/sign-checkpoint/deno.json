@@ -1,0 +1,10 @@
+{
+  "imports": {
+    "@peculiar/asn1-schema": "npm:@peculiar/asn1-schema@3.1.0",
+    "@peculiar/asn1-x509": "npm:@peculiar/asn1-x509@3.1.0",
+    "@peculiar/asn1-cms": "npm:@peculiar/asn1-cms@3.1.0",
+    "@peculiar/asn1-tsp": "npm:@peculiar/asn1-tsp@3.1.0",
+    "@peculiar/asn1-ecc": "npm:@peculiar/asn1-ecc@3.1.0",
+    "@peculiar/asn1-ess": "npm:@peculiar/asn1-ess@3.1.0"
+  }
+}

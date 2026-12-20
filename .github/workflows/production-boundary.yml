@@ -1,0 +1,37 @@
+# Required check `production-boundary` (tamper-evidence runbook P0 / R2,
+# T405-3, T406-3). It runs scripts/check-production-boundary.mjs over the
+# checked-out tree: no secret, read-only, no path filter, so it runs on every
+# pull request to main and every push to main.
+#
+# Before merge this is accident prevention: a PR that also rewrites this gate
+# runs its own rewritten gate. The trust anchor is PROT item 3, which requires
+# the gate files to hash to the manifest's release values and this push run to
+# have succeeded on the exact commit a credential or run relies on.
+#
+# The checker holds this file to a fixed shape (triggers, permissions, one job,
+# one run step, no if:, no continue-on-error, no expression); edit both together.
+name: production-boundary
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  production-boundary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: node scripts/check-production-boundary.mjs .
